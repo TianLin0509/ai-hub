@@ -150,8 +150,14 @@ function readSavedAcpTurns(hubSessionId, opts = {}) {
   if (!hubSessionId) return [];
   return require('../../core/acp-history-readonly').withSavedAcpHistory(hubSessionId, (db, meta) => {
     const threadId = meta.sessionId || null;
-    const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0 ? Number(opts.limit) : 50;
-    const rows = db.prepare('SELECT * FROM turns ORDER BY ordinal DESC LIMIT ?').all(limit).reverse();
+    // 遵守调用方的读取范围：limit=Infinity（「导出全部」）读全部回合；fromTail=false 从头读；没给才默认最近 50 回合。
+    // 结构化 Antigravity 会话休眠时卡片和导出都走这里，以前把 Infinity 折成 50，导出静默只剩最近 50 轮（c2 复审）。
+    const raw = Number(opts.limit);
+    const all = raw === Infinity;
+    const limit = Number.isFinite(raw) && raw > 0 ? raw : 50;
+    const rows = all ? db.prepare('SELECT * FROM turns ORDER BY ordinal').all()
+      : opts.fromTail === false ? db.prepare('SELECT * FROM turns ORDER BY ordinal LIMIT ?').all(limit)
+        : db.prepare('SELECT * FROM turns ORDER BY ordinal DESC LIMIT ?').all(limit).reverse();
     const turns = rows.map(row => ({ ...JSON.parse(row.value),
       items: db.prepare('SELECT value FROM items WHERE turn_id=? ORDER BY ordinal').all(row.id).map(item => JSON.parse(item.value)) }));
     return projectSavedAcpCards({ hubSessionId, threadId, kind: meta.kind, turns, opts });
@@ -301,6 +307,12 @@ async function parseProviderTranscript(args = {}, deps) {
     if(/^gemini(?:-resume)?$/.test(String(runtimeKind||''))){
       const bound=session||(hubSessionId?lookupSessionRecord(hubSessionId,deps)?.record:null);
       transcriptPath=bound?.transcriptPath||inPath||null;
+      // 结构化 Antigravity 会话休眠（或 Hub 重启后还没唤醒）时也读 Hub 自己的轮次库，和在线时同一套轮次编号。
+      // 以前这里读 agy 原生记录（编号 agy-N），唤醒后回到结构化编号，卡片按编号查重认不出同一轮，
+      if(bound?.channel==='structured'){
+        const saved=readSavedAcpTurns(hubSessionId,{limit:50,...opts,kind:'gemini'});
+        if(saved.length)return {turns:saved,transcriptPath,error:null,source:'acp-store'};
+      }
       if(!transcriptPath){
         // 交接鲁棒化：终端还没绑上原生记录（刚开 / 正在交回卡片）时，先给结构化留下的本地历史，不报错顶替历史区。
         const saved=readSavedAcpTurns(hubSessionId,{limit:50,...opts,kind:'gemini'});

@@ -371,6 +371,9 @@ function createSessionListRenderer(options = {}) {
   const getMeetings = typeof options.getMeetings === 'function' ? options.getMeetings : () => ({});
   const getActiveSessionId = typeof options.getActiveSessionId === 'function' ? options.getActiveSessionId : () => null;
   const getActiveMeetingId = typeof options.getActiveMeetingId === 'function' ? options.getActiveMeetingId : () => null;
+  // 导航序号：用户切会话、进群聊、回主页都会变。没传时退回「当前会话 + 当前群聊」的组合。
+  const getNavigationSeq = typeof options.getNavigationSeq === 'function' ? options.getNavigationSeq
+    : () => JSON.stringify([getActiveSessionId(), getActiveMeetingId()]);
   const isAiKind = options.isAiKind;
   const modelShort = options.modelShort;
   const escapeHtml = options.escapeHtml;
@@ -1767,13 +1770,31 @@ sessionListEl.addEventListener('keydown', event => {
         const sub = row.querySelector('.fp-sub'), before = sub ? sub.textContent : '', t0 = Date.now();
         const paint = () => { const sec = Math.round((Date.now() - t0) / 1000); if (sub) sub.textContent = sec < 60 ? '启动中… 已用 ' + sec + ' 秒（通常 5–15 秒）' : '启动比平时慢（已 ' + sec + ' 秒），仍在后台启动，好了会自动打开'; };
         paint(); const ticker = setInterval(paint, 1000); let started = false;
+        // 启动的几秒里用户在别处点了、按了键（打开「资源」「回顾」、账号、规则等页面，或在别的会话里打字），
+        // 就以用户的新操作为准，前台好了也不再抢着跳（c2 三审：这些页面不经 coldJumpSeq，迟到的跳转会把它们关掉）。
+        let userActed = false;
+        const onUserAct = event => { if (!row.contains(event.target)) userActed = true; };
+        doc.addEventListener?.('pointerdown', onUserAct, true); doc.addEventListener?.('keydown', onUserAct, true);
         try {
-          const r = await homeIpc?.invoke?.('assistant:ensure-session');
-          if (!r?.sessionId) throw new Error(r?.error || '没有拿到前台会话');
-          boundFrontSid = r.sessionId; started = true;
-          await selectSession?.(r.sessionId, { forceScrollBottom: true });
+          // 时序（等会话进表、迟到回执、用户中途去了别处、前台换班）都在 front-pin-open.js 里，有单测逐条覆盖。
+          const res = await require('./front-pin-open').openFrontOnDemand({
+            invoke: () => homeIpc?.invoke?.('assistant:ensure-session'),
+            hasSession: id => getSessions().has(id),
+            navSeq: () => String(getNavigationSeq()) + (userActed ? ':user-acted' : ''),
+            getBound: () => boundFrontSid,
+            setBound: id => { boundFrontSid = id; },
+            select: id => selectSession?.(id, { forceScrollBottom: true }),
+          });
+          if (res.status === 'failed') throw new Error(res.error);
+          if (res.status === 'not-synced') {
+            require('./ui-feedback').showHubNotice({ document: doc, level: 'info', key: 'front-session-sync', title: '前台已在后台启动',
+              text: '界面还没同步到它，过几秒再点一次「前台」就能进去。' });
+          } else started = true;
         } catch (error) { require('./ui-feedback').showHubErrorNotice('前台没能启动：' + error.message + '。可以稍后再点一次前台。', { document: doc, key: 'front-session-start-failed' }); }
-        finally { clearInterval(ticker); delete row.dataset.starting; row.removeAttribute('aria-busy'); if (sub && sub.isConnected) sub.textContent = started ? '已启动' : before; }
+        finally {
+          clearInterval(ticker); delete row.dataset.starting; row.removeAttribute('aria-busy'); if (sub && sub.isConnected) sub.textContent = started ? '已启动' : before;
+          doc.removeEventListener?.('pointerdown', onUserAct, true); doc.removeEventListener?.('keydown', onUserAct, true);
+        }
       });
       wrap.appendChild(row);
       return;

@@ -1180,6 +1180,8 @@ const sessionListRenderer = createSessionListRenderer({
   getMeetings: () => meetings,
   getActiveSessionId: () => activeSessionId,
   getActiveMeetingId: () => activeMeetingId,
+  // 用户每次切会话、进群聊、回主页都加一（coldJumpSeq）：前台按需启动等它进表时，据此判断用户是不是已经去了别处。
+  getNavigationSeq: () => coldJumpSeq,
   isAiKind,
   modelShort,
   modelClass,
@@ -3582,10 +3584,13 @@ async function loadSessionHistoryToOverlayUnserialized(sessionId, opts = {}) {
     return loadSessionHistoryToOverlay(sessionId, { keepOptimistic: true });
   }
   const incremental = opts.incremental === true || view.hydrated;
-  if (view.changed && !view.hydrated && !opts.older) cardHistoryPager.reset(sessionId);
+  // keepWindow：换源整页重载时沿用用户已经展开的条数，不收回首屏 8 条（c2 审查）。
+  const keepWindow = Number(opts.keepWindow) || 0;
+  if (view.changed && !view.hydrated && !opts.older && !keepWindow) cardHistoryPager.reset(sessionId);
   const pageState = cardHistoryPager.get(sessionId);
   const paged = !opts.parseOpts || opts.older;
-  const pageLimit = opts.older ? Math.max(pageState.limit + cardHistoryPager.PAGE_CARDS, Number(opts.limitTo) || 0) : cardHistoryPager.INITIAL_CARDS;
+  const pageLimit = opts.older ? Math.max(pageState.limit + cardHistoryPager.PAGE_CARDS, Number(opts.limitTo) || 0)
+    : Math.max(cardHistoryPager.INITIAL_CARDS, keepWindow);
   if (view.hydrated) _cardHistoryHydratedSid = sessionId;
   const overlayScrollBeforeLoad = {
     top: container.scrollTop,
@@ -3736,6 +3741,12 @@ async function loadSessionHistoryToOverlayUnserialized(sessionId, opts = {}) {
       return { mounted: 0, error: null, pending: true, lastKnown: true };
     }
   } else clearLastKnownHistoryRetry(sessionId);
+  // 历史来源族换了（Antigravity 卡片 ↔ 终端交接、连不上时读磁盘）：两套轮次编号不能混挂——增量刷新和翻更早页都一样，
+  // 丢掉缓存整页重载一次，沿用用户已展开的条数。常规休眠 / 唤醒主进程已统一读轮次库，不会走到这里。
+  if (cardHistoryViews.sourceChanged(sessionId, result, kind) && (incremental || opts.older) && !opts.sourceReload) {
+    cardHistoryViews.drop(sessionId);
+    return loadSessionHistoryToOverlay(sessionId, { keepOptimistic: true, sourceReload: true, keepWindow: Math.max(pageState.limit, pageLimit) });
+  }
   if (result && result.transcriptPath && session && session.transcriptPath !== result.transcriptPath) {
     session.transcriptPath = result.transcriptPath;
     if (typeof schedulePersist === 'function') schedulePersist();

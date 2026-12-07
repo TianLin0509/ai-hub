@@ -24,14 +24,39 @@ function _escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+// Markdown 链接目标 [文字](file:///…) 按 CommonMark 在第一个不配对的右括号处结束（文件名里成对的括号保留）。
+// 中文回复里右括号后面常直接跟中文、没有空格（1.3.0 复测：「创建 [a.txt](file:///…)（绝对路径：…）」），
+// 不这样截，网址会把右括号和后文一起吞进占位符，链接解析不出来，卡片里原样露出 [..](..)。
+// 反斜杠转义的括号（a\)b.md）是文件名的一部分、不算结束；只在它真当了链接地址（href）时去掉转义，
+// 和 marked 原生解析一致；同一段出现在行内代码、代码块里时照原文显示，保留反斜杠（c2 审查）。
+// 返回 { text: 原文里占的那段, href: 用作链接地址时的值 }。
+function _markdownLinkDestination(url) {
+  const unescape = text => text.replace(/\\([()])/g, '$1');
+  let depth = 0;
+  for (let i = 0; i < url.length; i++) {
+    if (url[i] === '\\' && (url[i + 1] === '(' || url[i + 1] === ')')) { i++; continue; }
+    if (url[i] === '(') depth++;
+    else if (url[i] === ')') {
+      if (depth === 0) { const text = url.slice(0, i); return { text, href: unescape(text) }; }
+      depth--;
+    }
+  }
+  // 没找到收尾的右括号：多半后面跟着空格和链接标题（[a](file:///… "标题")），网址在空白处已经截断。
+  const text = url.replace(/[.,;!?)\]]+$/, '');
+  return { text, href: unescape(text) };
+}
+
 function _collectGuardSpans(source) {
   const spans = [];
   const urls = [];
   const fileUrlRe = /\bfile:\/\/\/[A-Za-z]:\/[^\s<>"'`]+/gi;
   let m;
   while ((m = fileUrlRe.exec(source))) {
-    const raw = m[0].replace(/[.,;!?)\]]+$/, '');
-    spans.push({ start: m.index, end: m.index + raw.length, raw });
+    const plain = m[0].replace(/[.,;!?)\]]+$/, '');
+    const dest = source.slice(Math.max(0, m.index - 2), m.index) === '](' ? _markdownLinkDestination(m[0]) : { text: plain, href: plain };
+    spans.push({ start: m.index, end: m.index + dest.text.length, raw: dest.text, href: dest.href });
+    // 截短后从截断处接着找：同一行没有空格的下一个 [b](file:///…) 不能被跳过。
+    fileUrlRe.lastIndex = m.index + dest.text.length;
   }
   const urlRe = _cloneGlobal(URL_RE);
   while ((m = urlRe.exec(source))) {
@@ -83,6 +108,8 @@ function restoreMarkdownLocalPaths(html, guard) {
   let out = String(html || '');
   const entries = guard && Array.isArray(guard.entries) ? guard.entries : [];
   for (const entry of entries) {
+    // 当了链接地址的那一处用去掉转义的值；正文、代码里的照原文。
+    if (entry.href && entry.href !== entry.raw) out = out.split(`href="${entry.token}"`).join(`href="${_escapeHtml(entry.href)}"`);
     out = out.split(entry.token).join(_escapeHtml(entry.raw));
   }
   return out;

@@ -89,7 +89,10 @@ function createRolePackStore({ assetsDir, dataDir, sources = SOURCES, fetchImpl 
   const root = path.join(dataDir, 'hub-pet', 'roles');
   const catalogFile = path.join(dataDir, 'hub-pet', 'catalog.json');
   let bundledManifest = {};
-  try { bundledManifest = JSON.parse(fs.readFileSync(path.join(assetsDir, 'manifest.json'), 'utf8')); } catch (error) { logger.warn?.('[hub-pet] manifest missing:', error.message); }
+  // 发行版不带桌宠素材（整个目录被导出裁掉）时不报：两版每次启动都记一行旧告警（2026-12-07 v1.3.0 c1 复核）。
+  // 目录在、清单缺才是真问题，照样报。
+  try { bundledManifest = JSON.parse(fs.readFileSync(path.join(assetsDir, 'manifest.json'), 'utf8')); }
+  catch (error) { if (fs.existsSync(assetsDir)) logger.warn?.('[hub-pet] manifest missing:', error.message); }
   let catalog = null;
   try { catalog = validateCatalog(readJson(catalogFile, 128 * 1024)); } catch (_) {}
   let state = { phase: 'idle', activeId: null, progress: null, error: null, checks: [], attempts: [], failedId: null };

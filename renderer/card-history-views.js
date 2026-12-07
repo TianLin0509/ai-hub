@@ -19,11 +19,27 @@ function continuesHistory(previous, next) {
     || (index >= 3 && (value == null || value === '')));
 }
 
+// Antigravity 同一会话有两套轮次编号：结构化记录（Hub 自己的轮次库：在线会话、最后已知内容）
+// 和原生记录文件（agy 写的 transcript：休眠或终端模式时读）。同一轮在两边编号不同，增量刷新按编号查重
+// 会把同一轮再挂一遍（1.3.0 复测：休眠再唤醒后，休眠前的问答在卡片和问题目录里各出现两次）。
+// 来源族一变就整页重载。只看 Antigravity（gemini 家）会话：Claude、Codex 的最后已知内容也会在
+// 内存 / 磁盘之间切换，但那是它们自己的一套编号，不能因此反复整页重载（c2 审查）。
+// 主进程已让结构化 Antigravity 会话休眠时也读轮次库（acp-store），常规休眠 / 唤醒不再换源；
+const NATIVE_FILE_SOURCES = new Set(['antigravity-cli', 'gemini-cli', 'last-known-disk']);
+const STRUCTURED_SOURCES = new Set(['acp', 'acp-store', 'last-known-acp-store', 'last-known-memory']);
+function historySourceFamily(result, kind) {
+  if (!/^gemini(?:-resume)?$/.test(String(kind || ''))) return null;
+  if (!Array.isArray(result?.turns) || !result.turns.length) return null;
+  const source = String(result.source || '');
+  return NATIVE_FILE_SOURCES.has(source) ? 'native-file' : STRUCTURED_SOURCES.has(source) ? 'structured' : null;
+}
+
 // Only detached, fully hydrated views are retained. No persisted HTML and no
 // provider calls: the normal transcript refresh remains the source of truth.
 function createCardHistoryViews({document, getTurns, setTurns, clearSignatures,
   maxEntries = 4, maxBytes = 8 * 1024 * 1024, maxNodes = 12000, now = Date.now}) {
   const entries = new Map();
+  const families = new Map();
   let active = null;
   const container = () => document.getElementById('msg-overlay');
   function trim() {
@@ -72,6 +88,14 @@ function createCardHistoryViews({document, getTurns, setTurns, clearSignatures,
     markHydrated(session) {
       if (active?.id === session?.id) { active.key = identity(session); active.hydrated = true; }
     },
+    // 记下这次历史的来源族；和上次认得的来源族不同时返回 true，调用方应丢掉缓存整页重载。
+    sourceChanged(id, result, kind) {
+      const family = historySourceFamily(result, kind);
+      if (!family) return false;
+      const previous = families.get(id);
+      families.set(id, family);
+      return !!previous && previous !== family;
+    },
     suspend,
     drop(id) { entries.delete(id); if (active?.id === id) active = null; },
     stats() { return {cached: entries.size, activeId: active?.id, hydrated: !!active?.hydrated}; },
@@ -85,4 +109,4 @@ function loadingMarkup() {
     + '<div class="card-history-ghost"><i></i><i></i><i></i><i></i></div></div></div>';
 }
 
-module.exports = {createCardHistoryViews, loadingMarkup};
+module.exports = {createCardHistoryViews, loadingMarkup, historySourceFamily};

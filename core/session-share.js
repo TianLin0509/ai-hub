@@ -589,7 +589,11 @@ async function createSharePackage({ title: rawTitle, mdText, cardText = '', outD
   const base = uniqueBase(outDir, `${dateStamp(now)}-分享-${slugOf(title)}`);
   const mdPath = path.join(outDir, base + '-给Agent.md');
   const htmlPath = path.join(outDir, base + '-人话卡片.html');
-  const header = `<!-- 由 AI Hub「分享给同事」生成于 ${now.toISOString().slice(0, 16).replace('T', ' ')}；本机路径、密钥、邮箱和 IP 已自动隐去 -->\n`;
+  // 生成时间按本机时间写：toISOString 是 UTC，北京时间的同事看到的会比实际早 8 小时（1.3.0 复测）。
+  // 与文件名日期（dateStamp）、人话卡片的日期同一口径，跨午夜也不会出现两个日期（c2 审查）。
+  const pad2 = n => String(n).padStart(2, '0');
+  const stampText = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const header = `<!-- 由 AI Hub「分享给同事」生成于 ${stampText}；本机路径、密钥、邮箱和 IP 已自动隐去 -->\n`;
   fs.writeFileSync(mdPath, header + agentMd + '\n', 'utf8');
   fs.writeFileSync(htmlPath, renderCardHtml(card, { sourceTitle: title, agentFileName: path.basename(mdPath), generatedAt: now, fallbackMd: agentMd }), 'utf8');
   return { mdPath, htmlPath, cardOk: !!card, promptCount: material.promptCount, usedPrompts: material.prompts.length };
