@@ -87,6 +87,7 @@
   <link rel="stylesheet" href="styles/sidebar-radar.css">
   <link rel="stylesheet" href="styles/turn-info.css">
   <link rel="stylesheet" href="styles/acp-queue-strip.css">
+  <link rel="stylesheet" href="styles/native-strip.css">
   <link rel="stylesheet" href="styles/controls.css" id="controls-layer">
 </head>
 <body>
@@ -858,7 +859,7 @@
       </div>
       <div class="config-modal-body">
         <div id="config-main-view">
-          <p class="config-hint">配置全局代理、通知与显示；账号登录和 AI 接入方式已统一移至左侧「权限」。</p>
+          <p class="config-hint">配置全局代理、通知与显示；账号登录和 AI 接入方式已统一移至左侧「账号」。</p>
           <div class="config-field">
             <label>HTTP 代理 <span class="config-label-hint">（VPN/Clash 端口）</span></label>
             <input type="text" id="cfg-proxy" placeholder="http://127.0.0.1:7890" spellcheck="false">
@@ -886,7 +887,7 @@
             </div>
             <div class="config-reading-grid">
               <div class="config-field"><label for="cfg-aliyun-metrics-url">指标 URL <span class="config-label-hint">（可选）</span></label><input type="url" id="cfg-aliyun-metrics-url" placeholder="https://server.example.com/metrics" spellcheck="false"></div>
-              <span class="config-reading-note">Bearer Token 已移至「权限 → 服务器监控授权」。</span>
+              <span class="config-reading-note">Bearer Token 已移至「账号 → 服务器监控授权」。</span>
             </div>
             <div class="config-field"><label for="cfg-operations-restore-root">Checkpoint 恢复目录 <span class="config-label-hint">（可选）</span></label><input type="text" id="cfg-operations-restore-root" placeholder="C:\Workspace\Worktrees" spellcheck="false"></div>
             <p class="config-reading-note">指标 JSON 可返回 <code>storage.totalBytes</code> / <code>usedBytes</code> / <code>usagePct</code>；保存后回到工作台刷新即可验证。</p>
@@ -912,7 +913,7 @@
               <label for="cfg-notification-include-preview"><input type="checkbox" id="cfg-notification-include-preview"> 附带回答与成果快递（Card 2.0、HTML 预览及原文件；默认关闭）</label>
             </div>
             <p class="config-notification-status" id="config-notification-status" aria-live="polite"></p>
-            <p class="config-reading-note">首次使用：在「权限 → 飞书 CLI」完成授权，并确保机器人已加入目标会话。测试通知可在保存前直接发送。</p>
+            <p class="config-reading-note">首次使用：在「账号 → 飞书 CLI」完成授权，并确保机器人已加入目标会话。测试通知可在保存前直接发送。</p>
           </div>
           <div class="config-section-label config-reading-title">
             <span>普通会话卡片</span>
@@ -937,7 +938,7 @@
             <label for="cfg-card-open-at-question" title="打开或切换会话时，把最新一条提问放到页面最上方，从回答开头往下读；回答不足一屏时仍停在最底下。关掉后打开会话直接滚到底。"><input type="checkbox" id="cfg-card-open-at-question" checked> 打开会话时定位到最新提问（关掉则滚到最底下）</label>
           </div>
           <p class="config-reading-note">默认已从 13px 调到 15px；代码块仍使用等宽字体。公式由本地 KaTeX 离线渲染。</p>
-          <button type="button" class="config-btn" id="btn-config-accounts">账号登录与接入配置 → 权限</button>
+          <button type="button" class="config-btn" id="btn-config-accounts">账号登录与接入配置 → 账号</button>
         </div>
 
         <div class="config-modal-actions">

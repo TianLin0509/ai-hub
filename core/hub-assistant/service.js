@@ -1029,8 +1029,8 @@ class AssistantService {
       // create_parent 新建会话：有 hub 服务时走它的 tree-new-parent，和命令行同一口径扣前台的每小时名额（复审 r2 #5）。
       const hubCli=name==='create_parent'?this.deps.hubCli?.():null;
       const r=name==='attach_sessions'?team.attachSessions({parentSid:this.treeRef(args.parent),sids,by:'front'})
-        :hubCli?await hubCli.invoke(callerSessionId,'tree-new-parent',{title:args.title,goal:args.goal,sessions:sids.join(','),kind:args.kind||'claude',...(args.parent?{parent:this.treeRef(args.parent)}:{})})
-        :await team.createParent({title:args.title,goal:args.goal,sids,kind:args.kind||'claude',by:'front',...(args.parent?{parentSid:this.treeRef(args.parent)}:{})});
+        :hubCli?await hubCli.invoke(callerSessionId,'tree-new-parent',{title:args.title,goal:args.goal,sessions:sids.join(','),kind:profiles.normalizeKindRequest({kind:args.kind}).kind||'claude',...(args.parent?{parent:this.treeRef(args.parent)}:{})})
+        :await team.createParent({title:args.title,goal:args.goal,sids,kind:profiles.normalizeKindRequest({kind:args.kind}).kind||'claude',by:'front',...(args.parent?{parentSid:this.treeRef(args.parent)}:{})});
       return{...r,rejected:rejected.concat(r.rejected||[])};
     }
     // 旧工具名兼容（前台旧记忆里还写着它）：带 sessionId 走转交，否则走新建。本轮凭证照常校验，不放宽。
@@ -1052,7 +1052,7 @@ class AssistantService {
       return this.followTask({sessionId:args.sessionId});
     }
     const action={type:name==='create_session'?'create':'send',targetSessionId:args.sessionId,title:args.title,text:args.text,
-      ...(name==='create_session'?Object.fromEntries(['tier','kind','model','effort','scene','account','cwd','lead'].filter(key=>args[key]!==undefined).map(key=>[key,args[key]])):{ }),
+      ...(name==='create_session'?profiles.normalizeKindRequest(Object.fromEntries(['tier','kind','model','effort','scene','account','cwd','lead'].filter(key=>args[key]!==undefined).map(key=>[key,args[key]]))):{ }),
       ...Object.fromEntries(['group','relatedSessionId','dispatchType'].filter(key=>args[key]!==undefined).map(key=>[key,args[key]]))};
     if(!manager)requireAuthorizedTarget(current,action,this.sessions());
     const secrets=this.stashSecrets(action,current.id+':'+args.operationKey);

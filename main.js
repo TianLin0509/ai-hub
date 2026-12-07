@@ -611,6 +611,14 @@ if (process.env.CLAUDE_HUB_E2E === '1' && process.env.CLAUDE_HUB_EGRESS_FIXTURE)
   }
 }
 const windowsNetworkContext = require('./core/windows-network-context').createWindowsNetworkContext();
+// 发行版（公开版、成员版）没填代理时沿用 Windows 系统代理，必须在任何会话、账号检查起来之前（core/system-proxy-fallback.js）。
+if (require('./core/distribution').community && ['clean', 'squad', 'ai-hub'].includes(require('./core/distribution').target || '')) {
+  try {
+    const used = require('./core/system-proxy-fallback').applySystemProxyFallback({
+      configuredProxy: getHubConfig().proxy, readSystemProxy: () => require('./core/windows-network-context').readSystemProxySync() });
+    if (used) console.log('[network] 设置里没填代理，沿用 Windows 系统代理：' + used);
+  } catch (error) { console.warn('[network] system proxy fallback:', error && error.message); }
+}
 // 系统代理出口的后备探测（2026-10-18）：独立的会话分区，代理模式固定为「系统设置」，不受 Hub 其他会话的代理影响。
 let egressProbeSession = null;
 async function systemProxyFetch(url, { timeoutMs = 12000 } = {}) {
@@ -3237,6 +3245,7 @@ ipcMain.handle('session:set-auto-resume', (_event, payload = {}) => {
 });
 let appUpdateControllerRef = null;
 function companyHubAdmin() { return null; }
+let companySessionMemInspector = null;
 let companyAssistantService = null;
 const teamAccess = { assert() { throw new Error('该功能未启用'); } };
 // 可选功能（2026-10-30，core/optional-features.js）：助理、论坛、桌宠默认关，设置菜单「可选功能」与各自页面里开关。

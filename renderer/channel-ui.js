@@ -314,6 +314,13 @@ function createChannelUi({ document: doc, ipcRenderer, getSession = () => null, 
         closedCards.add(sessionId + '|' + card.key); paintDecisions(sessionId);
       });
       el.append(close);
+      // 焦点在卡片里时 ESC 等同 ×（只隐藏，不替你选「重发」或「不发」）。
+      el.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        if (event.preventDefault) event.preventDefault();
+        if (event.stopPropagation) event.stopPropagation();
+        close.click();
+      });
     }
     el.append(title, desc);
     if (card.done) {
@@ -330,6 +337,7 @@ function createChannelUi({ document: doc, ipcRenderer, getSession = () => null, 
         btn.className = action.primary ? 'primary' : '';
         btn.dataset.action = action.id;
         btn.textContent = action.label;
+        if (action.title) btn.title = action.title;
         btn.addEventListener('click', event => {
           if (event && event.stopPropagation) event.stopPropagation();
           void onDecision(sessionId, card, action.id, btn);

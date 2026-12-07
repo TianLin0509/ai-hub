@@ -471,15 +471,10 @@ function deriveChannelDecisions(state, { now = Date.now() } = {}) {
       sendId: item.id,
       sendText: item.text,
       title: `你发的这句话，没确认 ${agent} 收到`,
-      desc: [
-        `你发的：${quoted}`,
-        `发生了什么：${when}没确认 ${agent} 收到这句话，会话记录里也没查到，所以没有自动补发。`,
-        `重发：${agent} 会再收到一次这句话。`,
-        '不发：这句话放回输入框，你可以改了再发。',
-      ].join('\n'),
+      desc: `你发的${quoted}${when}没确认送到，Hub 没有自动补发。`,
       actions: [
-        { id: 'resend', label: '重发', primary: true },
-        { id: 'drop', label: '不发，放回输入框' },
+        { id: 'resend', label: '重发', primary: true, title: `${agent} 会再收到一次这句话` },
+        { id: 'drop', label: '不发，放回输入框', title: '这句话放回输入框，你可以改了再发' },
       ],
       done: handled[item.id] ? (handled[item.id] === 'resend' ? '已重发' : '没有发送 · 原文已放回输入框') : '',
     });

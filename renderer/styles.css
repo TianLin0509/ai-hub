@@ -32,11 +32,6 @@
 .pty-attention-controls { display: none; }
 .card-view-active .pty-attention-controls:not([hidden]) { display: block; }
 .split-secondary:not(.card-view-active) .pty-attention-controls { display: none; }
-.pty-attention-header { display: flex; align-items: center; gap: 8px; }
-.pty-attention-header strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.pty-attention-header button { flex: none; }
-.pty-attention-controls .pty-attention-header { position: sticky; top: 0; }
-.pty-attention-controls .pty-attention-detail[hidden] { display: none; }
 .codex-native-request + .codex-native-request { border-top: 1px solid #7777; margin-top: 14px; padding-top: 14px; }
 .codex-native-controls label { display: block; margin: 10px 0 6px; }
 .codex-native-controls textarea, .codex-native-controls input {

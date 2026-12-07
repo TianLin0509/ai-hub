@@ -96,9 +96,9 @@ function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,run
  codexDevicePage:(row,options)=>{external();return deviceLogin.page(row,options);},
  loginConfirmed:row=>{terminal.complete?.(row);onLoginComplete({id:row.id,success:true,message:row.name+' 授权已确认，可返回继续创建会话。'});},
  // A dedicated-exit Antigravity round still running: hand back the same link; otherwise start a new round (false).
- resumeLogin: row => { const p=agyNetworkProfile(row); if(p){ const t=agyPasteLogin.pending(p.id)&&agyPasteLogin.flights.get(p.id); if(t?.link)return agyPasteLogin.ticket(p,t); return agyLocalLogin.pending(p.id)?{message:'专用浏览器授权进行中，请在那个窗口里完成'}:false; }
+ resumeLogin: row => {
   return row.provider==='codex'&&require('./codex-exit-network').dedicated(row) ? deviceLogin.resume(row) : ['claude','codex','kimi','gemini','token-plan','feishu'].includes(row.provider) && terminal.resume ? terminal.resume(row) : undefined; },
- submitAgyCode: (profileId, code) => agyPasteLogin.submit(profileId, code),
+ submitAgyCode: () => { throw Error('这个版本没有专线授权码登录，请在账号页直接点「登录」'); },
  async open(row){
   external();
   if(row.managedBrowser)return browser.open(row.provider);

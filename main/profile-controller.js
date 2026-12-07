@@ -175,7 +175,8 @@ function createProfileController({ ipcMain, tap, dataDir, sendToRenderer, getPet
   let identityBusy = null, historyBusy = null, lastOpenDay = '', models = [];
 
   // 入口按钮和页面头像用当前桌宠的形象；没有桌宠的版本用名字里的字。
-  const petInfo = () => { try { const pet = getPet(); if (!pet) return { available: false }; const st = pet.getSettings(); return { available: true, enabled: !!st.enabled, role: st.role || '' }; } catch { return { available: false }; } };
+  // 2026-12-07：发行版关了桌宠（features.hubPet=false，素材也不随包）时控制器照样建出来，要看它自报的可用性，不能只看「有没有控制器」。
+  const petInfo = () => { try { const pet = getPet(); if (!pet || (typeof pet.isAvailable === 'function' && !pet.isAvailable())) return { available: false }; const st = pet.getSettings(); return { available: true, enabled: !!st.enabled, role: st.role || '' }; } catch { return { available: false }; } };
   const brief = () => ({ ...profile.brief(), pet: petInfo() });
   const pushPet = () => { try { getPet()?.setProfile?.(profile.brief()); } catch { /* 桌宠没开 */ } };
   const changed = () => { sendToRenderer('profile:changed', brief()); pushPet(); };

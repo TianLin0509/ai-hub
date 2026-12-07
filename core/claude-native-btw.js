@@ -43,14 +43,17 @@ function sideEnv(session, baseEnv = process.env, { config } = {}) {
   for (const [key, value] of Object.entries(baseEnv)) if (!STRIP_ENV.test(key)) env[key] = value;
   const home = session.claudeConfigDir || session.claudeRuntimeHome;
   if (home) env.CLAUDE_CONFIG_DIR = home;
+  let cfg = config;
   if (session.claudeProfile) {
     try {
-      const cfg = config || require('./hub-config').getConfig();
+      cfg = cfg || require('./hub-config').getConfig();
       require('./claude-subscription-profiles').applyNetworkEnv(env, cfg, baseEnv, session.claudeProfile);
     } catch (error) {
       throw Object.assign(new Error('无法确认这个账号的网络出口，问一下已停止：' + error.message), { code: 'BTW_EGRESS' });
     }
   }
+  // 上面都没给出代理时补上 Hub「设置 → HTTP 代理」（会话也按它走；见 core/system-proxy-fallback.js fillHubProxy）。
+  if (cfg) require('./system-proxy-fallback').fillHubProxy(env, cfg.proxy);
   env.NO_COLOR = '1';
   return env;
 }

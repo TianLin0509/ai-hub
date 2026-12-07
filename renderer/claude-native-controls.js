@@ -1,5 +1,6 @@
 'use strict';
 const { isNativeNoticeDismissed, dismissNativeNotice } = require('./native-notice-dismissal');
+const { createNativeStrip, toggleClass, bindEscapeClose, createFoldButton, createFoldedStrip } = require('./native-strip');
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
@@ -12,6 +13,7 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
   element.className = 'claude-native-controls codex-native-controls';
   element.hidden = true;
   element.setAttribute('aria-label', '原生会话操作');
+  bindEscapeClose(element);
   // Only for what needs the user: the same contract as the Codex panel, which
   // stays hidden unless there is an approval, a recovery step or an error.
   // Runtime status belongs to the composer and is not repeated here.
@@ -24,35 +26,35 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
   let modeBox = null, modeReset = null, modeClosed = false;
   function mountModeBox(runtime) {
     if (!modeBox) {
-      modeBox = document.createElement('div'); modeBox.className = 'codex-native-mode';
-      const text = document.createElement('span'); text.className = 'native-mode-tag'; text.textContent = '计划模式';
-      text.title = '只讨论不改文件；后续消息沿用此模式。';
-      const close = document.createElement('button'); close.type = 'button'; close.className = 'native-notice-x';
-      close.textContent = '×'; close.title = '关闭'; close.setAttribute('aria-label', '关闭');
-      close.addEventListener('click', () => { modeClosed = true; modeBox.remove(); refreshVisibility(); });
-      const modeError = document.createElement('div'); modeError.className = 'codex-native-error';
-      modeReset = document.createElement('button'); modeReset.type = 'button'; modeReset.textContent = '切回默认模式';
-      modeReset.addEventListener('click', async () => {
-        modeReset.disabled = true; modeError.textContent = '';
-        try {
-          const result = await ipcRenderer.invoke('claude-native:set-permission-mode', { sessionId, mode: 'default' });
-          if (!result?.ok) throw new Error(result?.error || '引擎未确认');
-        } catch (failure) { modeError.textContent = failure.message; modeReset.disabled = false; }
-      });
-      modeBox.append(text, modeReset, close, modeError);
+      const bar = createNativeStrip({ document, kind: 'plan-mode', legacy: 'codex-native-mode', tone: 'info', tag: '计划模式',
+        text: '只讨论不改文件，后续消息都沿用这个模式',
+        actions: [{ id: 'reset', label: '切回默认模式', onClick: async (event, button) => {
+          button.disabled = true; bar.error.textContent = '';
+          try {
+            const result = await ipcRenderer.invoke('claude-native:set-permission-mode', { sessionId, mode: 'default' });
+            if (!result?.ok) throw new Error(result?.error || '引擎未确认');
+          } catch (failure) { bar.error.textContent = failure.message; button.disabled = false; }
+        } }],
+        onClose: () => { modeClosed = true; modeBox.remove(); refreshVisibility(); } });
+      modeBox = bar.element; modeReset = bar.buttons.reset;
     }
     if (!modeBox.isConnected) element.insertBefore(modeBox, requests);
     modeReset.disabled = viewer || runtime.connection !== 'connected'
       || !['idle', 'completed', 'failed', 'interrupted'].includes(runtime.state);
   }
-  const requests = document.createElement('div');
-  const error = document.createElement('div'); error.className = 'claude-native-error';
-  error.style.color = '#e88'; error.setAttribute('role', 'alert');
-  const errorRow = document.createElement('div'); errorRow.className = 'native-dismissible-notice';
-  const dismiss = document.createElement('button'); dismiss.type = 'button'; dismiss.textContent = '忽略本次';
-  dismiss.className = 'native-notice-dismiss';
-  dismiss.title = '隐藏本次提示，保留实际状态；不会重发消息';
-  errorRow.append(error, dismiss);
+  const requests = document.createElement('div'); requests.className = 'claude-native-requests';
+  // 报错一行：「出错了」+ 一句话（点一下展开全文）+ ×；× 只隐藏这一次，不改实际状态、不重发。
+  const error = document.createElement('div'); error.className = 'claude-native-error'; error.setAttribute('role', 'alert');
+  error.title = '点一下看全文';
+  const errorRow = document.createElement('div'); errorRow.className = 'native-strip is-error native-dismissible-notice';
+  const errorTag = document.createElement('span'); errorTag.className = 'native-strip-tag'; errorTag.textContent = '出错了';
+  const errorActions = document.createElement('span'); errorActions.className = 'native-strip-actions';
+  const dismiss = document.createElement('button'); dismiss.type = 'button'; dismiss.textContent = '×';
+  dismiss.className = 'native-strip-x native-notice-x native-notice-dismiss';
+  dismiss.title = '隐藏这次提示（保留实际状态，不会重发消息）'; dismiss.setAttribute('aria-label', dismiss.title);
+  errorActions.append(dismiss);
+  errorRow.append(errorTag, error, errorActions);
+  error.addEventListener('click', () => toggleClass(errorRow, 'is-open', !String(errorRow.className).includes('is-open')));
   let currentSession = null;
   dismiss.addEventListener('click', () => { dismissNativeNotice(currentSession, error.textContent); refreshVisibility(); });
   let displayedActionError = null;
@@ -66,12 +68,17 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
   let viewer = false;
   const forms = new Map();
   const pendingForms = new WeakSet();
+  // 用户收起的决策卡（ESC 或「收起」）：卡片节点仍留在 forms 里，展开后原样回来。
+  const folded = new Set();
+  const foldedStrips = new Map();
+  const refold = () => { signature = ''; if (currentSession) update(currentSession); };
   async function act(request, decision, button) {
     if(viewer)return;
     const form = button.closest('form');
     if (pendingForms.has(form)) return;
     pendingForms.add(form);
-    form.querySelectorAll('button,input,textarea,select').forEach(control => { control.disabled = true; });
+    const notFold = control => !/\bnative-card-fold\b/.test(String(control.className || ''));
+    form.querySelectorAll('button,input,textarea,select').forEach(control => { if (notFold(control)) control.disabled = true; });
     error.textContent = '';
     try {
       const result = await ipcRenderer.invoke('claude-native:respond', { sessionId, requestId: request.id,
@@ -79,7 +86,7 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
       if (!result?.ok) throw new Error(result?.error || '操作未确认');
     } catch (failure) {
       error.textContent = failure.message; pendingForms.delete(form);
-      form.querySelectorAll('button,input,textarea,select').forEach(control => { control.disabled = viewer; });
+      form.querySelectorAll('button,input,textarea,select').forEach(control => { if (notFold(control)) control.disabled = viewer; });
     }
     refreshVisibility();
   }
@@ -110,9 +117,15 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
     if (next === signature) { refreshVisibility(); return; }
     signature = next;
     const children = [];
+    const liveKeys = new Set();
+    const foldedFor = key => {
+      if (!foldedStrips.has(key)) foldedStrips.set(key, createFoldedStrip(document, forms.get(key), () => { folded.delete(key); foldedStrips.delete(key); refold(); }));
+      return foldedStrips.get(key);
+    };
     for (const request of activeRequests) {
       const key = JSON.stringify([runtime.epoch, request.id, request.submissionId]);
-      if (forms.has(key)) { children.push(forms.get(key)); continue; }
+      liveKeys.add(key);
+      if (forms.has(key)) { children.push(folded.has(key) ? foldedFor(key) : forms.get(key)); continue; }
       const box = document.createElement('form'); box.dataset.requestId = request.id;
       box.className = 'codex-native-request';
       box.dataset.epoch = String(runtime.epoch);
@@ -123,8 +136,9 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
         return node;
       };
       const actions = el('div', null, 'codex-native-actions');
-      const addButton = (label, type, onClick) => {
-        const b = el('button', label); b.type = type; b.disabled = viewer;
+      // 决策卡按钮分三档：主按钮（允许、提交）醒目，其余普通，取消 / 跳过 / 不登录只是一行字。
+      const addButton = (label, type, onClick, tone = '') => {
+        const b = el('button', label, tone ? 'is-' + tone : null); b.type = type; b.disabled = viewer;
         if (onClick) b.addEventListener('click', () => onClick(b));
         actions.append(b); return b;
       };
@@ -139,22 +153,22 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
         if (p.mode === 'url') {
           if (p.url) box.append(el('p', p.url, 'codex-native-field'));
           if (p.url && /^https?:\/\//i.test(p.url)) addButton('打开验证页面', 'button', () => openUrl(p.url));
-          addButton('我已完成', 'button', b => act(request, { action: 'accept' }, b));
-          addButton('不登录', 'button', b => act(request, { action: 'decline' }, b));
+          addButton('我已完成', 'button', b => act(request, { action: 'accept' }, b), 'primary');
+          addButton('不登录', 'button', b => act(request, { action: 'decline' }, b), 'quiet');
         } else {
           const schema = p.requestedSchema || { type: 'object', properties: {} };
           const shared = require('./elicitation-form');
           const fields = shared.buildElicitationFields({ form: box, node: el, schema, order: p.propertyOrder, disabled: viewer });
           for (const field of fields) if (field.input.parentNode?.style) field.input.parentNode.style.display = 'block';
-          const submit = addButton('提交', 'submit');
+          const submit = addButton('提交', 'submit', null, 'primary');
           box.addEventListener('submit', event => {
             event.preventDefault();
             if (!box.reportValidity()) return;
             try { act(request, shared.readElicitationAnswer(fields, schema), submit); }
             catch (failure) { error.textContent = failure.message; refreshVisibility(); }
           });
-          addButton('跳过', 'button', b => act(request, { action: 'decline' }, b));
-          addButton('取消', 'button', b => act(request, { action: 'cancel' }, b));
+          addButton('跳过', 'button', b => act(request, { action: 'decline' }, b), 'quiet');
+          addButton('取消', 'button', b => act(request, { action: 'cancel' }, b), 'quiet');
         }
       } else if (request.method === 'claude/requestUserInput') {
         box.append(el('strong', 'Claude 需要你回答'));
@@ -169,7 +183,7 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
           input.disabled = viewer;
           label.append(input); box.append(label); inputs.push([question.question, input]);
           for (const option of question.options || []) {
-            const choose = el('button', option.label); choose.type = 'button';
+            const choose = el('button', option.label, 'native-choice'); choose.type = 'button';
             choose.title = option.description || '';
             choose.addEventListener('click', () => {
               if (viewer || pendingForms.has(box)) return;
@@ -185,7 +199,7 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
             if (option.description) box.append(el('span', option.description, 'codex-native-field'));
           }
         }
-        const allow = addButton('提交回答', 'submit');
+        const allow = addButton('提交回答', 'submit', null, 'primary');
         addButton('拒绝', 'button', b => act(request, { behavior: 'deny' }, b));
         box.addEventListener('submit', event => {
           event.preventDefault();
@@ -205,14 +219,14 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
           const rows = require('../core/human-readable').humanFields(request.raw.input, { max: 6 });
           for (const [label, value] of rows) {
             const line = el('p');
-            const key = el('span', label + '：'); key.style.color = 'var(--text-muted)';
+            const key = el('span', label + '：', 'codex-native-field');
             const val = el('b', value); val.style.overflowWrap = 'anywhere';
             line.append(key, val); box.append(line);
           }
           // 多行命令全文、改文件的差异预览：与卡片里的批准框同一份内容。
           const detailHtml = live.permDetail(request, escapeHtml);
           if (detailHtml) { const detail = el('div', null, 'turn-perm'); detail.innerHTML = detailHtml; box.append(detail); }
-          const raw = el('details');
+          const raw = el('details', null, 'native-raw');
           const detail = el('pre', JSON.stringify(request.raw.input, null, 2));
           detail.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:18vh;overflow:auto';
           raw.append(el('summary', '查看原始请求'), detail); box.append(raw);
@@ -227,7 +241,7 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
         box.append(note);
         const respond = (action, b) => act(request, live.claudePermissionDecision(request, action, action === 'deny' ? note.value : ''), b);
         // 批准只能显式点按钮：理由框里按回车不能隐式提交成「允许」（表单的默认提交一律拦掉）。
-        addButton(plan ? '批准并执行' : '允许本次', 'button', b => respond('allow', b));
+        addButton(plan ? '批准并执行' : '允许本次', 'button', b => respond('allow', b), 'primary');
         if (plan) addButton('批准并自动改文件', 'button', b => respond('allow-edits', b));
         const denyButton = addButton(plan ? '带意见打回' : '拒绝', 'button', b => respond('deny', b));
         box.addEventListener('submit', event => event.preventDefault());
@@ -238,15 +252,17 @@ function createClaudeNativeControls({ sessionId, ipcRenderer, onHistory, onResto
           if (!viewer && !pendingForms.has(box)) respond('deny', denyButton);
         });
       }
-      box.append(actions);
+      box.append(actions, createFoldButton(document, () => { folded.add(key); refold(); }));
       forms.set(key, box); children.push(box);
     }
     const focused = document.activeElement;
-    const keep = new Set(children);
-    for (const [key, form] of forms) if (!keep.has(form)) forms.delete(key);
+    for (const key of [...forms.keys()]) if (!liveKeys.has(key)) { forms.delete(key); folded.delete(key); foldedStrips.delete(key); }
     children.forEach((child,index) => {
       if (requests.children[index] !== child) requests.insertBefore(child,requests.children[index] || null);
+      if (String(child.tagName || '').toUpperCase() !== 'FORM') return;
       child.querySelectorAll('button,input,textarea,select').forEach(control => {
+        // 「收起」只是看的动作，观看者也能点。
+        if (/\bnative-card-fold\b/.test(String(control.className || ''))) return;
         control.disabled = viewer || pendingForms.has(child);
       });
     });

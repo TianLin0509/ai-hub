@@ -31,6 +31,13 @@ function parseSystemProxy(regText) {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : 'http://' + value;
 }
 
+// 启动时同步读一次系统代理（发行版没填代理时沿用，见 core/system-proxy-fallback.js）；只在启动路径用一次，约 0.1 秒。
+function readSystemProxySync(execFileSync = childProcess.execFileSync) {
+  if (process.platform !== 'win32') return '';
+  try { return parseSystemProxy(execFileSync('reg.exe', ['query', INTERNET_SETTINGS], { windowsHide: true, timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })); }
+  catch { return ''; }
+}
+
 // 已连上的 VPN 网卡：每行「网卡描述|IPv4」。
 const VPN_ADAPTER_SCRIPT = [
   "$ErrorActionPreference = 'SilentlyContinue'",
@@ -84,4 +91,4 @@ function createWindowsNetworkContext(options = {}) {
   return { systemProxy, tunnel };
 }
 
-module.exports = { createWindowsNetworkContext, parseSystemProxy, parseVpnAdapters, parseXgateRunning };
+module.exports = { createWindowsNetworkContext, parseSystemProxy, readSystemProxySync, parseVpnAdapters, parseXgateRunning };

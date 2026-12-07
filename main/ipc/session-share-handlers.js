@@ -22,7 +22,8 @@ function registerSessionShareIpc(ipcMain, deps = {}) {
     let candidates = [];
     try { candidates = (deps.claudeEnvCandidates ? deps.claudeEnvCandidates() : []) || []; }
     catch (error) { throw new Error('没能确认可用的 Claude 账号，已停止：' + briefError(error)); }
-    if (!candidates.length) candidates = [{ label: 'Hub 默认账号', env: null }];
+    // 默认环境也要带上 Hub「设置 → HTTP 代理」（会话按它走；只在设置里填代理的新用户，没它分享包连不出去，2026-12-07 验收）。
+    if (!candidates.length) candidates = [{ label: 'Hub 默认账号', env: require('../../core/system-proxy-fallback').fillHubProxy({ ...process.env }, require('../../core/hub-config').getConfig().proxy) }];
     const errors = [];
     for (const candidate of candidates.slice(0, 3)) {
       try { return await share.claudeRunner({ env: candidate.env || undefined })(prompt); }

@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1+. No Node, Git, admin rights or existing Hub required.
 [CmdletBinding()]
 param(
-  [ValidatePattern('^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version = 'v1.2.0',
+  [ValidatePattern('^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$Version = 'v1.3.0',
   [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Programs\AIHubCommunity'),
   [string]$PackagePath,
   [string]$ChecksumPath,
@@ -179,7 +179,7 @@ try {
     [Diagnostics.Process]::Start($launch) | Out-Null
     $launched=$true
   }
-  Write-Receipt @{ schemaVersion=1; ok=$true; version=$tag; directory=$target; executable=$exe; archiveSha256=$actual; reused=$reused; packageSource=$packageSource; launchRequested=$launched; gpu=$(if ($DisableGpu) { 'disabled' } else { 'default' }); auth='not_checked'; model='not_checked'; next='Open the desktop shortcut AI Hub next time. In Hub, refresh CLI detection, open Accounts, complete official login, and send one test message.' }
+  Write-Receipt @{ schemaVersion=1; ok=$true; version=$tag; directory=$target; executable=$exe; archiveSha256=$actual; reused=$reused; packageSource=$packageSource; launchRequested=$launched; gpu=$(if ($DisableGpu) { 'disabled' } else { 'default' }); auth='not_checked'; model='not_checked'; next=$(if ($NoShortcut) { "Next time start $exe (no desktop shortcut was created)." } else { 'Open the desktop shortcut AI Hub next time.' }) + ' In Hub, refresh CLI detection, open Accounts, complete official login, and send one test message.' }
   $success = $true
   exit 0
 } catch {

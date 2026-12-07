@@ -26,33 +26,44 @@
   box-shadow: 0 0 0 2px var(--bg-surface, #fff);
 }
 
-/* ③ 对话流里的决策卡：跟在最后一张卡片下面，处理后变灰并留一行记录。 */
-.channel-decisions { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px 52px; max-width: 760px; }
+/* ③ 对话流里的决策卡：跟在最后一张卡片下面，处理后变灰并留一行记录。
+   */
+.channel-decisions { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 10px 52px; max-width: 760px; }
 .channel-decision {
-  border: 1px solid rgba(var(--rgb-brand, 52, 120, 246), .28);
-  background: rgba(var(--rgb-brand, 52, 120, 246), .05);
-  border-radius: 8px;
-  padding: 10px 14px;
-  font-size: 13px;
-  line-height: 1.6;
+  box-sizing: border-box;
+  border: 1px solid var(--border-subtle, #e5e9ee);
+  background: var(--surface-card, #fff);
+  border-radius: var(--radius-md, 8px);
+  box-shadow: 0 1px 2px rgba(var(--rgb-shadow, 20, 20, 20), .06);
+  padding: 8px 34px 8px 12px;
+  font: 12.5px/1.55 var(--font-sans, inherit);
   color: var(--fg-default);
 }
-.channel-decision-title { font-weight: 700; margin-bottom: 3px; color: var(--fg-strong, inherit); }
-.channel-decision-desc { color: var(--fg-muted); font-size: 12.5px; white-space: pre-line; }
-.channel-decision-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.channel-decision-title { display: flex; align-items: center; gap: 6px; margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--fg-strong, inherit); }
+.channel-decision-title::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--status-warning, #d08a1e); }
+.channel-decision-desc { color: var(--fg-muted); font-size: 12px; white-space: pre-line; overflow-wrap: anywhere; }
+.channel-decision-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
 .channel-decision-actions button {
+  height: 26px; min-height: 0; margin: 0;
   border: 1px solid var(--border-mid);
-  background: var(--bg-surface, #fff);
+  background: var(--surface-card, var(--bg-surface, #fff));
   color: var(--fg-default);
   border-radius: 6px;
-  padding: 4px 12px;
-  font: inherit;
-  font-size: 12.5px;
+  padding: 0 12px;
+  font: 500 12px/24px var(--font-sans, inherit);
   cursor: pointer;
 }
-.channel-decision-actions button.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink, #fff); }
+.channel-decision-actions button:hover:not(:disabled) { background: var(--surface-hover, #edf1f6); }
+.channel-decision-actions button.primary { background: var(--cta-bg, var(--brand)); border-color: var(--cta-border, var(--brand)); color: var(--cta-fg, var(--brand-ink, #fff)); }
+.channel-decision-actions button.primary:hover:not(:disabled) { background: var(--cta-bg-hover, var(--brand-hover, var(--brand))); }
 .channel-decision-actions button:disabled { opacity: .55; cursor: default; }
-.channel-decision-done { margin-top: 6px; color: var(--fg-muted); font-size: 12.5px; }
+.channel-decision-done { margin-top: 4px; color: var(--fg-muted); font-size: 12px; }
+/* 一张卡三行变两行：标题和按钮同一行（按钮靠右），说明一句小字在下面。 */
+.channel-decision { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; align-items: center; }
+.channel-decision > .channel-decision-title { grid-column: 1; grid-row: 1; min-width: 0; }
+.channel-decision > .channel-decision-actions { grid-column: 2; grid-row: 1; margin-top: 0; flex-wrap: nowrap; }
+.channel-decision > .channel-decision-desc { grid-column: 1 / -1; grid-row: 2; }
+.channel-decision > .channel-decision-done { grid-column: 1 / -1; grid-row: 3; }
 .channel-decision.done { opacity: .62; }
 
 /* 后台视图顶部的「在终端里接管 / 回到卡片」：跟随主题的品牌色描边按钮，浅色与深色后台都清楚。 */
@@ -123,4 +134,6 @@
 .channel-queued-action.channel-queued-now { color: var(--brand, #3478f6); }
 /* 2026-12-05：决策卡右上角 ×（只隐藏本窗口里的这张卡） */
 .channel-decision { position: relative; }
-.channel-decision-close { position: absolute; top: 4px; right: 6px; }
+.channel-decision-close { position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; min-height: 0; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg-faint, #8a8a8a); font: 15px/22px var(--font-sans, inherit); cursor: pointer; }
+.channel-decision-close:hover { background: var(--surface-hover, #edf1f6); color: var(--fg-strong, #222a36); }

@@ -141,6 +141,10 @@ function createTurnCardRenderer(options = {}) {
     formatTime: ts => formatAbsoluteTime(ts), avatarSrc: (kind, model) => chatAvatarSrc(kind, { model }),
     postProcess: slot => { if (typeof wrapPathLinksInElement === 'function') wrapPathLinksInElement(slot, { sessionId: slot.closest('.turn-card')?.dataset.sessionId }); },
   };
+  // 相邻程序消息分组人人都有，必须放在下面的 @public-strip 段外面：2026-12-07 它曾写在段里，公开版导出时声明被剥掉、
+  // 调用还在，结构化卡片一渲染就 ReferenceError（Antigravity 回答整张空白，a1 实测发现）。
+  const noticeGroups = require('./notice-groups').createNoticeGrouper({ doc, win, escapeHtml });
+  if (!options.root) win._noticeGroups = noticeGroups;
   const bridgeThreads = { act: async () => {}, schedule: () => {} };
   if (!options.root) win._bridgeThreads = bridgeThreads;
 
@@ -916,8 +920,15 @@ function renderTurnCard(turn) {
     ? `<ol class="notice-items">${digest.items.map(x => `<li><details class="notice-item"><summary><b class="notice-item-from">${escapeHtml(x.from.name || x.from.code)}</b><span class="notice-item-line">${escapeHtml(x.summary)}</span>${x.at ? `<span class="notice-item-at">${escapeHtml(x.at)}</span>` : ''}</summary><div class="notice-item-body">${renderMarkdownPreservingLocalPaths(x.text || '')}</div></details></li>`).join('')}</ol>`
       + `<details class="notice-raw"><summary>原始消息（发给模型的格式）</summary>${body}</details>`
     : '';
+  // 会话互发、Hub 告警等展开后只显示事情本身：写给 AI 的说明句去掉（发送方已在卡头），原文收进小字二级折叠（2026-12-07）。
+  const cleanText = teamFold && !itemsHtml ? require('./team-notice-identity').noticeBody(turn.assistantContext?.userText ?? turn.text) : null;
+  const cleanHtml = cleanText != null
+    ? require('./conversation-message-view').renderMessageBody(cleanText || '（空消息）',
+      {isUser,collapseLong:false,escapeHtml,renderMarkdown:renderMarkdownPreservingLocalPaths})
+      + `<details class="notice-raw"><summary>原始全文（发给模型的格式）</summary>${body}</details>`
+    : '';
   const foldedBody = teamFold
-    ? `<details class="team-notice-fold"><summary class="team-notice-line" title="${escapeHtml(rowTip || '点击展开完整消息')}">${escapeHtml(rowLine)}</summary><div class="team-notice-full">${itemsHtml || body}</div></details>`
+    ? `<details class="team-notice-fold"><summary class="team-notice-line" title="${escapeHtml(rowTip || '点击展开完整消息')}">${escapeHtml(rowLine)}</summary><div class="team-notice-full">${itemsHtml || cleanHtml || body}</div></details>`
     : body;
   const attachments = isUser ? renderImageAttachments(turn.attachments, { escapeHtml, cwd: turn.attachmentCwd }) : '';
   // 程序注入的消息折成一行后，不再另挂「本轮请求」那一行（展开后正文就是原文）。

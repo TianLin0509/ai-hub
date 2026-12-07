@@ -60,6 +60,21 @@ function withModel(kind,defaults,{model,effort}){
 function assistantProfile(kind,saved,defaults={}){
   return pick(kind,saved||{},{...defaults,...(ASSISTANT_DEFAULTS[kind]||{})});
 }
+// 前台按产品名说 AI（2026-12-07 成员版验收：「帮我新开一个 Antigravity 会话」被填成 model=Antigravity，
+// 按默认的 Claude 校验后报「没有这个模型」）：kind 认产品名与简称；model 写成产品名或种类名时当作选种类，模型用该种类默认。
+const KIND_ALIASES={antigravity:'gemini',agy:'gemini','gemini-cli':'gemini','claude-code':'claude','codex-cli':'codex'};
+function kindFromName(name){
+  const key=String(name||'').trim().toLowerCase();
+  if(!key)return null;
+  return KIND_ALIASES[key]||(require('../ai-kinds').ALL_AI_KINDS.includes(key)?key:null);
+}
+function normalizeKindRequest(request={}){
+  const out={...request};
+  if(out.kind!==undefined&&kindFromName(out.kind))out.kind=kindFromName(out.kind);
+  const fromModel=out.model!==undefined?kindFromName(out.model):null;
+  if(fromModel){out.kind=fromModel;delete out.model;}
+  return out;
+}
 function taskKind({tier,kind}={}){
   const name=tier||'deep';
   if(!TASK_TIERS[name])throw new Error('档位只能是 fast / standard / deep');
@@ -84,4 +99,4 @@ function phoneCatalog(kinds,defaultsFor=()=>({})){
     return{kind,label:getKindLabel(kind),models,efforts:effortsFor(kind,fallback.model),defaultModel:fallback.model,defaultEffort:fallback.effort};
   });
 }
-module.exports={ASSISTANT_DEFAULT_KIND,ASSISTANT_DEFAULTS,TASK_TIERS,EFFORT_LABELS,effortsFor,validModel,pick,withModel,assistantProfile,taskKind,resolveTask,describe,phoneCatalog};
+module.exports={ASSISTANT_DEFAULT_KIND,ASSISTANT_DEFAULTS,TASK_TIERS,EFFORT_LABELS,effortsFor,validModel,pick,withModel,assistantProfile,taskKind,resolveTask,describe,phoneCatalog,normalizeKindRequest};

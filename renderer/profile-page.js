@@ -92,7 +92,14 @@ function heatHtml(heat, cls = '') {
 const legend = '<span class="pf-legend">少<i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i>多</span>';
 function avatarHtml(vm, cls = '') {
   // 有桌宠就用桌宠形象当头像，图盖在名字上面；图加载不了时露出名字。
-  return `<span class="pf-avatar ${cls}">${esc(vm.initials)}${vm.petRole ? `<img src="assets/hub-pet/thumbs/${esc(vm.petRole)}.webp" alt="" draggable="false" onerror="this.remove()">` : ''}</span>`;
+  return `<span class="pf-avatar ${cls}">${esc(vm.initials)}${vm.petRole ? `<img src="assets/hub-pet/thumbs/${esc(vm.petRole)}.webp" alt="" draggable="false">` : ''}</span>`;
+}
+// 形象图取不到时去掉它、露出名字。不用内联 onerror：页面 CSP 不许内联事件，原来的写法从没生效（2026-12-07 发行版缺图时露出坏图标）。
+function dropBrokenImages(root) {
+  for (const img of root ? root.querySelectorAll('.pf-avatar img, .pf-pet-art img, .pf-evolution-art img') : []) {
+    if (img.complete && img.naturalWidth === 0 && img.getAttribute('src')) { img.remove(); continue; }
+    img.addEventListener('error', () => img.remove(), { once: true });
+  }
 }
 function levelHtml(vm) {
   return `<div class="pf-level">
@@ -250,6 +257,7 @@ function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = (
     briefNow = brief;
     const name = brief.name || '个人', vm = { initials: initials(brief.name), petRole: brief.pet && brief.pet.available ? brief.pet.role : '' };
     btn.querySelector('[data-slot="avatar"]').innerHTML = avatarHtml(vm) + (brief.fresh ? '<i class="pf-entry-dot"></i>' : '');
+    dropBrokenImages(btn);
     btn.querySelector('[data-slot="name"]').textContent = name;
     btn.querySelector('[data-slot="lv"]').textContent = 'Lv.' + brief.level;
     btn.title = `${name} · Lv.${brief.level} ${brief.rankName}${brief.fresh ? ` · ${brief.fresh} 枚新成就` : ''}\n点开看等级、成就和使用记录`;
@@ -315,6 +323,7 @@ function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = (
     // 正在改称呼时不重画，免得把输入框冲掉
     if (page.querySelector('.pf-name-input')) return;
     page.innerHTML = pageHtml(vmNow(), selected, tab);
+    dropBrokenImages(page);
   }
   async function load() { const r = await call('state'); state = { snapshot: r.snapshot, brief: r.brief, extra: r.extra }; render(); paintEntry(r.brief); }
   function place() {

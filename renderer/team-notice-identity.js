@@ -62,7 +62,11 @@ function systemSummary(value) {
 // - 回复提醒（--watch）「【Hub 回复提醒】你关注的会话「标题」（短编号）回复了：」；送达失败与编排派活「【Hub 通知】」
 // - 前台派工「【任务 T-…｜来自前台】标题」「【前台相关并行派工】」（core/hub-assistant）
 // - 组队里 Hub 单发的「【组队说明 · 来自 Hub】」「【负责人登记 · 来自 Hub】」「【回到队里 · 新任务】」「【赛马结果 · 计划 …】」
-const PEER = /^【来自会话 ([^\n]*?)（([0-9a-zA-Z-]{1,12})）】/;
+// 发送方标记按「紧跟完整说明句」定界：标题里自带的「（v2）」不会截断，首行末尾跨项目唤醒原因里的「（R2）】」也不会被吃进标题。
+// 没有说明句的（用户自己打的「【来自会话…】」）按最短匹配兜底。
+const PEER_ANCHORED = /^【来自会话 ([^\n]*?)（([0-9a-zA-Z-]{1,12})）】(?=这条消息由另一个 Hub 会话经 hub 命令发来)/;
+const PEER_LAZY = /^【来自会话 ([^\n]*?)（([0-9a-zA-Z-]{1,12})）】/;
+const matchPeer = value => value.match(PEER_ANCHORED) || value.match(PEER_LAZY);
 const PEER_PREAMBLE = /^这条消息由另一个 Hub 会话经 hub 命令发来，不是用户本人。[^\n]*/;
 // 会话标题里可能自带「」（如「修复「复制」按钮」），按最后的「」（短编号）回复了」定界。
 const WATCH = /^【Hub 回复提醒】你关注的会话「([^\n]*?)」（([0-9a-zA-Z-]{1,12})）回复了[：:]?/;
@@ -81,7 +85,7 @@ function firstLine(text) {
 // 返回 { kind, summary, from }，认不出返回 null。from 是发送方短名字，卡片署名和摘要行都用它。
 function relaySummary(value) {
   let m;
-  if ((m = value.match(PEER))) {
+  if ((m = matchPeer(value))) {
     const title = m[1].trim() || '未命名会话';
     const rest = value.slice(m[0].length).replace(PEER_PREAMBLE, '');
     return { kind: 'peer', from: `「${title}」`, summary: clip(firstLine(rest) || '（空消息）') };
@@ -229,7 +233,7 @@ function noticeDigest(text) {
   const fold = teamNoticeSummary(value);
   if (!fold) return null;
   let m;
-  if ((m = value.match(PEER))) {
+  if ((m = matchPeer(value))) {
     const title = m[1].trim() || '未命名会话';
     const rest = value.slice(m[0].length).replace(PEER_PREAMBLE, '');
     return { kind: 'peer', sender: title, senderTitle: title, senderCode: '', jump: { short: m[2], title }, count: 1, senders: 1, summary: readable(firstLine(rest)) || '（空消息）', at: '', items: [] };
@@ -253,6 +257,26 @@ function noticeDigest(text) {
   const summary = readable(fold.summary.replace(/^(?:Hub 通知|前台派工|组队开工)\s*[·：:]\s*/, ''));
   return { kind: fold.kind === 'notice' ? 'glasses' : fold.kind, sender, senderTitle: sender, senderCode: '', jump: null, count: 1, senders: 1, summary, at: '', items: [] };
 }
+// 发送方已在卡头那一行，正文只留事情本身。原文由卡片放进二级折叠。没有可去掉的说明时返回 null（照原文显示）。
+function noticeBody(text) {
+  const value = normalize(text);
+  const drop = (rest) => rest.replace(/^[^\n]*\n?/, '').replace(/^\s+/, '');
+  let m;
+  if ((m = matchPeer(value))) {
+    // 没有紧跟完整说明句的不是会话互发（可能是用户自己打的「【来自会话…】」）：照原文显示。
+    const rest = value.slice(m[0].length);
+    return PEER_PREAMBLE.test(rest) ? drop(rest) : null;
+  }
+  if ((m = value.match(SYSTEM))) {
+    const rest = value.slice(m[0].length);
+    const head = rest.split('\n')[0].trim();
+    // 首行剩下的是写给模型的指令（或负责人交卷的「负责人「X」（会话 …）」抬头，卡头已写）：整行去掉；否则是正文，保留。
+    const body = SYSTEM_PREAMBLE.test(head) || /^负责人「[^」]+」/.test(head) || !head ? drop(rest) : rest.replace(/^\s+/, '');
+    // 只有一行的提示剥完就空了：保留原文那一行，不显示成「（空消息）」。
+    return body || rest.replace(/^\s+/, '') || null;
+  }
+  return null;
+}
 // 一句人话描述一条程序消息（「可能没送到」卡片用）：m13（R2-B Anti复审）17:17 发来的 4 条团队消息。
 function noticeSentence(text) {
   const d = noticeDigest(text);
@@ -267,4 +291,4 @@ function noticeSentence(text) {
   return { ...d, who, what, line };
 }
 
-module.exports = { promptNoticeOfTurn, teamNoticeSender, isTeamMessage, teamNoticeSummary, noticeDigest, noticeSentence, teamBatchItems, readableSummary: readable };
+module.exports = { noticeBody, promptNoticeOfTurn, teamNoticeSender, isTeamMessage, teamNoticeSummary, noticeDigest, noticeSentence, teamBatchItems, readableSummary: readable };

@@ -315,6 +315,8 @@ const wakeSurface = require('./wake-surface').createWakeSurface({
   getSession: id => sessions.get(id),
   getActiveSessionId: () => activeSessionId,
   onRetry: id => { if (sessions.get(id)?.status === 'dormant') void wakeDormantChecked(id); },
+  // 唤醒进度写在输入框状态行（paintComposer 读 wakeSurface.lineFor），状态一变就重画（按帧合并）。
+  onChange: () => scheduleFloatingBarState(),
 });
 const CODEX_BOTTOM_LOCK_EPSILON = 24;
 const CODEX_SCROLL_INTENT_MS = 1500;
@@ -983,6 +985,8 @@ function preserveAndClearTerminalPanel() {
   terminalPanelEl.style.setProperty('--fi-bar-h', '0px');
   terminalPanelEl.style.setProperty('--term-header-h', '0px');
   preserved.forEach(el => terminalPanelEl.appendChild(el));
+  // 输入栏随面板一起清掉了：右下角提示的避让也归零，不悬在半空。（单测会把本函数单独抽出来跑，那里没有它。）
+  if (typeof syncCornerNoticeLift === 'function') syncCornerNoticeLift();
 }
 const btnNew = document.getElementById('btn-new');
 const menuEl = document.getElementById('new-session-menu');
@@ -3689,15 +3693,7 @@ async function loadSessionHistoryToOverlayUnserialized(sessionId, opts = {}) {
   };
 
   // 手机发过话的会话：先取回 Hub 记下的手机原文，用户卡片才能标「手机」（每个会话只取一次，之后靠推送）。
-  if (!window._phonePromptsLoaded) window._phonePromptsLoaded = new Set();
-  if (!window._phonePromptsLoaded.has(sessionId)) {
-    window._phonePromptsLoaded.add(sessionId);
-    try {
-      require('../core/phone-prompt-origin').remember(sessionId,
-        await ipcRenderer.invoke('assistant:phone-session-prompts', sessionId));
-    } catch (err) { console.warn('[phone-prompt-origin] load failed:', err && err.message); }
-    if (isStaleLoad()) return { mounted: 0, error: 'stale load' };
-  }
+  // 纯净版不带手机端（main.js 里 registerPhoneIpc 在纯净版剥离段里），这里也一起剥掉，免得每开一个会话都报「没有处理函数」。
 
   // 5. invoke IPC (let main.js apply default opts: limit:50, fromTail:true)
   const refreshTurnIds=view.changed && view.hydrated && session?.runtimeBackend==='codex-app-server'
@@ -5267,12 +5263,40 @@ document.addEventListener('click', (e) => {
 
 // 卡片层要按 header / 输入栏的**实测**高度让位，不能写死常量。
 // 详见 styles/card-view.css 里 .msg-overlay 的注释。
+// 输入栏自己的子元素，加上挂在内容栈里、绝对定位浮在输入栏上方的提示带（Claude 操作区、终端「等你操作」）：
+// 都算进输入栏占位，对话区和右侧问题目录才会让开，不被提示带盖住最后几行（2026-12-07）。
+function floatingBarChromeParts(bar) {
+  return [...bar.children, ...bar.querySelectorAll(':scope > .fi-content-stack > .codex-native-controls')];
+}
+
+// 右下角小提示（提示栈、重启细条）避开输入栏和它上方的提示带：输入栏伸到右下角时，把提示抬到它们上方 10px。
+function syncCornerNoticeLift() {
+  let lift = 0;
+  for (const bar of document.querySelectorAll('.floating-input-bar.visible')) {
+    // 折叠的输入栏高度为 0 但展开按钮和待批卡片还在：按仍然可见的部分算，不整条跳过。
+    if (!bar.isConnected || getComputedStyle(bar).display === 'none') continue;
+    const rect = bar.getBoundingClientRect();
+    // 提示最宽约 440px 贴右边：输入栏右边不进这一段就碰不到，不用抬。
+    if (rect.right < window.innerWidth - 440) continue;
+    let top = rect.top;
+    for (const part of floatingBarChromeParts(bar)) {
+      if (getComputedStyle(part).display === 'none') continue;
+      const box = part.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0) top = Math.min(top, box.top);
+    }
+    lift = Math.max(lift, Math.ceil(window.innerHeight - top + 10));
+  }
+  // 上限：提示上方至少留 240px（顶栏 + 一条提示），矮窗口里宁可压住提示带上沿，也不把提示顶出窗口、点不到 ×。
+  lift = Math.min(lift, Math.max(0, window.innerHeight - 240));
+  document.documentElement.style.setProperty('--hub-corner-lift', `${lift}px`);
+}
+
 function measureFloatingBarVisualHeight(bar) {
   if (!bar || bar.classList.contains('composer-is-collapsed')) return 0;
   const barRect = bar.getBoundingClientRect();
   let top = barRect.top;
   let bottom = barRect.bottom;
-  for (const child of bar.children) {
+  for (const child of floatingBarChromeParts(bar)) {
     if (getComputedStyle(child).display === 'none') continue;
     const rect = child.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) continue;
@@ -5364,6 +5388,7 @@ function observeTerminalPanelChrome(panel, bar) {
     // 输入栏 display:none（只读会话）时自然是 0，overlay 就能铺到底。
     panel.style.setProperty('--term-header-h', `${header ? header.offsetHeight : 0}px`);
     panel.style.setProperty('--fi-bar-h', `${measureFloatingBarVisualHeight(bar)}px`);
+    if (typeof syncCornerNoticeLift === 'function') syncCornerNoticeLift();
   };
   apply();
   if (typeof ResizeObserver !== 'function') return { disconnect() {} };
@@ -5371,7 +5396,7 @@ function observeTerminalPanelChrome(panel, bar) {
   if (header) observer.observe(header);
   if (bar) {
     observer.observe(bar);
-    for (const child of bar.children) observer.observe(child);
+    for (const child of floatingBarChromeParts(bar)) observer.observe(child);
   }
   return observer;
 }
@@ -5805,6 +5830,8 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
       return;
     }
     if (kind === 'scroll-latest') { if (pane.history) pane.history(); else scrollToLatestTurn(terminal); return; }
+    // 唤醒失败的「重试」：点下去状态行立刻变「重试中…」（wakeSurface.retry 负责置灰与恢复）。
+    if (kind === 'wake-retry') { wakeSurface.retry(sessionId); return; }
     // 「核对连接 / 重连」：点下去立刻置灰改「核对中…」，结束再还原（P1-1「绝不没有响应」）；失败原因由 reconnectSession 弹 toast。
     if (kind === 'reconnect') {
       if (reconnectBusySessions.has(sessionId)) return;
@@ -6221,8 +6248,12 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
     const stopNotice = !live && session.runtimeBackend === 'claude-stream-json' && session.id === activeSessionId
       && !['running', 'starting', 'waiting', 'submitting'].includes(session.nativeRuntime?.state)
       ? require('./turn-info').lastStopNotice(window._sessionTurns) : null;
-    const statusLine = live ? `${live.text} · ${live.elapsed}${outboxNote}`
+    // 唤醒进行中 / 唤醒失败：状态行就写这一句（原来另浮一条唤醒条，和状态行重复，2026-12-07 去掉）。
+    const wakeLine = wakeSurface.lineFor(session.id);
+    const statusLine = wakeLine ? wakeLine.text : live ? `${live.text} · ${live.elapsed}${outboxNote}`
       : require('./channel-status').composeStatusText(channel, status.text, { inBackstage }) + (stopNotice ? ' · ' + stopNotice : '');
+    const wakeState = wakeLine ? (wakeLine.failed ? 'failed' : 'busy') : '';
+    if ((composer.dataset.wake || '') !== wakeState) { if (wakeState) composer.dataset.wake = wakeState; else delete composer.dataset.wake; }
     if ((composer.dataset.liveTone || '') !== (live?.tone || '')) composer.dataset.liveTone = live?.tone || '';
     // 阶段一变（思考 / 运行 / 输出 / 等批准）侧栏雷达跟着重画，与卡片、状态行同一时刻换口径。
     const livePhaseKey = live ? `${live.phase}|${live.text}` : '';
@@ -6243,7 +6274,10 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
     const baseStatusAction = channelAction && (channel.deferred || channel.forceAvailable) ? channelAction : status.action || channelAction;
     const plainStatusAction = channelAction && (channel.deferred || channel.forceAvailable) ? baseStatusAction : agyActions.primary || baseStatusAction;
     // 「继续被中断的这一轮」只在刚中断时出现，叠在原有优先级之外：压过「查看上一轮」这类普通动作（真机 12-03：被它挤掉过）。
-    const statusActionModel = channelAction && channel.interruptedTurn ? channelAction : plainStatusAction;
+    let statusActionModel = channelAction && channel.interruptedTurn ? channelAction : plainStatusAction;
+    // 唤醒中 / 唤醒失败：状态行只给「重试」（失败时），其他动作等唤醒完再出现。
+    if (wakeLine) statusActionModel = wakeLine.failed && wakeLine.canRetry
+      ? { kind: 'wake-retry', label: wakeLine.retrying ? '重试中…' : '重试', disabled: wakeLine.retrying, title: '再唤醒一次这个会话' } : null;
     if (composer.dataset.state !== status.state) composer.dataset.state = status.state;
     if ((composer.dataset.channel || '') !== (channel.channel || '')) composer.dataset.channel = channel.channel || '';
     if ((composer.dataset.channelTone || '') !== (channel.tone || '')) composer.dataset.channelTone = channel.tone || '';
@@ -6282,7 +6316,7 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
     const nativeNoticeText = nativeNotice ? require('./channel-status').shortReason(nativeNotice.text) : '';
     // 实况行已写明当前动作：本地响应与运行细节不再重复，告警、后台任务、原生提示照常保留。
     const detailText = [nativeNoticeText, live ? '' : localHealth, live ? '' : status.detail, jobsText, hookWarning, writingWarning, userContextWarning, session.claudeSwitchStatus?.message, require('./agy-recovery-ui').detailText(session, now)].filter(Boolean).join(' · ');
-    const detail = detailText ? `· ${detailText}` : '';
+    const detail = detailText && !wakeLine ? `· ${detailText}` : '';
     if (statusDetail.textContent !== detail) statusDetail.textContent = detail;
     statusDetail.hidden = !detail;
     if (statusActionModel) {
@@ -6300,14 +6334,14 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
     }
     const channelSecondary = require('./channel-status').channelSecondaryAction(channel);
     // 结果待核对时没有主按钮，只亮不显眼的「仍要重试」。
-    const secondary = channelSecondary || (statusActionModel === agyActions.primary || !agyActions.primary ? agyActions.secondary : null);
+    const secondary = wakeLine ? null : channelSecondary || (statusActionModel === agyActions.primary || !agyActions.primary ? agyActions.secondary : null);
     statusAction2.hidden = !secondary;
     statusAction2.dataset.actionKind = secondary ? secondary.kind : '';
     if (secondary && statusAction2.textContent !== secondary.label) statusAction2.textContent = secondary.label;
     statusAction2.classList.toggle('composer-status-action-quiet', !!secondary?.quiet);
     statusAction2.disabled = secondary?.disabled === true;
     if (statusAction2.title !== (secondary?.title || '')) statusAction2.title = secondary?.title || '';
-    const statusTitle = [channel.title, nativeNotice?.text, status.runtime.title, userContextWarning].filter(Boolean).join('\n');
+    const statusTitle = [wakeLine?.text, channel.title, nativeNotice?.text, status.runtime.title, userContextWarning].filter(Boolean).join('\n');
     if (statusRow.title !== statusTitle) statusRow.title = statusTitle;
     ptyAttention.update(session, runtime);
 
@@ -6625,9 +6659,9 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
     }
     const feedbackSequence = ++commandFeedbackSequence;
     commandFeedback.clear();
+    // /compact：进度只在状态行一处（「压缩中 · 已用 N 秒」，期间发的话照常进待发送细条）；不再另弹「压缩中」浮层
     const compactCommand = nativeCommand && ['claude-stream-json', 'agy-acp'].includes(sessions.get(sessionId)?.runtimeBackend) && /^\/compact(\s|$)/i.test(text.trim());
-    if (compactCommand) commandFeedback.show(text.trim(), '正在压缩上下文，一般 10–60 秒；进度看下方状态行。压缩期间可以照常输入，消息会排队，压完自动发出。', false, { title: '压缩中' });
-    else if (nativeCommand) commandFeedback.show(text.trim(), '正在执行…');
+    if (nativeCommand && !compactCommand) commandFeedback.show(text.trim(), '正在执行…');
 
     // 立即清 UI；原生会话继续在 Hub 输入框接收下一条消息。
     // 清空必须走 replaceContenteditableText（execCommand）：直接赋 textContent 会
@@ -7034,6 +7068,7 @@ function mountFloatingInput(sessionId, termContainer, terminal, pane = {}) {
       // 输入栏拆掉后变量必须归零，否则卡片层会一直给一条不存在的栏留空白。
       if (panel && bar.parentNode === panel) panel.style.setProperty('--fi-bar-h', '0px');
       if (bar.parentNode) bar.parentNode.removeChild(bar);
+      if (typeof syncCornerNoticeLift === 'function') syncCornerNoticeLift();
     },
   };
 }
@@ -11836,6 +11871,8 @@ ipcRenderer.on('hub:flush-workscene', (_event, { requestId } = {}) => {
 
 try { require('./boot-resume-gate').createBootResumeGate({ document, ipcRenderer }); } catch (error) { console.warn('[boot-resume-gate]', error?.message); }
 const restartController = require('./hub-restart-controller').createHubRestartController({document,ipcRenderer,
+  // 恢复后要核对的会话：「打开」直接切过去（与侧栏点开同一入口）。
+  openSession:id => { if (id) void openSessionById(id).catch(err => showToast(err?.message || '打开会话失败', 'error')); },
   flush:async () => {
     await Promise.all([...nativeDraftControllers.values()].map(controller=>controller.flush()));
     await persistWorkscene(true);
