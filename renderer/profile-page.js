@@ -3,6 +3,7 @@
 // 总览（我是谁、等级、成就墙、桌宠伙伴、12 周活跃）、成就（全部成就与进度）、足迹（功能、模型、每日经验、全年活跃）、名片（身份与段位之路）。
 // 名字按本机信息自动认（Git 用户名 → Claude 账号名 → 系统用户名），可就地改称呼；数据只留本机。页面只读主进程给的快照（main/profile-controller.js）。
 
+const { isBlockingModalOpen } = require('./modal-layer-guard');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = n => Number(n || 0).toLocaleString('en-US');
 const TIER = { bronze: '铜', silver: '银', gold: '金' };
@@ -228,7 +229,7 @@ function pageHtml(vm, selected, tab = 'home') {
 }
 
 function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = () => {}, showMessage }) {
-  let page = null, state = null, selected = '', tab = 'home', toastTimer = null, briefNow = null;
+  let page = null, state = null, selected = '', tab = 'home', briefNow = null;
   const call = async (channel, payload) => { const r = await ipcRenderer.invoke('profile:' + channel, payload); if (r && r.ok === false) throw new Error(r.error || '操作未完成'); return r; };
   const vmNow = () => viewModel(state.snapshot, state.brief, state.extra);
 
@@ -266,6 +267,14 @@ function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = (
       const b = event.target.closest('[data-pf]');
       if (b) { event.preventDefault(); void action(b.dataset.pf, b).catch(e => showMessage?.(e.message)); }
     });
+    document.addEventListener('keydown', event => {
+      if (!page || page.hidden || event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (page.querySelector('.pf-name-input')) return;
+      if (typeof document.querySelector === 'function' && document.querySelector('dialog[open], .hub-feedback-overlay')) return;
+      if (isBlockingModalOpen(document)) return;
+      event.preventDefault();
+      close();
+    });
   }
   async function action(name, button) {
     if (name === 'reidentify') {
@@ -276,8 +285,25 @@ function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = (
       const input = document.createElement('input'); input.className = 'pf-name-input'; input.maxLength = 20; input.value = old || slot.textContent; input.placeholder = '留空就用自动识别的名字';
       slot.replaceWith(input); input.focus(); input.select();
       let done = false;
-      const commit = async save => { if (done) return; done = true; if (save && input.value.trim() !== (old || slot.textContent)) { await call('set-nickname', { name: input.value }); } input.remove(); await load(); };
-      input.addEventListener('keydown', e => { if (e.key === 'Enter') void commit(true); else if (e.key === 'Escape') { e.stopPropagation(); void commit(false); } });
+      const commit = async save => {
+        if (done) return;
+        done = true;
+        try {
+          if (save && input.value.trim() !== (old || slot.textContent)) {
+            await call('set-nickname', { name: input.value });
+          }
+        } catch (err) {
+          showMessage?.('改称呼失败：' + (err?.message || err));
+        } finally {
+          input.remove();
+          try { await load(); } catch (err) { render(); showMessage?.('个人页刷新失败：' + (err?.message || err)); }
+        }
+      };
+      input.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') void commit(true);
+        else if (e.key === 'Escape') { e.stopPropagation(); void commit(false); }
+      });
       input.addEventListener('blur', () => { void commit(true); });
     } else if (name === 'pet-on') {
       await ipcRenderer.invoke('hub-pet:set-settings', { enabled: true });
@@ -302,7 +328,7 @@ function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = (
   const onResize = () => place();
   async function open(openTab) {
     build(); closeOtherPanels();
-        for (const name of ['__assistantHide', '__wirelessHide', '__squadLinkHide', '__cloudHide', '__teamHide', '__webSessionHide', '__webRoundtableHide', '__companyAssistantHide', '__companyMeetingHide', '__companyForumHide', '__rulesHide', '__writingHide', '__xresearchHide', '__xresearchHide', '__studyHide', '__ranHide']) window[name]?.();
+        for (const name of ['__assistantHide', '__wirelessHide', '__squadLinkHide', '__cloudHide', '__teamHide', '__webSessionHide', '__webRoundtableHide', '__companyAssistantHide', '__companyMeetingHide', '__companyForumHide', '__rulesHide', '__writingHide', '__xresearchHide', '__xresearchHide', '__studyHide', '__ranHide', '__timerHide']) window[name]?.();
     if (TABS.some(t => t.id === openTab)) tab = openTab;
     page.hidden = false; document.body.classList.add('profile-page-open'); place();
     nav()?.classList.add('active');
@@ -318,20 +344,10 @@ function createProfilePage({ document, window, ipcRenderer, closeOtherPanels = (
     void call('seen').catch(() => {});
   }
 
-  // 升级、解锁成就时窗口顶部弹一条提示，点一下打开个人页。
-  function toast(ev) {
-    let el = document.getElementById('profile-toast');
-    if (!el) { el = document.createElement('button'); el.type = 'button'; el.id = 'profile-toast'; el.className = 'pf-toast'; document.body.append(el); el.addEventListener('click', () => { el.classList.remove('show'); void open('home'); }); }
-    const art = ev.type === 'level-up' ? `assets/profile/rank-${ev.rank}.webp` : `assets/profile/badge-${ev.icon}.webp`;
-    el.innerHTML = `<img src="${art}" alt=""><span><b>${esc(ev.title)}</b><i>${esc(ev.text)}</i></span>`;
-    el.classList.add('show');
-    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 6000);
-  }
-
   nav();
   document.addEventListener('click', e => { if (page && !page.hidden && e.target.closest('#scene-rail button:not(#btn-profile):not(#btn-theme):not(#btn-options)')) close(); });
   ipcRenderer.on('profile:changed', (_e, brief) => { paintEntry(brief); if (page && !page.hidden) void load().catch(() => {}); });
-  ipcRenderer.on('profile:event', (_e, ev) => { if (ev) toast(ev); });
+  ipcRenderer.on('profile:event', () => {});
   void call('brief').then(r => paintEntry(r.brief)).catch(() => {});
   return { open, close, isOpen: () => !!page && !page.hidden, _brief: () => briefNow };
 }

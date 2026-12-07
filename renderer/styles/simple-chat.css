@@ -80,6 +80,12 @@
 .chat-progress-timeline .conversation-entry { margin: 0; padding: 10px 0; font-size: 12px; }
 .chat-progress-timeline .conversation-entry + .conversation-entry { border-top: 1px solid var(--border-subtle); }
 .chat-progress-timeline .conversation-progress-content { font-size: 12px; }
+/* 2026-12-07 思考与进展话分开：思考灰色两行；对用户说的进展话正文色、左侧蓝线；两者都仍按 10-25 的约定默认两行、悬停展开。 */
+.chat-progress-timeline .conversation-progress-row.is-thought .conversation-progress-content { color: var(--fg-muted); }
+.chat-progress-timeline .conversation-progress-row.is-spoken > .conversation-progress-content { padding-left: 8px; box-shadow: inset 2px 0 0 var(--accent-blue, #3478f6); font-size: 13px; color: var(--fg-default); }
+.chat-thought-fold { display: block; margin: 0 0 4px auto; padding: 1px 10px; border: 1px solid var(--border-subtle); border-radius: 10px; background: transparent; color: var(--link, #3478f6); font: 11px/1.7 "Segoe UI", "Microsoft YaHei", sans-serif; cursor: pointer; }
+.chat-thought-fold:hover { background: var(--surface-hover, rgba(52,120,246,.08)); }
+.chat-thought-fold:focus-visible { outline: 2px solid var(--link, #3478f6); outline-offset: 1px; }
 .msg-overlay .turn-card[data-chat-style='message'].conversation-response-continuation > .turn-avatar { visibility: visible; }
 .msg-overlay .turn-card[data-chat-style='message'].conversation-response-continuation .turn-who { display: inline; }
 .msg-overlay .turn-card[data-chat-style='message']:focus-within .turn-actions { opacity: 1; }

@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { formatBeijingDateTime } = require('./beijing-time.js');
+const { appendRotatingAsync, readRotatedTail } = require('./log-rotate.js');
 const { discoverCompletionArtifacts } = require('./completion-artifacts.js');
 const { buildSessionCompletionCard } = require('./feishu-card-builder.js');
 
@@ -154,8 +155,12 @@ function readAuditRecords(logPath, onError = null) {
   if (!logPath) return [];
   let fd = null;
   try {
-    const stat = fs.statSync(logPath);
-    if (!stat.isFile()) {
+    let stat = null;
+    try { stat = fs.statSync(logPath); } catch (error) {
+      // 别的 Hub 实例刚把它轮转成 .1、新文件还没写：照样从 .1 读
+      if (!error || error.code !== 'ENOENT') throw error;
+    }
+    if (stat && !stat.isFile()) {
       if (typeof onError === 'function') {
         const error = new Error('notification audit path is not a file');
         error.code = 'EISDIR';
@@ -163,12 +168,9 @@ function readAuditRecords(logPath, onError = null) {
       }
       return [];
     }
-    if (stat.size <= 0) return [];
-    const length = Math.min(AUDIT_TAIL_BYTES, stat.size);
-    const buffer = Buffer.alloc(length);
-    fd = fs.openSync(logPath, 'r');
-    fs.readSync(fd, buffer, 0, length, stat.size - length);
-    const text = buffer.toString('utf8');
+    // 日志按 5 MB 轮转：当前文件不够 AUDIT_TAIL_BYTES 时从 .1 补齐，去重与「上次送达」不因轮转丢失
+    const text = readRotatedTail(logPath, AUDIT_TAIL_BYTES);
+    if (!text) return [];
     const lines = text.split(/\r?\n/).filter(Boolean);
     const records = [];
     for (const line of lines) {
@@ -1090,8 +1092,7 @@ class CompletionNotifier {
     const logPath = this.getLogPath();
     if (!logPath) return false;
     try {
-      await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
-      await fs.promises.appendFile(logPath, `${JSON.stringify(record)}\n`, 'utf8');
+      await appendRotatingAsync(logPath, `${JSON.stringify(record)}\n`);
       return true;
     } catch (error) {
       this.auditWriteError = error && (error.code || error.message) || 'audit_write_failed';

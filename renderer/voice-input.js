@@ -139,7 +139,7 @@ async function showSettings(target) {
     model.textContent = `识别模型：${config.model} · 术语所属：${target.project || '通用项目'}`;
     const plan = config.planReady ? '已找到 Token Plan 套餐 Key。' : '未找到 Token Plan 套餐 Key（在 Hub 的 Token Plan 配置里设置）。';
     const metered = config.meteredKeySet ? (config.envKey ? '按量识别使用环境变量中的密钥。' : '按量识别密钥已保存（系统加密）。') : '按量识别尚未配置密钥。';
-    const localState = { off: '未启动', starting: '运行环境启动中', env: '运行环境就绪（未占显存）', loading: '模型装载中', ready: '模型已在显卡', failed: '启动失败' }[config.localState] || config.localState;
+    const localState = { off: '未启动（说话时自动启动）', starting: '运行环境启动中', env: '运行环境就绪（未占显存）', loading: '模型装载中', ready: '模型已在显卡', failed: '启动失败' }[config.localState] || config.localState;
     const local = config.localInstalled ? `本地识别：${localState}。` : '本地识别未安装。';
     status.textContent = `${local}${plan}${metered}`;
     if (config.companyLocalOnly) status.textContent = `${local}公司版不调用云端识别；本地启动失败时请检查本地环境。`;

@@ -7,7 +7,7 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ESC[c]);
 const kb = n => (n >= 1024 * 1024 ? (n / 1024 / 1024).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
 // 桌面回执三档（2026-11-11），与 Hub 配置里的「桌面回执」是同一个设置。
 const NOTIFY_OPTIONS = [{ id: 'pet', label: '交给桌宠' }, { id: 'popup', label: '右下角小卡' }, { id: 'off', label: '关闭' }];
-const NOTIFY_NOTES = { pet: '会话答完由桌宠举卡片告诉你，点卡片直接打开；桌宠没开时用右下角小卡', popup: '一律弹右下角小卡，桌宠不举卡片', off: '都不弹，只留到点提醒、出错这类要紧的；左栏未读照常标' };
+const NOTIFY_NOTES = { pet: '会话答完由桌宠举卡片告诉你，点卡片直接打开；桌宠没开时用右下角小卡', popup: '一律弹右下角小卡，桌宠不举卡片', off: '都不弹，只留你自己设的到点提醒；左栏未读照常标' };
 const MODE_NOTES = { lively: '提醒之外，早上问候、久坐提醒也会说', gentle: '只说助理的提醒', quiet: '不开口，只亮小圆点' };
 
 function mountPetSettingsTab(container, { ipcRenderer, window, document }) {

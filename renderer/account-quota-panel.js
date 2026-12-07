@@ -21,7 +21,7 @@ const STORAGE_KEY = 'hubClaudeQuotaPanel';
 // 或这个槽位换登录了别的 Google 号，都对不上、不生效，回到自动推测。
 // 小标只放得下几个字：「Ultra 5X 家庭组」写成「Ultra 5X」，分组小标题仍写全名。
 const shortTier = label => String(label || '').replace(/\s*家庭组$/, '').trim() || String(label || '');
-const PREFS_SEED = { id: 'none', hidden: [], tiers: {} };
+const PREFS_SEED = { id: 'none', hidden: [], tiers: {}, force: [] };
 const prefKey = (provider, profileId) => provider + ':' + (profileId || '');
 const USABLE_MIN = 15;
 const LOW_MARK = 25;
@@ -171,6 +171,14 @@ function recommendPreferred(rows) {
 }
 function recommendClaude(rows, now) {
   for (const r of rows) { r.recommended = false; r.preferred = false; r.expected7d = r.remain7d === null ? null : Math.round(expected7d(r, now)); }
+  for (const rank of [0, 1, 2]) {
+    const hit = recommendAmong(rows.filter(r => (Number(r.shareRank) || 0) === rank), now);
+    if (hit) return hit;
+  }
+  return null;
+}
+function recommendAmong(rows, now) {
+  if (!rows.length) return null;
   const preferred = recommendPreferred(rows);
   if (preferred) { preferred.recommended = true; preferred.preferred = true; return preferred; }
   let best = null;
@@ -299,7 +307,8 @@ function defaultStatusApi() {
   try {
     const { ipcRenderer } = require('electron');
     const call = async (ch, payload) => { const r = await ipcRenderer.invoke(ch, payload); if (!r?.ok) throw new Error(r?.error || ch); return r.data; };
-    return { flag: payload => call('account-risk:flag', payload), clear: payload => call('account-risk:clear', payload) };
+    return { flag: payload => call('account-risk:flag', payload), clear: payload => call('account-risk:clear', payload),
+      share: payload => call('account-risk:share', payload), unshare: payload => call('account-risk:unshare', payload) };
   } catch { return null; }
 }
 const STATUS_ITEMS = [
@@ -393,6 +402,7 @@ function createAccountQuotaPanel({
   if (state.prefsSeed !== PREFS_SEED.id) {
     state.hidden = [...new Set([...state.hidden, ...PREFS_SEED.hidden])];
     state.tiers = { ...PREFS_SEED.tiers, ...state.tiers };
+    for (const key of PREFS_SEED.force || []) if (PREFS_SEED.tiers[key]) state.tiers[key] = PREFS_SEED.tiers[key];
     state.prefsSeed = PREFS_SEED.id;
     save();
   }
@@ -516,7 +526,7 @@ function createAccountQuotaPanel({
     const empty = r.remain5h === null && r.remain7d === null;
     const tick = r.provider === 'codex' ? reserveOf(r.profileId) : null;
     const flagLabel = r.riskShown ? accountRisk.statusText(riskKind(r.provider), r.profileId) : '';
-    const relogin = !flagLabel && needLogin.has(prefKey(r.provider, r.profileId));
+    const relogin = !flagLabel && !!r.relogin;
     const quota = flagLabel ? `<span class="cq-cell cq-wide cq-flagged">${esc(flagLabel)}</span>`
       : relogin ? '<span class="cq-cell cq-wide cq-relogin">需重新登录</span>'
       : r.apiKey ? '<span class="cq-cell cq-wide cq-nodata">API Key 登录</span>'
@@ -527,19 +537,22 @@ function createAccountQuotaPanel({
       ? `<span class="cq-sessions${r.sessions ? '' : ' is-zero'}" data-cq-many="${r.sessions >= 2 ? 1 : 0}" aria-hidden="true">${r.sessions}</span>` : '<span></span>';
     const risk = accountRisk.describe(riskKind(r.provider), r.profileId);
     const share = accountRisk.shareNote(riskKind(r.provider), r.profileId);
-    const detail = esc((relogin ? '需重新登录：到账号页点「授权」；暂时不用可右键标「登录过期（暂缓）」\n' : '') + (risk ? '⚠ ' + risk + '\n' : '') + (share ? share + '\n' : '') + tooltip(r, now));
+    const pen = accountRisk.penaltyOf?.(riskKind(r.provider), r.profileId), penNote = accountRisk.penaltyNote?.(riskKind(r.provider), r.profileId) || '';
+    const detail = esc((relogin ? '需重新登录：' + (r.relogin === true ? '' : r.relogin + '；') + '到账号页点「授权」，登录成功后自动回到原位；已不推荐、不进自动选号与派活\n' : '') + (risk ? '⚠ ' + risk + '\n' : '') + (share ? share + '\n' : '') + (penNote ? penNote + '\n' : '') + tooltip(r, now));
     return `<button type="button" class="cq-card${risk ? ' has-account-risk' : ''}${r.riskShown ? ' is-flagged' : ''}${selected.has(prefKey(r.provider, r.profileId)) ? ' is-selected' : ''}${share ? ' is-shared' : ''}${r.current ? ' is-current' : ''}${r.recommended ? ' is-recommended' : ''}${r.inFlight ? ' is-loading' : ''}${r.error ? ' is-error' : ''}${relogin ? ' needs-login' : ''}" data-cq-provider="${r.provider}" data-cq-profile="${esc(r.profileId)}" title="${detail}" aria-label="${detail}"${r.inFlight ? ' aria-busy="true"' : ''}>`
-      + `<span class="cq-no">${r.no}${r.error ? '<span class="cq-error-mark" aria-hidden="true">!</span>' : share ? SHARE_MARK : ''}</span>${quota}${sessions}</button>`
+      + `<span class="cq-no">${r.no}${r.error ? '<span class="cq-error-mark" aria-hidden="true">!</span>' : share ? SHARE_MARK : ''}${pen?.suspended ? '<span class="cq-penalty-mark is-suspended" aria-hidden="true">停</span>' : pen?.level ? `<span class="cq-penalty-mark" aria-hidden="true">↓${pen.level}</span>` : ''}</span>${quota}${sessions}</button>`
       + (r.provider === 'codex' && !r.apiKey ? reserveLine(r) : '');
   }
 
   const usableOf = rows => rows.filter(r => r.eff !== null && r.eff >= USABLE_MIN).length;
   //   显示出来时只是灰着列在原位，计数和底栏汇总照旧不算它们。
-  const countRows = rows => rows.filter(r => !r.riskShown && !r.panelHidden);
-  const shownRows = rows => rows.filter(r => !r.panelHidden && (!r.riskShown || state.showFlagged));
+  const countRows = rows => rows.filter(r => !r.riskShown && !r.panelHidden && !r.relogin);
+  const shownRows = rows => rows.filter(r => !r.panelHidden && !r.relogin && (!r.riskShown || state.showFlagged));
+  const reloginRows = rows => rows.filter(r => r.relogin && !r.riskShown);
   const hiddenNote = g => {
     const risk = g.rows.filter(r => r.riskShown).length, own = g.rows.filter(r => !r.riskShown && r.panelHidden).length;
-    return (risk ? `，另有 ${risk} 个已标记状态的号${state.showFlagged ? '（灰色显示，不计数）' : '已隐藏'}` : '') + (own ? `，另有 ${own} 个号已在额度栏隐藏（右键标题恢复）` : '');
+    const re = reloginRows(g.rows).length;
+    return (re ? `，另有 ${re} 个需重新登录` : '') + (risk ? `，另有 ${risk} 个已标记状态的号${state.showFlagged ? '（灰色显示，不计数）' : '已隐藏'}` : '') + (own ? `，另有 ${own} 个号已在额度栏隐藏（右键标题恢复）` : '');
   };
 
   // 档位高的在最前（Claude 2026-11-06；Codex、Gemini 2026-11-22）：同组里有两种以上档位时，各加一行小标题分开。
@@ -549,7 +562,7 @@ function createAccountQuotaPanel({
   const headTipText = () => '右键这里：显示已标记状态的账号、恢复在额度栏隐藏的号' + (state.hidden.length ? `（已隐藏 ${state.hidden.length} 个）` : '');
   function html(allGroups, now) {
     // 一组的号全被手动隐藏时仍留标题（细栏留图标），好右键恢复（2026-11-22）。
-    const groups = allGroups.map(g => ({ ...g, shown: shownRows(g.rows), counted: countRows(g.rows) })).filter(g => g.shown.length || g.rows.some(r => r.panelHidden && !r.riskShown));
+    const groups = allGroups.map(g => ({ ...g, shown: shownRows(g.rows), counted: countRows(g.rows), })).filter(g => g.shown.length || g.rows.some(r => r.panelHidden && !r.riskShown));
     // 外壳（滚动的那一层）和里面的内容分开给：内容变了只换里面，滚动位置和正在拖的滚动条都不丢（2026-11-22）。
     if (state.collapsed) {
       const inner = `<button type="button" class="cq-expand" data-cq-action="expand" title="展开账号看板" aria-label="展开账号看板">«</button>`
@@ -601,10 +614,17 @@ function createAccountQuotaPanel({
           : getActiveSessionCount(p.id, r.profileId, rows); } catch { r.sessions = null; }
       }
       // 标了风控的号不推荐（2026-11-01），看板里隐藏（2026-11-03）。
-      // risky 管推荐（共享占位号照旧不推荐），riskShown 管看板隐藏与 ⚠。
+      // risky 管推荐，riskShown 管看板隐藏与 ⚠；共享号（shareRank）不算风控，推荐排在非共享号之后。
       for (const r of rows) {
         try { r.risky = !!accountRisk.active(riskKind(p.id), r.profileId); } catch { r.risky = false; }
+        try { r.shareRank = accountRisk.shareAttr(riskKind(p.id), r.profileId)?.rank || 0; } catch { r.shareRank = 0; }
         try { r.riskShown = !!accountRisk.riskShown(riskKind(p.id), r.profileId); } catch { r.riskShown = r.risky; }
+        // 登录已过期（主进程自动识别，或本次刷新时平台要求重新登录）：不推荐，收进「需重新登录」分组（2026-11-30）。
+        const key = prefKey(r.provider, r.profileId);
+        let why = '';
+        try { why = accountRisk.reloginOf?.(riskKind(p.id), r.profileId) || ''; } catch {}
+        r.relogin = r.riskShown ? '' : (why || (needLogin.has(key) ? (needLogin.get(key) || true) : ''));
+        if (r.relogin) r.risky = true;
       }
       for (const r of rows) {
         r.panelHidden = isHidden(r);
@@ -623,7 +643,7 @@ function createAccountQuotaPanel({
       apiKey: r.apiKey, error: r.error, sessions: r.sessions ?? null, recommended: !!r.recommended, planMultiplier: r.planMultiplier || 1, lastSeen: r.lastSeen || 0,
       tierRank: r.tierRank || 0, tierLabel: r.tierLabel || '', tierShort: r.tierShort || '',
       // 助理页「额度」Tab 照看板一样隐藏风控号、悬停显示邮箱（2026-11-14）。
-      risky: !!r.risky, riskShown: !!r.riskShown, panelHidden: !!r.panelHidden, email: r.email || '', current: !!r.current,
+      risky: !!r.risky, riskShown: !!r.riskShown, panelHidden: !!r.panelHidden, relogin: !!r.relogin, email: r.email || '', current: !!r.current,
     }))])));
     const total = groups.reduce((n, g) => n + g.rows.length, 0);
     const on = total >= 2;
@@ -782,6 +802,20 @@ function createAccountQuotaPanel({
       showNotice(action === 'clear' ? `已恢复正常：${names}` : `已标记「${label}」：${names}` + (state.showFlagged ? '' : '（已从额度栏隐藏，右键标题可显示）'));
     } catch (error) { showNotice(`没改成：${error.message || error}`, 'error'); }
   }
+  async function applyShare(rows, action, note) {
+    closeMenu();
+    if (!statusApi?.share) { showNotice('这个窗口不能修改共享号', 'error'); return; }
+    const items = rows.map(r => ({ kind: riskKind(r.provider), profileId: r.profileId }));
+    const names = rows.map(r => groupName(r.provider) + ' ' + r.no).join('、');
+    try {
+      const data = action === 'unshare' ? await statusApi.unshare({ items })
+        : await statusApi.share({ items, note, avoid: action === 'avoid' });
+      accountRisk.publish(data);
+      selected.clear();
+      showNotice(action === 'unshare' ? `已取消共享号：${names}`
+        : `已标为共享号${action === 'avoid' ? '（尽量避开）' : ''}：${names}；自动选号排在非共享号之后，手动点名照常可用`);
+    } catch (error) { showNotice(`没改成：${error.message || error}`, 'error'); }
+  }
   function cardMenu(event, card) {
     const key = prefKey(card.dataset.cqProvider || 'claude', card.dataset.cqProfile);
     const keys = selected.has(key) && selected.size > 1 ? [...selected] : [key];
@@ -797,6 +831,13 @@ function createAccountQuotaPanel({
       label('标记状态：不推荐、不进切换序列、不自动派工、不计入额度');
       for (const item of STATUS_ITEMS) add(item.label, () => applyStatus(rows, 'flag', item.id, input.value), { title: item.hint });
       if (rows.some(r => r.risky)) { sep(); add(rows.length > 1 ? '恢复正常（选中的号）' : '恢复正常', () => applyStatus(rows, 'clear'), { tone: 'primary', title: '解除标记，记录留作历史' }); }
+      if (rows.every(r => r.provider === 'claude')) {
+        sep();
+        label('共享号：不是风控；自动选号排在后面，手动点名照常可用');
+        if (rows.some(r => (r.shareRank || 0) !== 1)) add('标为共享号', () => applyShare(rows, 'share', input.value), { title: '自动选号与推荐排在非共享号之后' });
+        if (rows.some(r => (r.shareRank || 0) !== 2)) add('标为共享号 · 尽量避开', () => applyShare(rows, 'avoid', input.value), { title: '自动选号排在所有共享号最后' });
+        if (rows.some(r => r.shareRank)) add('取消共享号', () => applyShare(rows, 'unshare'), { title: '回到普通号的排序' });
+      }
       sep();
       if (rows.length === 1 && !rows[0].panelHidden) add('只在额度栏隐藏（不改状态）', () => { closeMenu(); state.hidden = [...state.hidden, key]; save(); render(); }, { title: '只是这台电脑的额度栏不显示，推荐和换号照旧' });
       if (selected.size) add(`取消多选（${selected.size}）`, () => { closeMenu(); selected.clear(); render(); });
@@ -865,4 +906,4 @@ function tierRowsHtml(rows, cardFn) {
 }
 
 module.exports = { readingText, tierRowsHtml, COLUMNS_HTML, NO_5H_CELL, codexFactLines, LOW_MARK, SHARE_MARK, SOON_MS, createAccountQuotaPanel, viewRows, effective, locationText, nextMonthlyRenewal, renewalAt, recommendClaude, expected7d, paceOf, subscriptionText, PROVIDERS, countActiveSessions, buildActiveSessionCounts, countFromTable, activeAccountSessions,
-  quotaCell, accountQuota, accountQuotaRows, accountShortName, subscribeAccountQuota, publishRows };
+  quotaCell, accountQuota, accountQuotaRows, accountShortName, subscribeAccountQuota, publishRows, PREFS_SEED };

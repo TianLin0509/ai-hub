@@ -1,7 +1,7 @@
 'use strict';
 
-// Ordinary and group composers share the same remaining/used presentation.
-// The ring continues to show usage; its adjacent number shows the space left.
+// Ordinary and group composers share the same presentation.
+// 现在一律写已用，和 Claude /context 同一个数，悬停写「已用 X 万 / 共 Y 万 token」。
 function createComposerContext(document) {
   const element = document.createElement('span');
   element.className = 'composer-context-budget';
@@ -23,12 +23,14 @@ function createComposerContext(document) {
         element.removeAttribute('aria-label');
         return;
       }
-      const remaining = 100 - context.percent;
-      value.textContent = `${remaining}%`;
+      // 压缩后待刷新：不把压缩前的旧高水位当当前占用念出来，圆环清空、数字换成「已压缩 · 待刷新」。
+      const stale = context.stale === true;
+      value.textContent = stale ? '已压缩 · 待刷新' : `${context.percent}%`;
       ring.dataset.level = context.level;
-      ring.style.setProperty('--composer-ctx-pct', `${context.percent}%`);
-      element.title = `${label ? label + ' · ' : ''}上下文剩余 ${remaining}%；${context.title}`;
-      element.setAttribute('aria-label', `${label ? label + '，' : ''}上下文剩余 ${remaining}%`);
+      ring.dataset.stale = stale ? '1' : '';
+      ring.style.setProperty('--composer-ctx-pct', stale ? '0%' : `${context.percent}%`);
+      element.title = `${label ? label + ' · ' : ''}${context.title}`;
+      element.setAttribute('aria-label', `${label ? label + '，' : ''}${stale ? '上下文已压缩，占用待刷新' : '上下文已用 ' + context.percent + '%'}`);
     },
   };
 }

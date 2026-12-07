@@ -30,7 +30,13 @@ function createCodexSharedStatus({ document:doc = document, invoke, getSession, 
   feedback.className = 'codex-shared-status-feedback';
   feedback.setAttribute('aria-live', 'polite');
   actions.append(locate, take);
-  element.append(icon, copy, actions, feedback);
+  const close = doc.createElement('button');
+  close.type = 'button'; close.className = 'native-notice-x codex-shared-status-close';
+  close.textContent = '×'; close.title = '关闭'; close.setAttribute('aria-label', '关闭');
+  const closed = new Set();
+  let closeKey = '', lastStateSig = '', stateEntry = 0;
+  close.addEventListener('click', () => { if (closeKey) closed.add(closeKey); element.hidden = true; });
+  element.append(icon, copy, actions, feedback, close);
 
   let sessionId = null;
   let pending = false;
@@ -78,6 +84,11 @@ function createCodexSharedStatus({ document:doc = document, invoke, getSession, 
       feedback.textContent = '';
       return;
     }
+    // 审查复核：× 只关「这一次进入」的状态；离开再进入（哪怕是同一控制方的同一状态）算新的一次，会重新出现。
+    const stateSig = JSON.stringify([sessionId, control.controller?.viewId || control.controller?.label || '', !!control.canTransfer, !!control.canRecover, control.controller?.connected !== false]);
+    if (stateSig !== lastStateSig) { lastStateSig = stateSig; stateEntry += 1; }
+    closeKey = stateSig + '#' + stateEntry;
+    if (closed.has(closeKey)) { element.hidden = true; return; }
     element.hidden = false;
     const controller = control.controller;
     const own = control.role === 'controller';

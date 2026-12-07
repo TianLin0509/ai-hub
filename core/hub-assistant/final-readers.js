@@ -24,6 +24,10 @@ class AssistantFinalReaders {
     if(typeof meta?.kind==='string'&&meta.kind.endsWith('-resume'))meta={...meta,kind:meta.kind.slice(0,-7)};
     const identity=nativeId(meta),empty={available:false,identity,records:[]};
     if(!identity)return {...empty,issue:'原生会话身份尚未就绪'};
+    if(!meta.transcriptPath&&['claude','gemini'].includes(meta.kind)) {
+      const resolved=require('../../main/progress-card-service').resolveSessionTranscriptPath(meta,{getConfig:this.deps?.getConfig});
+      if(resolved)meta={...meta,transcriptPath:resolved};
+    }
     if(['codex','claude'].includes(meta.kind))return Object.hasOwn(options,'cursor')?readFinals(meta,options):this.files.read(meta);
     if(meta.kind==='deepseek') {
       const source={...meta,kind:meta.codexSid?'codex':'claude'};
@@ -31,13 +35,17 @@ class AssistantFinalReaders {
       return {...result,records:result.records.map(s=>({...s,provider:meta.kind}))};
     }
     try {
-      if(require('../acp-profiles').isAcpKind(meta.kind)) {
+      const agyAcp=meta.kind==='gemini'&&(meta.runtimeBackend==='agy-acp'
+        ||(meta.channelPrimary==='structured'&&!['pty','pty-attached'].includes(meta.channel)));
+      if(agyAcp||require('../acp-profiles').isAcpKind(meta.kind)) {
         const native=this.deps.readNativeTurns?.(meta.id||meta.hubId);
         if(native) {
           if(native.identity!==identity)return {...empty,issue:'原生运行通道身份与目标不一致'};
-          return projectFinals(meta,native.turns,'bound-provider-final');
+          const result=projectFinals(meta,native.turns,'bound-provider-final');
+          if(!agyAcp||result.records.length)return result;
         }
-        return this.readStoredAcp(meta);
+        const stored=this.readStoredAcp(meta,agyAcp);
+        if(!agyAcp||stored.records.length||!meta.transcriptPath)return stored;
       }
       if(!meta.transcriptPath||!fs.existsSync(meta.transcriptPath))return {...empty,issue:'绑定原生记录尚未就绪'};
       if(meta.kind==='gemini') {
@@ -54,15 +62,16 @@ class AssistantFinalReaders {
       return {...empty,issue:'该提供方即时原文读取尚未接入'};
     }catch(error){return {...empty,issue:'原生记录核对失败：'+error.message};}
   }
-  readStoredAcp(meta) {
+  readStoredAcp(meta,agyAcp=false) {
     const empty={available:false,identity:nativeId(meta),records:[]};
     const file=path.join(this.deps.dataDir,'acp-history',digest(meta.id||meta.hubId)+'.json.sqlite');
     if(!fs.existsSync(file))return {...empty,issue:'该会话未打开且持久化原生记录尚未就绪'};
     const {DatabaseSync}=require('node:sqlite'),db=new DatabaseSync(file,{readOnly:true});
     try {
       const saved=JSON.parse(db.prepare('SELECT value FROM metadata WHERE id=1').get()?.value||'null');
+      const profileId=agyAcp?(meta.antigravityProfile||'default'):meta.acpProfileId;
       if(!saved||saved.kind!==meta.kind||saved.sessionId!==nativeId(meta)
-        ||saved.profileId!==meta.acpProfileId||path.resolve(saved.cwd)!==path.resolve(meta.cwd))
+        ||saved.profileId!==profileId||path.resolve(saved.cwd)!==path.resolve(meta.cwd))
         return {...empty,issue:'持久化会话身份或配置域不匹配'};
       const turns=db.prepare('SELECT * FROM turns ORDER BY ordinal DESC LIMIT 40').all().reverse().map(row=>({
         ...JSON.parse(row.value),items:db.prepare('SELECT value FROM items WHERE turn_id=? ORDER BY ordinal').all(row.id).map(i=>JSON.parse(i.value))

@@ -46,7 +46,9 @@ function createMemoryPanel({
     refreshTimer,
     refreshAgain = false,
     previewEpoch = 0,
-    sourcePreview = "";
+    sourcePreview = "",
+    mpComposing = false,
+    mpPendingRender = false;
   let kind = DEFAULT_DREAM_KIND,
     model = DEFAULT_MODEL_BY_KIND[DEFAULT_DREAM_KIND] || modelOptionsFor(DEFAULT_DREAM_KIND)[0]?.id || "",
     effort = "medium";
@@ -236,10 +238,19 @@ function createMemoryPanel({
       attention: "需要在会话中处理",
       failed: "未完成",
     };
-    return `<section class="mp-card mp-job"><h3>${esc(j.orphaned ? "任务中断，需核对" : labels[j.status] || j.status)}</h3><p>${esc(j.kind)} / ${esc(j.model)} / ${esc(j.effort || "默认配置")}</p><p>${j.sources.length} 个素材 session · ${esc(fmt(j.createdAt))}</p>${j.error ? `<div class="mp-error">${esc(j.error)}</div>` : ""}${j.summary ? `<p>${esc(j.summary)}</p>` : ""}<div class="mp-actions">${j.sessionId ? `<button class="mp-btn" data-job-session="${esc(j.sessionId)}">打开造梦 session ↗</button>` : ""}${j.status === "done" ? button("查看生成文件", "library") : j.sessionId ? `<button class="mp-btn" data-finalize="${j.id}">核对并保存结果</button><button class="mp-btn" data-abandon="${j.id}">结束本次</button>` : ""}</div><details><summary>输入文件与实际 prompt</summary><div class="mp-path">${esc(j.dir)}\input\manifest.json</div><pre>${esc(j.prompt || "素材准备中")}</pre></details></section>`;
+    return `<section class="mp-card mp-job"><h3>${esc(j.orphaned ? "任务中断，需核对" : labels[j.status] || j.status)}</h3><p>${esc(j.kind)} / ${esc(j.model)} / ${esc(j.effort || "默认配置")}</p><p>${j.sources.length} 个素材 session · ${esc(fmt(j.createdAt))}</p>${j.error ? `<div class="mp-error">${esc(j.error)}</div>` : ""}${j.summary ? `<p>${esc(j.summary)}</p>` : ""}<div class="mp-actions">${j.sessionId ? `<button class="mp-btn" data-job-session="${esc(j.sessionId)}">打开造梦 session ↗</button>` : ""}${j.status === "done" ? button("查看生成文件", "library") : j.sessionId ? `<button class="mp-btn" data-finalize="${j.id}">核对并保存结果</button><button class="mp-btn" data-abandon="${j.id}">结束本次</button>` : ""}</div><details><summary>输入文件与实际 prompt</summary><div class="mp-path">${esc(j.dir)}\\input\\manifest.json</div><pre>${esc(j.prompt || "素材准备中")}</pre></details></section>`;
   }
-  function render() {
+  function render(force = false) {
     if (!page || page.hidden) return;
+    if (mpComposing && !force) {
+      mpPendingRender = true;
+      return;
+    }
+    mpPendingRender = false;
+    const prevSearch = page.querySelector?.("#mp-search");
+    const restoreSearchFocus = Boolean(prevSearch && document.activeElement === prevSearch);
+    const prevStart = restoreSearchFocus ? (prevSearch.selectionStart ?? prevSearch.value.length) : 0;
+    const prevEnd = restoreSearchFocus ? (prevSearch.selectionEnd ?? prevStart) : 0;
     position();
     page.innerHTML = `<header class="mp-header"><div><span class="mp-eyebrow">AI HUB / MEMORY</span><h1>记忆</h1></div><div class="mp-actions"><span class="mp-muted">${esc(tab === "context" ? "当前 session" : "全局记忆")}</span>${button("刷新", "refresh")}${button("关闭", "close")}</div></header><nav class="mp-tabs" role="tablist">${[
       ["context", "当前上下文"],
@@ -253,6 +264,13 @@ function createMemoryPanel({
       .join(
         "",
       )}</nav><div class="mp-content" role="tabpanel">${error ? `<div class="mp-error" role="alert">${esc(error)}</div>` : ""}${loading ? '<div class="mp-loading" role="status">正在读取…</div>' : ""}${data ? { context, library, dream }[tab]() : `<div class="mp-empty">${loading ? "" : tab === "context" ? "请先打开一个 session。群聊可点击成员头像进入对应 session，再查看当前上下文。" : tab === "dream" ? "暂无已知项目。文件库仍可浏览全局记忆。" : "暂未发现记忆文件。"}</div>`}</div>`;
+    if (restoreSearchFocus) {
+      const nextSearch = page.querySelector?.("#mp-search");
+      if (nextSearch) {
+        nextSearch.focus();
+        try { nextSearch.setSelectionRange(prevStart, prevEnd); } catch {}
+      }
+    }
   }
   async function action(b) {
     const version = epoch;
@@ -402,14 +420,37 @@ function createMemoryPanel({
       }
       if (el.id === "mp-effort") effort = el.value;
     });
+    const applyMpSearch = (target) => {
+      const start = target.selectionStart ?? target.value.length;
+      const end = target.selectionEnd ?? start;
+      query = target.value;
+      visibleFiles = 200;
+      render(true);
+      const i = page.querySelector("#mp-search");
+      if (i) {
+        i.focus();
+        try { i.setSelectionRange(start, end); } catch {}
+      }
+    };
+    page.addEventListener("compositionstart", (e) => {
+      if (e.target?.id === "mp-search") mpComposing = true;
+    });
+    page.addEventListener("compositionend", (e) => {
+      if (e.target?.id === "mp-search") {
+        mpComposing = false;
+        applyMpSearch(e.target);
+      }
+    });
+    page.addEventListener("focusout", (e) => {
+      if (e.target?.id === "mp-search" && mpComposing) {
+        mpComposing = false;
+        if (mpPendingRender) render(true);
+      }
+    });
     page.addEventListener("input", (e) => {
       if (e.target.id === "mp-search") {
-        const n = e.target.selectionStart;
-        query = e.target.value; visibleFiles = 200;
-        render();
-        const i = page.querySelector("#mp-search");
-        i.focus();
-        i.setSelectionRange(n, n);
+        if (e.isComposing || mpComposing) return;
+        applyMpSearch(e.target);
       }
     });
   }
@@ -432,8 +473,10 @@ function createMemoryPanel({
     await refresh();
   }
   function close() {
-    if (!page) return;
+    if (!page || page.hidden) return;
     page.hidden = true;
+    mpComposing = false;
+    mpPendingRender = false;
     epoch++; previewEpoch++;
     refreshAgain = false;
     clearTimeout(refreshTimer); refreshTimer = null;
@@ -453,7 +496,17 @@ function createMemoryPanel({
       close();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") close();
+    if (
+      e.key !== "Escape" ||
+      !page ||
+      page.hidden ||
+      e.defaultPrevented ||
+      e.isComposing ||
+      e.keyCode === 229 ||
+      mpComposing ||
+      document.querySelector?.("dialog[open], .hub-feedback-overlay")
+    ) return;
+    close();
   });
   window.addEventListener("resize", position);
   ipcRenderer.on("memory:changed", () => {

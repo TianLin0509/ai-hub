@@ -90,4 +90,14 @@ function readModelCatalog({env=process.env,runImpl=runCli,force=false,now=Date.n
   });
 }
 function resetModelCatalogCache(){cached.clear();inflight.clear();}
-module.exports={parseModels,readModelCatalog,resetModelCatalogCache,backgroundRunner};
+// 终审 m21 P1-3：建会话准入是同步判断，不能现查 agy models；只看本进程已缓存（未过期）的成功清单，
+// 各账号取并集（某个号有就不拦，启动时仍严格校验）。一份都没有返回 null（不拦）。
+function cachedModelIds(now=Date.now){
+  const ids=new Set();
+  for(const entry of cached.values()){
+    if(entry?.value?.ok&&Array.isArray(entry.value.models)&&now()-entry.at<SUCCESS_TTL_MS)
+      for(const m of entry.value.models)if(m?.id)ids.add(m.id);
+  }
+  return ids.size?[...ids]:null;
+}
+module.exports={parseModels,readModelCatalog,resetModelCatalogCache,backgroundRunner,cachedModelIds};

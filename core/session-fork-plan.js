@@ -64,7 +64,8 @@ function planSessionFork({ source, siblingPool = [], meeting = null, rendererTit
   const resolvedTitle = buildBranchSessionTitle({ rendererTitle, source, meeting, branchIndex });
 
   const opts = {
-    ...(source.runtimeBackend === 'claude-stream-json' ? source.nativeConfig : {}),
+    ...(source.runtimeBackend === 'claude-stream-json' || source.channelPrimary === 'structured' ? (source.nativeConfig || {}) : {}),
+    ...(['structured', 'pty'].includes(source.channelPrimary) ? { channelPrimary: source.channelPrimary } : {}),
     title: resolvedTitle.title,
     cwd: source.cwd,
     branchSourceSessionId: source.id,
@@ -96,7 +97,15 @@ function planSessionFork({ source, siblingPool = [], meeting = null, rendererTit
     if (kind === 'deepseek-acp' && source.deepseekRoute) opts.deepseekRoute = source.deepseekRoute;
   } else if (providerFamily === 'gemini') {
     kind = 'gemini';
-    opts.antigravityForkFrom = nativeSessionId;
+    // 休眠或接管到终端时没有在跑的结构化进程可问：设 antigravityForkFrom 由建会话时离线克隆会话库。
+    if (source.runtimeBackend === 'agy-acp' && source.status !== 'dormant') {
+      needsAcpFork = true;
+    } else {
+      opts.antigravityForkFrom = nativeSessionId;
+      if (source.channelPrimary === 'structured' || (!source.channelPrimary && source.runtimeBackend === 'agy-acp')) opts.channelPrimary = 'structured';
+    }
+    // 权限档结构化与终端 / 休眠分支共用：询问、计划档切到终端或休眠后再分支，也不能静默回全自动。
+    if (source.agyPermissionMode) opts.agyPermissionMode = source.agyPermissionMode;
     opts.antigravityProfile = source.antigravityProfile || 'default';
     opts.antigravityProfileLabel = source.antigravityProfileLabel || null;
     opts.antigravityProfileHome = source.antigravityProfileHome || null;

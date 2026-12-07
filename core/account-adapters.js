@@ -40,7 +40,12 @@ function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,run
  const toolsRoot=path.join(homeDir,'plugins/chatgpt-web-images/scripts');
  const bridgeRoot=null;
  const cleanEnv={...env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'};
- const antigravityLoginPending=new Set();
+ const antigravityLoginPending=new Map();
+ function completeAgyLogin(result){
+  antigravityLoginPending.delete(result.profileId);
+  if(result.success)require('./agy-acp-pool').invalidateDefaultPool({profileId:result.profileId,reason:'login-complete'});
+  onLoginComplete(result);
+ }
  for(const key of Object.keys(cleanEnv))if(key==='CLAUDECODE'||/^CLAUDE_CODE_|^CLAUDE_HUB_(?:SESSION_ID|PORT|TOKEN)$|^(?:ANTHROPIC|OPENAI|CODEX)_.*(?:KEY|TOKEN|URL)$/.test(key))delete cleanEnv[key];
  function external(){if(isolated)throw Error('隔离 Hub 不访问真实工具账号');}
  function antigravityProfile(row){
@@ -133,12 +138,14 @@ function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,run
    // (5-15 s), so share the model-catalog call and its 10-minute cache.
    const profile=antigravityProfile(row),info=require('./antigravity-subscription-profiles').publicAuthInfo(profile);
    const catalog=require('./antigravity-model-catalog');
+   const loginAttempt=antigravityLoginPending.get(profile.id);
    const r=await catalog.readModelCatalog({profileId:profile.id,home:profile.home,authScope:info.authScope,
-    env:cliEnv(row,profile),runImpl,force:antigravityLoginPending.has(profile.id)});
+    env:cliEnv(row,profile),runImpl,force:!!loginAttempt});
    if(r.ok){
-    if(antigravityLoginPending.delete(profile.id)){
+    if(loginAttempt&&antigravityLoginPending.get(profile.id)===loginAttempt){
      catalog.resetModelCatalogCache();
-     onLoginComplete({id:row.id||require('./antigravity-subscription-profiles').connectionId(profile.id),success:true,message:'Antigravity 官方 CLI 已确认此账号登录'});
+     completeAgyLogin({id:row.id||require('./antigravity-subscription-profiles').connectionId(profile.id),profileId:profile.id,
+      success:true,message:'Antigravity 官方 CLI 已确认此账号登录'});
     }
     const email=require('./antigravity-subscription-profiles').accountLabel(profile);
     return {state:'signed_in',...(email?{identity:email,accountLabel:email}:{}),message:'Antigravity 官方 CLI 已返回此账号可用模型；各模型额度与重置时间可在右侧看板查看',source:'agy models'};
@@ -182,9 +189,14 @@ function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,run
   }
   if(row.provider==='gemini'){
    const id=row.profileId||'default';
-   antigravityLoginPending.add(id);
-   try{return await terminal(command,args,e,row);}
-   catch(error){antigravityLoginPending.delete(id);throw error;}
+   const attempt=Symbol(id);
+   antigravityLoginPending.set(id,attempt);
+   try{
+    return await terminal(command,args,e,row);
+   }catch(error){
+    if(antigravityLoginPending.get(id)===attempt)antigravityLoginPending.delete(id);
+    throw error;
+   }
   }
   return terminal(command,args,e,row);
  }};

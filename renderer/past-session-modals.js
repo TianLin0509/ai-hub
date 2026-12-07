@@ -224,8 +224,22 @@ function createPastSessionModals({
     resumeListEl.appendChild(frag);
   }
 
+  let resumeSeq = 0;
+  let resumeComposing = false;
+
+  function applyResumeFilter() {
+    const q = (resumeFilterEl.value || '').trim().toLowerCase();
+    if (!q) { renderResumeList(resumeItems); return; }
+    const filtered = resumeItems.filter(it => {
+      const hay = ((it.firstUserMessage || '') + ' ' + (it.cwd || '') + ' ' + (it.model || '')).toLowerCase();
+      return hay.includes(q);
+    });
+    renderResumeList(filtered);
+  }
+
   function openResumeModal({ provider = 'claude' } = {}) {
     resumeProvider = PROVIDERS[provider] ? provider : 'claude';
+    const seq = ++resumeSeq;
     const text = providerText();
     if (resumeTitleEl) resumeTitleEl.textContent = text.title;
     resumeFilterEl.placeholder = text.filter;
@@ -236,15 +250,18 @@ function createPastSessionModals({
     requestAnimationFrame(() => resumeFilterEl.focus());
     const requested = resumeProvider;
     ipcRenderer.invoke('list-past-sessions', { limit: text.limit, provider: requested }).then((items) => {
-      if (requested !== resumeProvider) return;
+      if (seq !== resumeSeq || requested !== resumeProvider) return;
       resumeItems = items || [];
-      renderResumeList(resumeItems);
+      applyResumeFilter();
     }).catch(() => {
+      if (seq !== resumeSeq || requested !== resumeProvider) return;
       resumeListEl.innerHTML = `<div class="modal-empty">${escapeHtml(text.failed)}</div>`;
     });
   }
 
   function closeResumeModal() {
+    ++resumeSeq;
+    resumeComposing = false;
     resumeModalEl.style.display = 'none';
   }
 
@@ -261,14 +278,22 @@ function createPastSessionModals({
   const openSearchModal = globalSearch.open;
   const closeSearchModal = globalSearch.close;
 
-  resumeFilterEl.addEventListener('input', () => {
-    const q = resumeFilterEl.value.trim().toLowerCase();
-    if (!q) { renderResumeList(resumeItems); return; }
-    const filtered = resumeItems.filter(it => {
-      const hay = ((it.firstUserMessage || '') + ' ' + (it.cwd || '') + ' ' + (it.model || '')).toLowerCase();
-      return hay.includes(q);
-    });
-    renderResumeList(filtered);
+  resumeFilterEl.addEventListener('compositionstart', () => { resumeComposing = true; });
+  resumeFilterEl.addEventListener('compositionend', () => { resumeComposing = false; applyResumeFilter(); });
+  resumeFilterEl.addEventListener('blur', () => { resumeComposing = false; });
+  resumeFilterEl.addEventListener('input', (e) => {
+    if (e?.isComposing || resumeComposing) return;
+    applyResumeFilter();
+  });
+  resumeFilterEl.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229 || resumeComposing) return;
+    if (e.key === 'Enter') {
+      const firstRow = resumeListEl.querySelector?.('.modal-row');
+      if (firstRow) {
+        e.preventDefault();
+        firstRow.click();
+      }
+    }
   });
 
   document.getElementById('resume-modal-close').addEventListener('click', closeResumeModal);
@@ -278,6 +303,7 @@ function createPastSessionModals({
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229 || resumeComposing) return;
       if (resumeModalEl.style.display === 'flex') {
         e.preventDefault(); closeResumeModal();
       }

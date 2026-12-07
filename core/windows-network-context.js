@@ -75,11 +75,8 @@ function createWindowsNetworkContext(options = {}) {
     if (platform !== 'win32') return { xgate: false, vpn: null };
     if (tunnelCache && now() - tunnelCache.at < CACHE_MS) return tunnelCache.value;
     const encoded = Buffer.from(VPN_ADAPTER_SCRIPT, 'utf16le').toString('base64');
-    const [tasks, adapters] = await Promise.all([
-      Promise.resolve(''),
-      run(execFileImpl, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]),
-    ]);
-    const value = { xgate: parseXgateRunning(tasks), vpn: parseVpnAdapters(adapters)[0] || null };
+    const out = await run(execFileImpl, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded]);
+    const value = { xgate: parseXgateRunning(out), vpn: parseVpnAdapters(out)[0] || null };
     tunnelCache = { at: now(), value };
     return value;
   }

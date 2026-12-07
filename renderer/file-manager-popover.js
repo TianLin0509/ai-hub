@@ -31,9 +31,19 @@ function createPopover({ document: d, window: w, anchor, className, label, build
   }
   function render() {
     if (!box) return;
+    // 点了菜单里的选项会整块重画，被点的按钮随之被摘掉、焦点掉回 body，Esc 和 ↑↓ 就不再到菜单上：
+    // 用户点完「树形」再按 Esc 关不掉菜单（2026-12-03 #298）。重画后把焦点还给同一个选项。
+    const active = d.activeElement;
+    const hadFocus = !!(active && box.contains(active));
+    const keyOf = el => (el && el.dataset ? `${el.dataset.fmOption || ''}|${el.dataset.value || ''}` : '');
+    const activeKey = hadFocus ? keyOf(active) : '';
     box.replaceChildren();
     build(box, { close, render });
     place();
+    if (hadFocus && !box.contains(d.activeElement)) {
+      const same = activeKey !== '|' ? focusables().find(el => keyOf(el) === activeKey) : null;
+      (same || box.querySelector('[aria-checked="true"]') || focusables()[0] || box).focus?.();
+    }
   }
   function open() {
     if (box) return;
@@ -41,6 +51,7 @@ function createPopover({ document: d, window: w, anchor, className, label, build
     box.className = `fm-popover ${className}`;
     box.setAttribute('role', 'menu');
     box.setAttribute('aria-label', label);
+    box.tabIndex = -1; // 没有可聚焦的项时也能接住焦点，Esc 才关得掉
     d.body.append(box);
     anchor.setAttribute('aria-expanded', 'true');
     box.addEventListener('keydown', onKey);

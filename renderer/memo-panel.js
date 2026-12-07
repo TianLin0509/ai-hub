@@ -138,10 +138,17 @@ function createMemoPanel(deps) {
   function open() {
     const panel = document.getElementById('memo-panel');
     if (!panel) return;
+    if (!panel.classList?.contains?.('hw-embedded')) {
+      const EventCtor = document.defaultView && document.defaultView.CustomEvent;
+      if (typeof EventCtor === 'function') {
+        document.dispatchEvent(new EventCtor('hub-side-panel-opening', { detail: { panel: 'memo' } }));
+      }
+    }
     panel.style.display = 'flex';
     localStorage.setItem(MEMO_OPEN_KEY, 'true');
     syncToggleButtons(true);
     renderList();
+    refitActiveTerminal();
   }
 
   function close() {
@@ -169,23 +176,36 @@ function createMemoPanel(deps) {
       if (e && e.detail && e.detail.panel !== 'memo') close();
     });
 
-    input.addEventListener('keydown', e => e.stopPropagation());
-    input.addEventListener('keypress', e => e.stopPropagation());
-    input.addEventListener('keyup', e => e.stopPropagation());
-
-    addBtn.addEventListener('click', () => {
-      addItem(input.value);
-      input.value = '';
-      input.focus();
-    });
-
     input.addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.isComposing || e.keyCode === 229) {
+        e.stopPropagation();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         addItem(input.value);
         input.value = '';
       }
+      e.stopPropagation();
+    });
+    input.addEventListener('keypress', e => {
+      if (!(e.ctrlKey || e.metaKey || e.altKey)) e.stopPropagation();
+    });
+    input.addEventListener('keyup', e => {
+      if (!(e.ctrlKey || e.metaKey || e.altKey)) e.stopPropagation();
+    });
+
+    addBtn.addEventListener('click', () => {
+      addItem(input.value);
+      input.value = '';
+      input.focus();
     });
 
     clearBtn.addEventListener('click', () => toggle());

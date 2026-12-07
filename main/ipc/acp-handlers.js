@@ -9,8 +9,25 @@ function publicSettings(config) {
   return { nodePath: value.nodePath || '', baseURL: value.baseURL || PLAN_BASE_URL,
     apiKeySet: !!value.apiKey, providers: value.providers || {} };
 }
+// 「查看全文」（复审 P1-2）：先读内存里已有的；没有活跃进程（休眠 / 断连 / 交接中）时只读本地历史库直接给原文，
+// 不报错、不为看一段工具输出冷启 25–90 秒的进程；两处都找不到、而会话对象在，才照旧拉起会话再读。
+async function readAcpToolResult(sessionManager, reference = {}) {
+  const { readSavedToolResult, toolResultText } = require('../../core/acp-history-readonly');
+  const session = sessionManager?.getNativeSession(reference.hubSessionId);
+  const kind = session?.options?.kind;
+  const allowed = !!session && (session.runtimeBackend === 'agy-acp' || !kind || ACP_KINDS.includes(kind));
+  const usable = allowed && typeof session.readToolResult === 'function';
+  // 只把字符串结果按 ACP 内容块解包，旧接口返回的对象原样交回。
+  const shape = value => typeof value === 'string' ? toolResultText(value) : value;
+  if (usable) { try { return shape(await session.readToolResult(reference)); } catch {} }
+  const saved = readSavedToolResult(reference);
+  if (saved != null) return saved;
+  if (!usable) throw new Error('原生工具来源不可用，请重新载入会话');
+  await session.start();
+  return shape(await session.readToolResult(reference));
+}
 function registerAcpIpc(ipcMain, {sessionManager} = {}) {
-  ipcMain.handle('acp:queue', (_event, {sessionId,id,action,epoch} = {}) => {
+  ipcMain.handle('acp:queue', (_event, {sessionId,id,action,epoch,withAttachments} = {}) => {
     const session=sessionManager?.getNativeSession(sessionId);
     if(session?.isCliProvider)throw new Error('请在 CLI 中管理待发送消息');
     if(!session?.promptQueue)throw new Error('ACP 会话不可用');
@@ -18,16 +35,29 @@ function registerAcpIpc(ipcMain, {sessionManager} = {}) {
     if(action==='read') {
       const record=session.promptQueue.records.find(r=>r.id===id);
       if(!record)throw new Error('消息已发送或移除');
-      return {ok:true,text:record.text};
+      let text=record.text;
+      try { text=require('../../core/synthetic-user-filter').splitHubEnvelopes(record.text).text; } catch {}
+      // 撤回到输入框时才交回附件（看全文不落盘）：本地图片给路径；内嵌图片落成临时文件再给路径，和粘贴图片同一种形式。
+      const attachmentPaths=[];
+      if(withAttachments) (record.attachments || []).forEach((attachment,index)=>{
+        if(attachment?.type==='localImage' && typeof attachment.path==='string')attachmentPaths.push(attachment.path);
+        else if(attachment?.type==='image' && /^data:image\/(png|jpeg|webp|gif);base64,./.test(attachment.url || '')) {
+          try {
+            const [header,data]=attachment.url.split(',');
+            const ext=header.slice(11,header.indexOf(';')).replace('jpeg','jpg');
+            const dir=path.join(require('node:os').tmpdir(),'hub-queue-restore');fs.mkdirSync(dir,{recursive:true});
+            // 文件名取提交编号的摘要：不同消息不会撞名，同一条重复撤回只覆盖自己。
+            const name=require('node:crypto').createHash('sha1').update(String(id)).digest('hex').slice(0,16);
+            const file=path.join(dir,`${name}-${index}.${ext}`);
+            fs.writeFileSync(file,Buffer.from(data,'base64'));attachmentPaths.push(file);
+          } catch { /* 落不成文件就只还文字 */ }
+        }
+      });
+      return {ok:true,text,attachmentPaths};
     }
     return session.promptQueue.action(id,action,epoch);
   });
-  ipcMain.handle('acp:tool-result', async (_event, reference = {}) => {
-    const session = sessionManager?.getNativeSession(reference.hubSessionId);
-    if (!session?.readToolResult || session.options?.kind && !ACP_KINDS.includes(session.options.kind)) throw new Error('原生工具来源不可用，请重新载入会话');
-    await session.start();
-    return session.readToolResult(reference);
-  });
+  ipcMain.handle('acp:tool-result', (_event, reference = {}) => readAcpToolResult(sessionManager, reference));
   ipcMain.handle('acp:settings:get', () => publicSettings(getConfig()));
   ipcMain.handle('acp:settings:save', (_event, request = {}) => {
     try {
@@ -57,4 +87,4 @@ function registerAcpIpc(ipcMain, {sessionManager} = {}) {
     } catch (error) { return { ok: false, message: error.message }; }
   });
 }
-module.exports = { registerAcpIpc, publicSettings };
+module.exports = { registerAcpIpc, publicSettings, readAcpToolResult };

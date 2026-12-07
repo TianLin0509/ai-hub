@@ -12,6 +12,7 @@
 //   flushAll()                  — before-quit 同步 flush
 
 const fs = require('fs');
+const { writeFileDurableSync, writeFileDurable } = require('./durable-write');
 const path = require('path');
 const { getHubDataDir } = require('./data-dir');
 const { migrateLegacyBranchSessionMeta } = require('./session-title-guards');
@@ -95,7 +96,7 @@ function _buildSessionPayload(hubId, data) {
     pinned: !!data.pinned,
     bottomed: !!data.bottomed && !data.pinned,
     ccSessionId: data.ccSessionId || null,
-    ...(data.runtimeBackend === 'claude-stream-json' ? {
+    ...(data.runtimeBackend === 'claude-stream-json' || data.channelPrimary === 'structured' ? {
       nativeConfig: data.nativeConfig || null,
     } : {}),
     transcriptPath: data.transcriptPath || null,
@@ -108,6 +109,18 @@ function _buildSessionPayload(hubId, data) {
     // 重启后仍要知道这是 PTY 会话：isCodexSession 只看后端与快照，缺了这个标记，
     // 残留的原生字段就会让休眠记录被当成原生会话。
     agentRuntime: data.agentRuntime === 'pty' ? 'pty' : null,
+    channelPrimary: data.channelPrimary === 'structured' ? 'structured' : (data.channelPrimary === 'pty' ? 'pty' : null),
+    channel: ['structured', 'pty', 'pty-attached'].includes(data.channel) ? data.channel : null,
+    channelFence: Number.isSafeInteger(data.channelFence) && data.channelFence > 0 ? data.channelFence : null,
+    channelManual: data.channelManual === true ? true : null,
+    channelEpoch: Number.isSafeInteger(data.channelEpoch) && data.channelEpoch > 0 ? data.channelEpoch : null,
+    // 交接进行中的状态（修订 4 第 2 条）：重启后先核对再放行。
+    channelHandoff: data.channelHandoff && typeof data.channelHandoff === 'object' ? {
+      phase: String(data.channelHandoff.phase || ''), from: data.channelHandoff.from || null, to: data.channelHandoff.to || null,
+      epoch: Number(data.channelHandoff.epoch) || 0, fence: Number(data.channelHandoff.fence) || 0,
+      pending: Array.isArray(data.channelHandoff.pending) ? data.channelHandoff.pending.slice(0, 200).map(String) : [],
+      unknownTool: data.channelHandoff.unknownTool || null, pids: data.channelHandoff.pids || null,
+      at: Number(data.channelHandoff.at) || null } : null,
     codexApprovalPolicy: data.codexApprovalPolicy || null,
     codexSandbox: data.codexSandbox || null,
     codexSessionsRoot: data.codexSessionsRoot || null,
@@ -159,12 +172,16 @@ function _buildSessionPayload(hubId, data) {
       : null,
     userRenamed: !!data.userRenamed,
     autoTitleGenerated: !!data.autoTitleGenerated,
+    autoTitleControlRechecked: !!data.autoTitleControlRechecked,
     branchSourceSessionId: data.branchSourceSessionId || null,
     branchIndex: Number.isInteger(Number(data.branchIndex)) && Number(data.branchIndex) > 0
       ? Number(data.branchIndex)
       : null,
     branchAutoTitlePending: !!data.branchAutoTitlePending,
     purpose: data.purpose || null,
+    aiTerminalOnly: !!data.aiTerminalOnly,
+    // Antigravity 权限档随单会话文件存盘（P0-4）：重启 / 重拉 / 分支后仍按用户选的询问或计划档启动。
+    ...(typeof data.agyPermissionMode === 'string' && data.agyPermissionMode ? { agyPermissionMode: data.agyPermissionMode } : {}),
     ...(typeof data.scene === 'string' && data.scene ? { scene: data.scene } : {}),
     researchSessionId: data.researchSessionId || null,
     hiddenFromSidebar: !!data.hiddenFromSidebar,
@@ -201,7 +218,7 @@ function saveSessionFile(hubId, data) {
   const payload = _buildSessionPayload(hubId, data);
   const tmp = _tempPath(hubId);
   try {
-    fs.writeFileSync(tmp, JSON.stringify(payload));
+    writeFileDurableSync(tmp, JSON.stringify(payload));
     fs.renameSync(tmp, sessionFilePath(hubId));
   } finally {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
@@ -213,17 +230,43 @@ async function saveSessionFileAsync(hubId, data) {
   const payload = _buildSessionPayload(hubId, data);
   const tmp = _tempPath(hubId);
   try {
-    await fs.promises.writeFile(tmp, JSON.stringify(payload));
+    await writeFileDurable(tmp, JSON.stringify(payload));
     await fs.promises.rename(tmp, sessionFilePath(hubId));
   } finally {
     try { await fs.promises.unlink(tmp); } catch {}
   }
 }
 
+// 断电/蓝屏时 tmp+rename 的数据可能没落盘，会话记录变成整片 NUL 或半截 JSON（2026-12-05 实发：
+// 按“没有记录”处理，调用方回退到 state.json 里的副本，下一次保存自然覆盖它。
+// 读取不改动原文件（另一个 Hub 可能正好原子替换成好文件，按路径改名会把好文件挪走）：
+// 每个进程每个会话只复制一份留证，名字不以 .json 结尾，不会被当成会话扫描。
+const _corruptNoted = new Set();
+function _noteCorruptSessionFile(hubId, reason) {
+  if (_corruptNoted.has(hubId)) return;
+  _corruptNoted.add(hubId);
+  const file = sessionFilePath(hubId);
+  const dest = `${file}.corrupt-${Date.now()}`;
+  try { fs.copyFileSync(file, dest); } catch {}
+  console.warn(`[session-store] 会话记录损坏，按缺失处理 ${hubId}: ${reason}（留证 ${path.basename(dest)}）`);
+}
+
+// strict 调用方（独占归属、唤醒）要求“记录坏了”是明确错误而不是空会话（2026-09 独占归属设计）；
+// 带 code 让唤醒能识别：手里有 state.json 副本且含原生身份时用副本续上，否则照旧报错。
+function _corrupt(hubId, strict) {
+  if (!strict) return null;
+  const error = new Error(`会话记录已损坏：${hubId}`);
+  error.code = 'SESSION_FILE_CORRUPT';
+  throw error;
+}
+
 function loadSessionFile(hubId, {strict = false} = {}) {
   try {
     const raw = fs.readFileSync(sessionFilePath(hubId), 'utf-8');
-    const obj = JSON.parse(raw);
+    let obj;
+    try { obj = JSON.parse(raw); }
+    catch (parseError) { _noteCorruptSessionFile(hubId, parseError.message.replace(/[\u0000-\u001f\ufffd]+/g, '?').slice(0, 80)); return _corrupt(hubId, strict); }
+    if (!obj || typeof obj !== 'object') { _noteCorruptSessionFile(hubId, 'not an object'); return _corrupt(hubId, strict); }
     if (obj.schemaVersion !== SCHEMA_VERSION) {
       if(strict)throw Error('不支持的会话记录版本：' + obj.schemaVersion);
       console.warn(`[session-store] schema mismatch for ${hubId}: ${obj.schemaVersion}`);

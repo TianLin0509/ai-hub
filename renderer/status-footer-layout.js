@@ -40,12 +40,6 @@ function installStatusFooterLayout(doc = globalThis.document) {
       button.dataset.level = levels.includes('danger') ? 'danger' : levels.includes('warn') ? 'warn' : 'normal';
       button.addEventListener('click', () => node.click()); popover.append(button);
     }
-    for (const node of footer.querySelectorAll('.strip-route-foreign,.strip-route-domestic,.strip-transfer')) {
-      const line = doc.createElement(node.tagName === 'BUTTON' ? 'button' : 'p');
-      line.textContent = node.textContent; line.title = node.title;
-      if (line.tagName === 'BUTTON') { line.type = 'button'; line.addEventListener('click', () => node.click()); }
-      popover.append(line);
-    }
     if (activeProvider) [...popover.querySelectorAll('[data-refresh-provider]')].find(node => node.dataset.refreshProvider === activeProvider && node.dataset.refreshProfile === activeProfile)?.focus({ preventScroll:true });
   };
   const setOpen = open => {
@@ -68,7 +62,7 @@ function installStatusFooterLayout(doc = globalThis.document) {
     for (const mode of ['full','compact','minimal']) {
       footer.dataset.density = mode;
       const right = footer.getBoundingClientRect().right - 4;
-      if ((!quota || quota.scrollWidth <= quota.clientWidth + 1) && [...footer.querySelectorAll('.strip-resource,.strip-route-row,.strip-transfer,#footer-status-details')]
+      if ((!quota || quota.scrollWidth <= quota.clientWidth + 1) && [...footer.querySelectorAll('.strip-resource,#footer-status-details')]
         .every(el => !el.getBoundingClientRect().width || el.getBoundingClientRect().right <= right + .5)) break;
     }
     refreshDetails();

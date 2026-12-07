@@ -36,12 +36,15 @@ function spawnPty(ptyModule, file, args, options = {}) {
   // Hub 主进程按北京时间（core/hub-timezone.js），AI 会话与终端保持系统时区：node-pty 不经 child_process，这里单独还原 TZ。
   const tzEnv = require('./hub-timezone').childEnv(options.env);
   if (tzEnv) options = { ...options, env: tzEnv };
-  if (options.useConpty === false || !bundledConptyWanted()) return ptyModule.spawn(file, args, options);
+  // 负责人 #1704：标出这个 PTY 是否跑在自带 ConPTY 上——整段粘贴（bracketed paste）的启动命令只在它上面用，
+  // 系统 ConPTY（旧宿主）回落逐键输入（PSReadLine 本身不处理粘贴标记，靠 ConPTY 转成整段输入）。
+  const mark = (handle, bundled) => { try { if (handle && typeof handle === 'object') handle.hubBundledConpty = bundled; } catch {} return handle; };
+  if (options.useConpty === false || !bundledConptyWanted()) return mark(ptyModule.spawn(file, args, options), false);
   try {
-    return ptyModule.spawn(file, args, { useConpty: true, ...options, useConptyDll: true });
+    return mark(ptyModule.spawn(file, args, { useConpty: true, ...options, useConptyDll: true }), true);
   } catch (error) {
     if (!fallbackLogged) { fallbackLogged = true; console.warn('[pty-host] 自带 ConPTY 启动失败，退回系统 ConPTY：', error && error.message); }
-    return ptyModule.spawn(file, args, options);
+    return mark(ptyModule.spawn(file, args, options), false);
   }
 }
 

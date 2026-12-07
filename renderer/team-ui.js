@@ -37,7 +37,10 @@
   const currentActive = () => { try { return typeof activeSessionId !== 'undefined' ? activeSessionId : null; } catch { return null; } };
   let modal = null;
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const rerender = () => { if (typeof scheduleSessionListRender === 'function') scheduleSessionListRender(); };
+  // 成员索引（2026-12-02 卡顿排查）：侧栏每行都问一次「它是谁的成员」，原来每次扫 170 个队、1263 名成员。
+  // 组队数据的每处改动都经 rerender，在这里作废索引，下次用到时重建。
+  let infoIndex = null;
+  const rerender = () => { infoIndex = null; if (typeof scheduleSessionListRender === 'function') scheduleSessionListRender(); };
 
   function accept(list) {
     teams.clear();
@@ -47,14 +50,36 @@
   async function refresh() {
     try { const r = await ipcRenderer.invoke('team:list'); if (r && r.ok) accept(r.result); }
     catch (e) { console.warn('[team-ui] 读取失败：', e && e.message); }
+    refreshTree();
   }
+  // 三三制多级树（2026-12-07）：整棵树的五态 / 汇总 / 一句话由主进程 team:tree 给（m3 teamTree）。
+  // 树一变（team:changed）就重取；状态本身（在跑、卡住多久）不会推 team:changed，有树时每 15 秒补取一次。
+  const treeNodes = new Map();
+  let treeTimer = null, treeInFlight = false, treeSig = '';
+  async function refreshTree() {
+    if (treeInFlight) return; treeInFlight = true;
+    try {
+      const r = await ipcRenderer.invoke('team:tree', {});
+      if (r && r.ok && Array.isArray(r.result)) {
+        const sig = JSON.stringify(r.result.map(n => [n.sid, n.parentSid, n.state5, n.detail, n.oneLine, n.memberId]));
+        treeNodes.clear();
+        for (const n of r.result) if (n && n.sid) treeNodes.set(n.sid, n);
+        if (sig !== treeSig) { treeSig = sig; rerender(); }
+      }
+    } catch (e) { console.warn('[team-ui] 读取树失败：', e && e.message); }
+    finally { treeInFlight = false; }
+  }
+  const scheduleTree = () => { if (typeof setTimeout !== 'function') return; clearTimeout(treeTimer); treeTimer = setTimeout(refreshTree, 250); };
+  if (typeof setInterval === 'function') setInterval(() => { if (teams.size && typeof document !== 'undefined' && !document.hidden) refreshTree(); }, 15000);
   ipcRenderer.on('team:changed', (_e, p) => {
     if (!p || !p.leadSid) return;
     if (p.team) teams.set(p.leadSid, p.team); else teams.delete(p.leadSid);
+    scheduleTree();
     rerender();
     if (modal && modal.dataset.leadSid === p.leadSid && !pendingPlan(p.leadSid)) closeModal();
   });
 
+  const left = m => m && m.status === 'dismissed' && (m.dismissReason === 'detached' || m.dismissReason === 'moved');
   const pendingPlan = leadSid => (teams.get(leadSid)?.plans || []).find(p => p.status === 'pending') || null;
   const sessionExists = (sessionMap, id) => !sessionMap || !sessionMap.get || !!sessionMap.get(id);
   // 侧栏每次重绘对每个会话都问一遍「是不是某个会议的成员」，原来每问一次就把所有会议翻一遍
@@ -77,7 +102,9 @@
     membersOf(leadSid, sessionMap, meetings) {
       const t = teams.get(leadSid);
       if (!t || !canNestTeam(leadSid, sessionMap, meetings)) return [];
-      return t.members.map(m => m.sid).filter(id => id && sessionExists(sessionMap, id));
+      let glassesPinId = null;
+      // 多级树（2026-12-07）：移到顶层（detached）或移到别的上级（moved）的旧记录只是历史，不再挂在这里。
+      return t.members.filter(m => !left(m)).map(m => m.sid).filter(id => id && id !== glassesPinId && sessionExists(sessionMap, id));
     },
     memberIdSet(sessionMap, meetings) {
       const set = new Set();
@@ -85,10 +112,45 @@
       return set;
     },
     isLead: leadSid => teams.has(leadSid),
+    // 主进程 team:tree 的节点：{sid, parentSid, depth, isLead, memberId, state5, rollup, detail, oneLine, lastActivityAt}；不在树上为 null。
+    treeNode: sid => treeNodes.get(sid) || null,
+    refreshTree,
+    // 三三制多级树（2026-12-07）：A 的子会话 = A 队 members[]；中层 B 既是 A 队成员、又有自己的队。
+    // 整棵子树（不含自己），按层序；visited 防坏数据成环。sessionMap 给了就只算还在的会话。
+    descendantsOf(leadSid, sessionMap, meetings) {
+      const out = [], seen = new Set([leadSid]), queue = [leadSid];
+      while (queue.length) {
+        const id = queue.shift();
+        const kids = sessionMap ? this.membersOf(id, sessionMap, meetings) : (teams.get(id)?.members || []).filter(m => !left(m)).map(m => m.sid).filter(Boolean);
+        for (const k of kids) if (!seen.has(k)) { seen.add(k); out.push(k); queue.push(k); }
+      }
+      return out;
+    },
+    // 直属上级（没有就是顶层）。同一会话只属于一个上级；坏数据里挂了两处时取第一个。
+    parentOf(sid) {
+      for (const t of teams.values()) if ((t.members || []).some(m => m.sid === sid && m.status !== 'dismissed')) return t.leadSid;
+      return null;
+    },
+    // 从顶层负责人往下的祖先链（不含自己），最多 8 层防环。
+    ancestorsOf(sid) {
+      const out = [];
+      for (let p = this.parentOf(sid); p && out.length < 8 && !out.includes(p) && p !== sid; p = this.parentOf(p)) out.unshift(p);
+      return out;
+    },
+    // 顶层负责人 depth=1；子树高度：成员 = 1。给右键「挂到…下面」预筛（最终以主进程校验为准）。
+    depthOf(sid) { return this.ancestorsOf(sid).length + 1; },
+    heightOf(sid, seen = new Set()) {
+      if (seen.has(sid)) return 1; seen.add(sid);
+      const kids = (teams.get(sid)?.members || []).filter(m => m.sid && m.status !== 'dismissed').map(m => m.sid);
+      return 1 + Math.max(0, ...kids.map(k => this.heightOf(k, seen)));
+    },
+    // 卡片「等待回执」：负责人名下全部成员原样（含 status / delivered / joinedAt），不按会话是否还在过滤。
+    rosterOf: leadSid => (teams.get(leadSid)?.members || []).slice(),
     isRegistered: leadSid => !!teams.get(leadSid)?.registered,
     isCollapsed(leadSid) {
       const active = currentActive();
-      const isMember = !!active && (teams.get(leadSid)?.members || []).some(m => m.sid === active);
+      // 多级树：正在看的会话在这棵子树任何一层，都算「在这个文件夹里」。
+      const isMember = !!active && active !== leadSid && this.descendantsOf(leadSid).includes(active);
       if (searchReveal.has(leadSid)) {
         if (isMember || active === leadSid) return false;
         searchReveal.delete(leadSid);
@@ -98,6 +160,8 @@
     },
     revealForSearch(leadSid) { searchReveal.add(leadSid); rerender(); },
     setCollapsed(leadSid, collapsed) {
+      // 之后再搜索定位到成员，revealForSearch 仍会临时展开。
+      searchReveal.delete(leadSid);
       foldChoice.delete(leadSid); foldChoice.set(leadSid, !!collapsed);
       while (foldChoice.size > 200) foldChoice.delete(foldChoice.keys().next().value);
       try { localStorage.setItem(foldKey, JSON.stringify(Object.fromEntries(foldChoice))); } catch {}
@@ -126,13 +190,23 @@
       for (const t of teams.values()) if (this.membersOf(t.leadSid, sessionMap, meetings).includes(sid)) return t.leadSid;
       return null;
     },
+    // 组队名册里的全部成员（不管负责人会话还在不在、在不在群聊）：侧栏「待读」按它排除成员，同「当前概览 · 完成待阅读」。
+    rosterIdSet() {
+      const set = new Set();
+      for (const t of teams.values()) for (const m of t.members || []) if (m && m.sid && !left(m)) set.add(m.sid);
+      return set;
+    },
     memberInfo(sid) {
-      for (const t of teams.values()) { const m = t.members.find(x => x.sid === sid); if (m) return m; }
-      return null;
+      if (!infoIndex) {
+        infoIndex = new Map();
+        // 同一会话在多队有记录（被移动过）时取还在队的那条，编号才对得上现在的上级。
+        for (const t of teams.values()) for (const m of t.members || []) if (m && m.sid && !left(m) && (!infoIndex.has(m.sid) || (infoIndex.get(m.sid).status === 'dismissed' && m.status !== 'dismissed'))) infoIndex.set(m.sid, m);
+      }
+      return infoIndex.get(sid) || null;
     },
     signature(id, sessionMap, meetings) {
       const t = teams.get(id);
-      if (t) return 'L' + t.members.map(m => m.sid + m.status).join(',')
+      if (t) return 'L' + (this.memberInfo(id) ? this.memberInfo(id).memberId + this.memberInfo(id).status : '') + t.members.map(m => m.sid + m.status).join(',')
         + ':' + this.membersOf(id, sessionMap, meetings).join(',') + (pendingPlan(id) ? ':P' : '')
         + (this.isCollapsed(id) ? ':C' : ':E') + (this.isLeftOpen(id) ? ':LO' : '') + (t.registered ? ':R' + (t.project || '') + '|' + (t.goal || '') : '');
       const m = this.memberInfo(id);
@@ -153,9 +227,13 @@
       }
       // 登记过、还没有成员的负责人：2026-11-18 起不再挂「负责人」标签，名册仍在启动中心和右键负责人列表里。
       if (teams.get(id)?.registered) return '';
+      return this.memberTagHtml(id);
+    },
+    // 成员编号小标签（m1 / m2…）；中层负责人既是文件夹标题又是上级队里的成员，标题前同样带它在上级队里的编号。
+    memberTagHtml(id) {
       const m = this.memberInfo(id);
       const left = m?.status === 'dismissed' ? (m.dismissReason === 'delivered' ? '（已交付，离队休眠）' : '（已离队）') : '';
-      return m ? `<span class="team-member-tag${m.status === 'dismissed' ? ' dismissed' : ''}" title="${esc(m.role)}${left}">${esc(m.memberId)}</span>` : '';
+      return m ? `<span class="team-member-tag${m.status === 'dismissed' ? ' dismissed' : ''}" title="${esc(m.role || '')}${left}">${esc(m.memberId)}</span>` : '';
     },
     openApproval,
     openRegister,
@@ -212,6 +290,11 @@
       if(!r?.ok)throw Error(r?.error || '号池读取失败');
       return r.result.rows || [];
     }
+    // 2026-11-29：先用主进程的 team:accounts（带共享号、真实状态、用不了原因，与派工同一份）；读不到再按旧办法在界面侧拼。
+    try {
+      const r = await ipcRenderer.invoke('team:accounts');
+      if (r?.ok && r.result && typeof r.result === 'object' && (r.result.claude || r.result.rows)) return r.result;
+    } catch {}
     try {
       const [ranking, usage, config] = await Promise.all([ipcRenderer.invoke('claude:launch-ranking'), ipcRenderer.invoke('account-profile-usage'), ipcRenderer.invoke('get-hub-config')]);
       return require('../core/team-account-options').teamAccountOptions({ ranking, usage,
@@ -221,7 +304,7 @@
   const pct = v => (v == null ? '—' : Math.round(v) + '%');
   function accountText(a) {
     if(company)return `${a.label || a.id} · ${a.activeSessions || 0} 个会话${a.usable?'':' · '+(a.unavailableReason || '暂不可用')}`;
-    return `${a.label}${a.planMultiplier > 1 ? ' · ' + a.planMultiplier + 'X' : ''}　5h 剩 ${pct(a.spare5h)} · 7d 剩 ${pct(a.spare7d)} · ${a.activeSessions} 个活跃会话${a.flagged ? ' · 风控观察' : ''}${a.plenty ? ' · 充足' : ''}`;
+    return `${a.label}${a.planMultiplier > 1 ? ' · ' + a.planMultiplier + 'X' : ''}　5h 剩 ${pct(a.spare5h)} · 7d 剩 ${pct(a.spare7d)} · ${a.activeSessions} 个活跃会话${a.flagged ? ' · ' + (typeof a.flagged === 'string' ? a.flagged.replace(/（.*$/, '') : '风控观察') : ''}${a.shared ? ' · ' + a.shared : ''}${a.plenty ? ' · 充足' : ''}`;
   }
 
   const kindLabel = kind => ({ claude: 'Claude', codex: 'Codex', gemini: 'Antigravity', codeagent: 'CodeAgent', powershell: 'PowerShell' })[kind] || String(kind || '');

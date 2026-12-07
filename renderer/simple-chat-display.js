@@ -38,6 +38,7 @@ function mergeReply(group) {
     ...first, ...result,
     // The same anchor survives a tools-only start, progress and the final reply.
     id: first.logicalTurnId,
+    mergedTurnIds: [...new Set(group.map(m => m.logicalTurnId).filter(Boolean))],
     text: body.length ? body.map(m => m.text).join('\n\n') : result.text || '',
     // One card can hold replies sent hours apart (background work resuming the
     // turn); each keeps its own send time. `text` stays the copy/resend source.

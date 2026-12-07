@@ -97,6 +97,21 @@ class HubRestart {
     this.busy = this._restore(token).finally(() => { this.busy = null; });
     return this.busy;
   }
+  // 只读现场，不需要旧 Hub 已退出之外的条件；已经开始恢复的现场不再取消。
+  preview(token) {
+    const plan = JSON.parse(fs.readFileSync(this.filename(token), 'utf8'));
+    return plan.version === 1 && plan.token === token && Array.isArray(plan.sessions) ? plan : null;
+  }
+  cancel(token, message = '你选择了不续跑，会话保持休眠，要用时点开即可') {
+    const plan = this.preview(token);
+    if (!plan || plan.phase !== 'ready') return plan ? (this.plan = plan, this.snapshot()) : null;
+    this.plan = plan;
+    plan.restorerPid = this.pid; plan.phase = 'done'; plan.cancelled = true;
+    for (const row of plan.sessions) if (row.status === 'pending') { row.status = 'cancelled'; row.message = message; }
+    for (const group of plan.groups || []) if (group.status === 'pending') { group.status = 'cancelled'; group.message = message; }
+    this.save();
+    return this.snapshot();
+  }
   async _restore(token) {
     const plan = JSON.parse(fs.readFileSync(this.filename(token), 'utf8'));
     if (plan.version !== 1 || plan.token !== token || !Array.isArray(plan.sessions) || !Array.isArray(plan.groups)) throw new Error('重启现场格式无效');
@@ -186,7 +201,7 @@ class HubRestart {
       // PTY Claude / Codex 的语义确认来自 hook（UserPromptSubmit）或 rollout 的 task_started；
       // 只凭屏幕推断的 pty-* 来源仍不算，照旧报待核对、不重发。
       const accepted = ['accepted','submitted','running','completed'].includes(result?.sendStatus)
-        || (['ok','auto_recovered'].includes(result?.sendStatus) && ['codex-app-server','claude-stream-json','acp','kimi_wire_turn_prompt','gemini_user_message','antigravity_hook','antigravity_user_message','user_message','item_completed_user_message',
+        || (['ok','auto_recovered'].includes(result?.sendStatus) && ['codex-app-server','claude-stream-json','acp','agy-acp','kimi_wire_turn_prompt','gemini_user_message','antigravity_hook','antigravity_user_message','user_message','item_completed_user_message',
           'claude-user-prompt-submit','codex-user-prompt-submit','task_started'].includes(result.acknowledgementSource));
       if (!result?.ok || !accepted) throw new Error(result?.message || result?.error || '续作未得到原生提交确认，未自动重发');
       row.status='continued'; row.message='已确认提交续作';

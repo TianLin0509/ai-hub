@@ -3,18 +3,25 @@
 // 弹窗显示：当前版本 → 新版本、发布说明、包大小与更新方式；下载时显示当前下载源、进度、速度、
 // 剩余时间和每个源的结果（成功 / 失败 + 原因）；下载好后「立即重启 / 稍后」。
 // 数据与动作都在主进程 main/app-update-controller.js；没有下载源的发行版（主仓库、公开版）什么也不做。
+// 2026-11-29（v1.1.2 更新兜底）：弹窗内容移到 app-update-view.js（纯函数、可单测）；下载失败改为「用浏览器下载这个文件」，
+// Hub 自动认出 → 校验 → 已就绪，支持拖入 / 选择文件和「退出 Hub 时自动更新」；后台静默检查查到新版本不再弹模态窗。
 (() => {
   const distribution = require('../core/distribution');
   if (!distribution.updateConfig) return;
-  const { ipcRenderer, shell } = require('electron');
+  const { ipcRenderer, shell, webUtils } = require('electron');
+  const view = require('./app-update-view');
   const productName = distribution.productName || 'AI Hub';
   let state = null, dialog = null;
   let confirmInfo = null;
 
   const css = `
-  .app-update-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100vh - 48px); overflow: auto; width: min(560px, calc(100vw - 48px)); padding: 0; border: 1px solid var(--border-subtle, #e3e1ea); border-radius: 14px;
+  .app-update-dialog { position: fixed; inset: 0; margin: auto; height: fit-content; max-height: calc(100vh - 48px); overflow: hidden; width: min(600px, calc(100vw - 48px)); padding: 0; border: 1px solid var(--border-subtle, #e3e1ea); border-radius: 14px;
     background: var(--surface-raised, #fff); color: var(--fg-default, #1f2330); box-shadow: 0 24px 60px rgba(30, 24, 60, .22); font: inherit; }
   .app-update-dialog::backdrop { background: rgba(24, 20, 40, .38); }
+  /* 头和按钮行固定，只有中间内容滚动：「下载更新」等主按钮任何时候都在第一屏（2026-11-29）。 */
+  .app-update-dialog[open] { display: flex; flex-direction: column; }
+  .app-update-dialog .au-head, .app-update-dialog .au-foot { flex: none; }
+  .app-update-dialog .au-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
   .au-head { display: flex; align-items: center; gap: 12px; padding: 18px 20px 12px; }
   .au-head img { width: 34px; height: 34px; border-radius: 8px; }
   .au-title { flex: 1; min-width: 0; }
@@ -61,6 +68,40 @@
   .au-btn.primary { background: var(--brand, #8b5cf6); border-color: var(--brand, #8b5cf6); color: #fff; font-weight: 600; }
   .au-btn.primary:hover { filter: brightness(1.06); }
   .au-btn:disabled { opacity: .5; cursor: default; }
+  .au-foot { align-items: center; }
+  .au-pages { margin-right: auto; font-size: 12px; color: var(--fg-muted, #6b7080); }
+  .au-pages a, .au-fb-tip a { color: var(--brand, #8b5cf6); text-decoration: none; }
+  .au-pages a:hover, .au-fb-tip a:hover { text-decoration: underline; }
+  .au-pages i, .au-fb-tip i { font-style: normal; margin: 0 6px; color: var(--fg-muted, #9a9aa0); }
+  .au-more { color: var(--fg-muted, #6b7080); list-style: none; margin-left: -18px; font-size: 12px; }
+  .au-fallback { margin: 8px 0 4px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--border-subtle, #e3e1ea); }
+  .au-fb-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+  .au-fb-head b { font-size: 13.5px; }
+  .au-fb-head span { font-size: 12px; color: var(--fg-muted, #6b7080); }
+  .au-fb-file { display: flex; align-items: center; gap: 8px; font-size: 12.5px; padding: 6px 10px; border-radius: 8px; background: var(--surface-sunken, #f6f5fa); margin-bottom: 10px; }
+  .au-fb-file > span:first-child { color: var(--fg-muted, #6b7080); }
+  .au-fb-file code { font-family: Consolas, monospace; user-select: text; overflow-wrap: anywhere; }
+  .au-fb-size { margin-left: auto; color: var(--fg-muted, #6b7080); white-space: nowrap; }
+  .au-fb-row { display: flex; gap: 12px; align-items: flex-start; }
+  .au-btn.au-big { flex: none; padding: 9px 16px; font-size: 13.5px; }
+  .au-fb-tip { font-size: 12px; color: var(--fg-muted, #6b7080); line-height: 1.6; }
+  .au-fb-tip b { color: var(--fg-default, #1f2330); font-weight: 600; }
+  .au-fb-tip code, .au-msg code { font-family: Consolas, monospace; font-size: 11.5px; background: var(--surface-sunken, #f1f0f6); border-radius: 4px; padding: 0 4px; user-select: text; overflow-wrap: anywhere; }
+  .au-drop { margin-top: 10px; padding: 10px 12px; border: 1.5px dashed var(--border-subtle, #d6d3e2); border-radius: 10px; font-size: 12.5px; color: var(--fg-muted, #6b7080); display: flex; align-items: center; gap: 8px; justify-content: center; }
+  .au-drop.over { border-color: var(--brand, #8b5cf6); background: rgba(139, 92, 246, .06); color: var(--fg-default, #1f2330); }
+  .au-drop .au-btn { padding: 4px 12px; font-size: 12.5px; }
+  .au-spin { display: inline-block; width: 10px; height: 10px; margin-right: 7px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: au-spin 1s linear infinite; vertical-align: -1px; }
+  @keyframes au-spin { to { transform: rotate(360deg); } }
+  .au-quit { display: flex; align-items: flex-start; gap: 10px; margin: 8px 0; padding: 10px 12px; border-radius: 10px; background: var(--surface-sunken, #f6f5fa); cursor: pointer; }
+  .au-quit.disabled { cursor: default; opacity: .75; }
+  .au-quit input { position: absolute; opacity: 0; pointer-events: none; }
+  .au-switch { flex: none; position: relative; width: 34px; height: 20px; border-radius: 10px; background: #cfccd9; transition: background .15s; margin-top: 1px; }
+  .au-switch:after { content: ''; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.2); transition: left .15s; }
+  .au-quit input:checked + .au-switch { background: var(--brand, #8b5cf6); }
+  .au-quit input:checked + .au-switch:after { left: 17px; }
+  .au-quit input:focus-visible + .au-switch { outline: 2px solid var(--brand, #8b5cf6); outline-offset: 2px; }
+  .au-quit-text b { display: block; font-size: 13px; }
+  .au-quit-text small { font-size: 12px; color: var(--fg-muted, #6b7080); }
   #btn-options.update-has-unread .rail-utility-label { position: relative; }
   #btn-options.update-has-unread .rail-utility-label:after { content: ''; position: absolute; top: -1px; right: -8px; width: 6px; height: 6px; background: #ff755c; border-radius: 50%; }
   #options-check-update.update-has-unread:after { content: ''; display: inline-block; width: 6px; height: 6px; background: #ff755c; border-radius: 50%; margin: 0 0 7px 6px; }
@@ -72,47 +113,7 @@
   style.textContent = css;
   document.head.appendChild(style);
 
-  const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const mb = n => n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round((n || 0) / 1024))} KB`;
-  const eta = s => s == null ? '' : s >= 60 ? `剩余约 ${Math.ceil(s / 60)} 分钟` : `剩余约 ${Math.max(1, s)} 秒`;
-
-  function sourceRows() {
-    const attempts = state.attempts || [];
-    const byId = new Map(attempts.map(a => [a.id, a]));
-    return (state.sources || []).map(s => {
-      const a = byId.get(s.id);
-      const status = !a ? 'idle' : a.status;
-      const text = !a ? (state.phase === 'downloading' ? '排队中（前一个源失败才会用）' : '未使用')
-        : a.status === 'ok' ? `下载完成并校验通过 · ${mb(a.bytes)} · ${(a.ms / 1000).toFixed(1)} 秒`
-        : a.status === 'downloading' ? '正在下载…'
-        : a.status === 'cancelled' ? '已取消' : `失败：${a.reason}`;
-      return `<li class="${esc(status)}" data-source="${esc(s.id)}"><span class="au-src">${esc(s.name)}</span><span class="au-st">${esc(text)}</span></li>`;
-    }).join('');
-  }
-
-  function checkRows() {
-    return (state.checks || []).map(c => `<li class="${c.ok ? 'ok' : 'failed'}" data-source="${esc(c.id)}"><span class="au-src">${esc(c.name)}</span>`
-      + `<span class="au-st">${c.ok ? `可用，最新 v${esc(c.version)}` : `连不上：${esc(c.reason)}`}</span></li>`).join('');
-  }
-
-  function blockedSources() {
-    const seen = new Map();
-    for (const row of [...(state.checks || []), ...(state.attempts || [])]) {
-      if (row && row.blocked && /^https?:\/\//i.test(String(row.url || ''))) seen.set(row.id, { name: row.name, url: row.url, file: !(state.checks || []).includes(row) });
-    }
-    return [...seen.values()];
-  }
-
-  function allowBox() {
-    const rows = blockedSources();
-    if (!rows.length) return '';
-    return rows.map(r => `<div class="au-allow" data-allow-source="${esc(r.name)}"><b>「${esc(r.name)}」被网络拦截了，可以手动放行</b>`
-      + `<ol><li>点「打开网页放行」，会用浏览器打开下面这个网址；</li><li>在打开的网页上点「允许」${r.file ? '（之后浏览器若开始下载文件，取消即可）' : ''}；</li><li>回到这里点「重新检查」。</li></ol>`
-      + `<code class="au-allow-url">${esc(r.url)}</code>`
-      + `<div class="au-allow-actions"><button class="au-btn" data-au="allow-open" data-url="${esc(r.url)}">打开网页放行</button>`
-      + `<button class="au-btn" data-au="allow-copy" data-url="${esc(r.url)}">复制网址</button>`
-      + `<button class="au-btn${state.phase === 'error' ? '' : ' primary'}" data-au="retry">重新检查</button></div></div>`).join('');
-  }
+  const esc = view.esc;
 
   const hhmm = ms => { const d = new Date(ms); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
   const waitItems = items => (items && items.length ? `<ul class="au-wait-list">${items.slice(0, 8).map(x => `<li>${x.kind === 'bridge'
@@ -142,46 +143,7 @@
         + `<div class="au-body">${body0}</div><div class="au-foot">${foot0}</div>`;
       return;
     }
-    const s = state, latest = s.latest, plan = s.plan;
-    const versions = `<div class="au-versions"><div class="au-ver"><small>当前版本</small><b>v${esc(s.current)}</b></div>`
-      + (latest && plan && plan.kind !== 'none' ? `<span class="au-arrow">→</span><div class="au-ver"><small>新版本</small><b>v${esc(latest.version)}</b></div>`
-        + `<div class="au-plan"><b>${plan.kind === 'incremental' ? '程序更新（不含运行库）' : '完整安装包'} · ${mb(plan.bytes)}</b>${esc(plan.reason)}</div>` : '')
-      + '</div>';
-    let body = versions, foot = '';
-    if (s.phase === 'checking') {
-      body += '<div class="au-msg info">正在向各个更新源查询最新版本…</div>';
-      foot = '<button class="au-btn" data-au="close">关闭</button>';
-    } else if (s.phase === 'none') {
-      body += `<div class="au-msg ok">已是最新版本 v${esc(s.current)}。</div><div class="au-section">更新源</div><ul class="au-sources">${checkRows()}</ul>${allowBox()}`;
-      foot = '<button class="au-btn" data-au="close">好的</button>';
-    } else if (s.phase === 'available') {
-      if (latest && latest.notes && latest.notes.length) body += `<div class="au-section">本次更新</div><ul class="au-notes">${latest.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>`;
-      body += `<div class="au-section">更新源（按顺序尝试，失败自动换下一个）</div><ul class="au-sources">${(s.attempts && s.attempts.length) ? sourceRows() : checkRows()}</ul>${allowBox()}`;
-      foot = '<button class="au-btn" data-au="close">稍后</button><button class="au-btn primary" data-au="download">下载更新</button>';
-    } else if (s.phase === 'downloading') {
-      const p = s.progress || {}, pct = p.total ? Math.min(100, p.received / p.total * 100) : 0;
-      const current = (s.attempts || []).find(a => a.status === 'downloading');
-      body += `<div class="au-section">正在从「${esc(current ? current.name : '…')}」下载</div>`
-        + `<div class="au-progress"><i style="width:${pct.toFixed(1)}%"></i></div>`
-        + `<div class="au-progress-meta"><span>${mb(p.received || 0)} / ${mb(p.total || 0)}${p.speed ? ` · ${mb(p.speed)}/s` : ''}</span><span>${eta(p.etaSec)}</span></div>`
-        + `<ul class="au-sources">${sourceRows()}</ul>`;
-      foot = '<button class="au-btn" data-au="cancel">取消</button>';
-    } else if (s.phase === 'ready') {
-      body += `<div class="au-msg ok">新版本已从「${esc(s.readySource)}」下载并校验通过。${plan && plan.kind === 'incremental' ? '点「立即重启」后约 5 秒完成替换并自动重新打开；替换失败会自动恢复旧版本。' : '点「立即安装」会打开安装程序，并关闭当前窗口。'}${plan && plan.kind === 'incremental' && s.needsAdmin ? '<br>程序装在受保护的目录里，重启时 Windows 会弹出确认框，请点「是」授权这一次替换；Hub 本身仍以普通权限运行。' : ''}</div>`
-        + `<ul class="au-sources">${sourceRows()}</ul>`;
-      foot = `<button class="au-btn" data-au="close">稍后</button><button class="au-btn primary" data-au="apply">${plan && plan.kind === 'incremental' ? '立即重启' : '立即安装'}</button>`;
-    } else if (s.phase === 'applying') {
-      body += '<div class="au-msg info">正在关闭并替换程序文件，完成后会自动重新打开…</div>';
-    } else if (s.phase === 'error') {
-      body += `<div class="au-msg bad">${esc(s.error || '更新失败')}</div>`;
-      if (s.attempts && s.attempts.length) body += `<div class="au-section">各下载源的结果</div><ul class="au-sources">${sourceRows()}</ul>`;
-      else if (s.checks && s.checks.length) body += `<div class="au-section">更新源</div><ul class="au-sources">${checkRows()}</ul>`;
-      body += allowBox();
-      foot = `${s.releasePage ? '<button class="au-btn" data-au="manual">打开发布页手动下载</button>' : ''}<button class="au-btn" data-au="close">关闭</button><button class="au-btn primary" data-au="retry">重试</button>`;
-    } else {
-      body += '<div class="au-msg info">点「检查更新」查询最新版本。</div>';
-      foot = '<button class="au-btn" data-au="close">关闭</button><button class="au-btn primary" data-au="retry">检查更新</button>';
-    }
+    const { body, foot } = view.renderMain(state, { productName });
     dialog.innerHTML = `<div class="au-head"><img src="../claude-wx.ico" alt=""><div class="au-title"><strong>软件更新</strong><span>${esc(productName)}${distribution.editionBadge ? ' · ' + esc(distribution.editionBadge) : ''}</span></div>`
       + '<button class="au-close" data-au="close" aria-label="关闭">×</button></div>'
       + `<div class="au-body">${body}</div><div class="au-foot">${foot}</div>`;
@@ -192,6 +154,15 @@
       dialog = document.createElement('dialog');
       dialog.className = 'app-update-dialog';
       dialog.addEventListener('click', onClick);
+      dialog.addEventListener('change', onChange);
+      // 拖入下载好的文件：只在「用浏览器下载」那一块出现时接收，交给主进程走同一条校验。
+      dialog.addEventListener('dragover', event => {
+        const zone = dialog.querySelector('[data-au-drop]');
+        if (!zone || !event.dataTransfer || !Array.from(event.dataTransfer.types || []).includes('Files')) return;
+        event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; zone.classList.add('over');
+      });
+      dialog.addEventListener('dragleave', event => { if (!dialog.contains(event.relatedTarget)) dialog.querySelector('[data-au-drop]')?.classList.remove('over'); });
+      dialog.addEventListener('drop', onDrop);
       dialog.addEventListener('close', () => { dialog.remove(); dialog = null; });
       document.body.appendChild(dialog);
     }
@@ -199,9 +170,58 @@
     if (!dialog.open) dialog.showModal();
   }
 
+  const filePath = file => { try { return (webUtils && webUtils.getPathForFile && webUtils.getPathForFile(file)) || file.path || ''; } catch { return ''; } };
+  async function importFile(promise) {
+    const next = await promise;
+    if (next && next.phase) update(next);
+  }
+  async function onDrop(event) {
+    const zone = dialog && dialog.querySelector('[data-au-drop]');
+    if (!zone) return;
+    event.preventDefault(); event.stopPropagation(); zone.classList.remove('over');
+    const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
+    const p = file ? filePath(file) : '';
+    if (!p) return;
+    try { await importFile(ipcRenderer.invoke('app-update:import-file', { path: p })); }
+    catch (error) { failInline(error); }
+  }
+  async function onChange(event) {
+    const input = event.target.closest('[data-au="apply-on-quit"]');
+    if (!input) return;
+    try { const next = await ipcRenderer.invoke('app-update:set-apply-on-quit', { on: !!input.checked }); if (next && next.phase) update(next); }
+    catch (error) { input.checked = !input.checked; failInline(error); }
+  }
+  // 新增的入口（浏览器下载、选文件、拖入）出错：不把整个弹窗改成「更新失败」，只在当前位置提示一句。
+  function failInline(error) {
+    if (!dialog) return;
+    const body = dialog.querySelector('.au-body');
+    if (!body) return;
+    let el = body.querySelector('[data-au-inline-error]');
+    if (!el) { el = document.createElement('div'); el.className = 'au-msg bad'; el.dataset.auInlineError = '1'; body.appendChild(el); }
+    el.textContent = '没办成：' + view.plainReason(error && error.message, '主进程没有响应，请重开 Hub 后再试');
+  }
+
   async function onClick(event) {
-    const action = event.target.closest('[data-au]')?.dataset.au;
-    if (!action) return;
+    const target = event.target.closest('[data-au]');
+    const action = target?.dataset.au;
+    if (!action || action === 'apply-on-quit') return;
+    if (target.tagName === 'A') event.preventDefault();
+    if (action === 'browser-download' || action === 'pick') {
+      try {
+        if (action === 'browser-download') {
+          if (pendingVersion()) { writeKey(SEEN_KEY, pendingVersion()); renderUnread(); }
+          const next = await ipcRenderer.invoke('app-update:browser-download', target.dataset.source ? { sourceId: target.dataset.source } : {});
+          if (next && next.phase) update(next);
+        } else await importFile(ipcRenderer.invoke('app-update:pick-file'));
+      } catch (error) { failInline(error); }
+      return;
+    }
+    if (action === 'page') {
+      // 只打开界面上列出的两条线的下载页。
+      const url = target.dataset.url || '';
+      if (state && view.linePages(state).some(p => p.url === url)) shell.openExternal(url);
+      return;
+    }
     try {
       if (action === 'close') { confirmInfo = null; dialog?.close(); }
       else if (action === 'retry') { await ipcRenderer.invoke('app-update:check'); }
@@ -222,7 +242,7 @@
         const button = event.target.closest('[data-au]');
         const url = button.dataset.url || '';
         // 只放行界面上列出的被拦截网址，不打开别的。
-        if (!blockedSources().some(r => r.url === url)) return;
+        if (!view.allowUrls(state || {}).includes(url)) return;
         if (action === 'allow-open') shell.openExternal(url);
         else { require('electron').clipboard.writeText(url); button.textContent = '已复制'; }
       }
@@ -238,9 +258,10 @@
   const SEEN_KEY = 'hub:appUpdate:seenVersion';
   const readKey = key => { try { return localStorage.getItem(key) || ''; } catch { return ''; } };
   const writeKey = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+  // 下载失败、改用浏览器下载这条线时（fallbackActive）也算「有待装的新版本」：关了弹窗，红点和左上角标签还在，点开能接着做。
   function pendingVersion() {
     return state && state.latest && state.plan && state.plan.kind !== 'none'
-      && ['available', 'downloading', 'ready'].includes(state.phase) ? String(state.latest.version) : '';
+      && (['available', 'downloading', 'ready'].includes(state.phase) || view.fallbackActive(state)) ? String(state.latest.version) : '';
   }
   // 只改末位的小更新（latest.notify === false）不主动提醒：弹窗、红点、左上角标签都按「没有新版本」处理，
   // 直到用户自己在设置里点「检查更新」看到它（revealed）。x / y 变了的更新照常提醒（2026-10-24 用户）。
@@ -249,13 +270,14 @@
     const version = pendingVersion();
     return version && state.latest.notify === false && revealed !== version ? '' : version;
   }
+  // 2026-11-29（v1.1.2，修 Bug 2）：后台静默检查查到新版本不再自动弹窗——模态窗会抢走焦点，正在打的字全丢。
+  // 只亮设置红点和左上角「有新版本」标签；用户自己点「检查更新」或标签时才打开。
   function maybePromptOnce() {
     const version = noticeVersion();
     if (!version || state.phase !== 'available' || readKey(PROMPTED_KEY) === version) return;
     writeKey(PROMPTED_KEY, version);
     // 用户自己从设置里点开、正看着弹窗时查到的新版本，算已看过，不再挂红点。
-    if (dialog) { writeKey(SEEN_KEY, version); renderUnread(); return; }
-    openDialog();
+    if (dialog) { writeKey(SEEN_KEY, version); renderUnread(); }
   }
   function renderUnread() {
     const version = noticeVersion();
@@ -275,12 +297,21 @@
 
   // 左上角「内测先锋版」标签（2026-10-14 用户）：查到新版本时换成「有新版本 vX」加绿色呼吸圆点，点它打开更新窗。
   // 下载中 / 已就绪由标题栏的进度小标签提示，标签恢复原样。
+  // 队员版、满血版没有版本标签（editionBadge）：查到新版本时在同一位置建一个，只用来提示更新，没新版本时藏起来（2026-11-29 返工 1）。
   function renderBadge() {
-    const badge = document.getElementById('hub-edition-badge');
-    if (!badge) return;
-    const version = state && state.phase === 'available' ? noticeVersion() : '';
+    const version = state && (state.phase === 'available' || view.fallbackActive(state)) ? noticeVersion() : '';
+    let badge = document.getElementById('hub-edition-badge');
+    if (!badge) {
+      const strong = document.querySelector('#hub-identity strong');
+      if (!version || !strong) return;
+      badge = document.createElement('span');
+      badge.id = 'hub-edition-badge'; badge.className = 'hub-edition-badge'; badge.dataset.updateOnly = '1';
+      strong.after(badge);
+    }
+    const updateOnly = badge.dataset.updateOnly === '1';
+    badge.style.display = updateOnly && !version ? 'none' : '';
     badge.classList.toggle('has-update', !!version);
-    badge.textContent = version ? `有新版本 v${version}` : (distribution.editionBadge || badge.textContent);
+    badge.textContent = version ? `有新版本 v${version}` : (distribution.editionBadge || (updateOnly ? '' : badge.textContent));
     if (version) { badge.title = '点击查看并更新'; badge.setAttribute('role', 'button'); badge.tabIndex = 0; }
     else { badge.removeAttribute('title'); badge.removeAttribute('role'); badge.removeAttribute('tabindex'); }
     if (!badge.dataset.updateBound) {
@@ -293,9 +324,10 @@
 
   function renderPill() {
     let pill = document.getElementById('hub-update-pill');
-    // 「有新版本」改由弹窗 + 设置红点提醒；标题栏只在下载中 / 已就绪时提示进度和重启。
+    // 「有新版本」改由设置红点和左上角标签提醒；标题栏只在下载中、等浏览器下完、核对中、已就绪时提示进度和重启。
     const wait = state && state.restartWait;
-    const show = wait || (state && ['ready', 'downloading'].includes(state.phase) && state.latest && state.plan?.kind !== 'none');
+    const text = view.pillText(state);
+    const show = wait || text;
     if (!show) { pill?.remove(); return; }
     if (!pill) {
       pill = document.createElement('button');
@@ -305,7 +337,7 @@
       if (anchor) anchor.after(pill); else document.getElementById('hub-identity')?.appendChild(pill);
     }
     pill.textContent = wait ? (wait.count ? `等 ${wait.count} 个${wait.bridgeCount === wait.count ? '问题' : '任务'}答完再重启 · 最晚 ${hhmm(wait.deadline)}` : '马上重启')
-      : state.phase === 'ready' ? `v${state.latest.version} 已就绪，重启生效` : state.phase === 'downloading' ? `正在下载 v${state.latest.version}` : `有新版本 v${state.latest.version}`;
+      : text;
     pill.title = '点击查看更新';
   }
 

@@ -146,6 +146,25 @@ const AGY_WAITING_PATTERNS = [
 const AGY_FOOTER_RE = /\? for shortcuts/i;
 const AGY_PROMPT_RE = /^\s*>\s*(?:$|Type\s|Ask\s|Enter\s|Send\s)/i;
 
+// 停止后的画面（2026-12-03 真实 agy 取证）：「⎿ Interrupted · What should Antigravity CLI do instead?」紧接空输入框与「? for shortcuts」。
+// 回合已结束，但会话记录里没有完成行，Hub 原来一直显示运行中（停止按钮不消失、后面的话排在已结束的回合后面）。
+const AGY_INTERRUPTED_RE = /Interrupted\s*·\s*What should Antigravity(?: CLI)? do instead\?/i;
+
+// 只认底部 10 行里「中断提示在下、空输入框与提示栏就绪、中断提示之后没有新的运行行」：
+// 正文里恰好有 Interrupted 字样、或新一轮已开跑而旧中断提示还没滚出屏幕，都不算。
+function antigravityInterrupted(lines) {
+  const tail = lines.slice(-10);
+  let at = -1;
+  for (let i = tail.length - 1; i >= 0; i--) if (AGY_INTERRUPTED_RE.test(tail[i])) { at = i; break; }
+  if (at < 0) return null;
+  const after = tail.slice(at + 1);
+  if (after.some(line => AGY_RUNNING_RE.test(line))) return null;
+  const prompt = firstMatchingLine(after, AGY_PROMPT_RE);
+  const footer = firstMatchingLine(after, AGY_FOOTER_RE);
+  if (!prompt || !footer) return null;
+  return observation(RUNTIME_IDLE, 'antigravity-interrupted', `${tail[at].trim()} | ${prompt} | ${footer}`);
+}
+
 function classifyAntigravity(lines) {
   const waiting = waitingObservation(lines);
   if (waiting) return waiting;
@@ -154,6 +173,8 @@ function classifyAntigravity(lines) {
     const hit = firstMatchingLine(tail, pattern);
     if (hit) return observation(RUNTIME_WAITING, 'antigravity-dialog', hit);
   }
+  const interrupted = antigravityInterrupted(lines);
+  if (interrupted) return interrupted;
   const running = firstMatchingLine(lines.slice(-12), AGY_RUNNING_RE);
   if (running) return observation(RUNTIME_RUNNING, 'antigravity-running', running);
   const footerLine = firstMatchingLine(lines.slice(-8), AGY_FOOTER_RE);

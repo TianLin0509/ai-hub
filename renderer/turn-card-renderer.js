@@ -23,6 +23,25 @@ function turnWithSessionKind(turn, sessionKind) {
   return (!turn.kind || borrowed) ? { ...turn, kind: sessionKind } : turn;
 }
 
+// 团队来信的正文只有「m3 xxx」「负责人」这类名字，没有后端字段：在收件会话所在的队伍名册里对上成员的 kind
+// （负责人取负责人会话的 kind）；一封来信多人、对不上或名册还没加载时返回 null，卡片回落默认头像（P2-1）。
+function teamSenderAvatarKind(sender, { sessionId, teamUi, getSession } = {}) {
+  if (!sender || sender.onlyHub || !sessionId || !teamUi) return null;
+  let leadSid = null;
+  try { leadSid = teamUi.isLead?.(sessionId) ? sessionId : teamUi.leadOf?.(sessionId) || null; } catch { leadSid = null; }
+  if (!leadSid) return null;
+  const roster = (() => { try { return teamUi.rosterOf?.(leadSid) || []; } catch { return []; } })();
+  const kinds = new Set();
+  for (const name of sender.names || []) {
+    const key = String(name || '').trim().split(/\s+/)[0];
+    const kind = key === '负责人' ? (typeof getSession === 'function' ? getSession(leadSid)?.kind : null)
+      : roster.find(m => m && (m.memberId === key || m.title === name))?.kind;
+    if (!kind) return null;
+    kinds.add(String(kind).replace(/-resume$/, ''));
+  }
+  return kinds.size === 1 ? [...kinds][0] : null;
+}
+
 function createTurnCardRenderer(options = {}) {
   const doc = options.document || document;
   const win = options.window || window;
@@ -65,12 +84,17 @@ function createTurnCardRenderer(options = {}) {
         ||require('../core/hub-assistant/delegated-prompt').delegatedPromptDisplay(turn.text);
       if(!turn.clientSubmissionId&&assistantContext?.clientSubmissionId)turn={...turn,clientSubmissionId:assistantContext.clientSubmissionId};
       const feedback = require('../core/native-feedback');
-      const receiptAuthoritative = feedback.hasNativeReceipt(turn);
+      // 斜杠命令（/compact /clear /context…）的输入记在 Hub 命令记录里（source=hub-command），没有原生回执字段；
+      const receiptAuthoritative = feedback.hasNativeReceipt(turn) || (turn.source === 'hub-command' && !!turn.commandResult);
       // 手机 App 直接发来的话：按 Hub 记下的原文与时间认领，卡片头上标「手机」。
       const phoneOrigin = require('../core/phone-prompt-origin').matchesPhonePrompt({ ...turn, assistantContext },
         require('../core/phone-prompt-origin').promptsFor(sessionId));
-      return { ...turn, simpleChat: true, attachmentCwd: session?.cwd || opts.cwd || turn.attachmentCwd, receiverTitle: session?.title || '',
-        assistantContext, ...(phoneOrigin ? { phoneOrigin: true } : {}),
+      // 团队来信的发送方后端（P2-1）：按收件会话所在队伍的名册认出 Codex / Antigravity 成员，头像不再一律画成 Claude。
+      const teamSender = require('./team-notice-identity').teamNoticeSender(assistantContext?.userText ?? turn.text);
+      const teamSenderKind = teamSender && !teamSender.onlyHub
+        ? teamSenderAvatarKind(teamSender, { sessionId: session?.id || sessionId, teamUi: win && win.__teamUi, getSession: getSessionContext }) : null;
+      return { ...turn, simpleChat: true, attachmentCwd: session?.cwd || opts.cwd || turn.attachmentCwd,
+        assistantContext, ...(phoneOrigin ? { phoneOrigin: true } : {}), ...(teamSenderKind ? { teamSenderKind } : {}),
         receiptAuthoritative, promptReceipt: feedback.promptReceipt(session, turn.clientSubmissionId,
           {authoritative: receiptAuthoritative, deliveryStatus: turn.deliveryStatus}) };
     }
@@ -89,8 +113,12 @@ function createTurnCardRenderer(options = {}) {
     const presentation = buildTurnPresentation(presentationTurn, {
       cwd: session && session.cwd || opts.cwd || null,
     });
+    // 结构化 Claude 的卡片实况（进行中的实况条 / 卡内批准 / 改动文件 / 结束后的用量行），见 renderer/turn-live-status.js。
+    const liveCard = require('./turn-live-status').liveCardModel(presentationTurn, session);
+    const contextMeter = require('../core/context-meter').turnContext(presentationTurn, session);
     return { ...presentationTurn, kind: assistantKindFor(session, presentationTurn), simpleChat: true, presentation,
-      assistantIdentity: session?.purpose === 'hub-assistant' };
+      ...(contextMeter ? { contextMeter } : {}),
+      assistantIdentity: session?.purpose === 'hub-assistant', ...(liveCard ? { liveCard } : {}) };
   }
 
   // 2026-10-12：DeepSeek 跑在 Claude Code 上时记录是 Claude 格式，解析出的回答身份是 claude；
@@ -116,11 +144,32 @@ function createTurnCardRenderer(options = {}) {
   const bridgeThreads = { act: async () => {}, schedule: () => {} };
   if (!options.root) win._bridgeThreads = bridgeThreads;
 
+  // 卡片 Markdown 净化器：配置只解析一次（2026-11-30 卡顿 RSI）。每次带配置调用 sanitize，DOMPurify 都要
+  // 重新克隆整张标签/属性白名单；结构化流式回答时卡片反复重画，这一项实测占界面线程约三成。
+  // 单独建一个实例再 setConfig，不影响别处共用的全局 DOMPurify；拿不到工厂函数（测试替身）就照旧带配置调用。
+  const CARD_PURIFY_CONFIG = { ADD_ATTR: ['target', 'data-lang'] };
+  let cardPurifier = null;
+  function sanitizeCardHtml(html) {
+    if (!cardPurifier) {
+      try {
+        if (typeof DOMPurify === 'function' && win && win.document) {
+          const instance = DOMPurify(win);
+          if (instance && typeof instance.setConfig === 'function' && instance.isSupported !== false) {
+            instance.setConfig(CARD_PURIFY_CONFIG);
+            cardPurifier = html => instance.sanitize(html);
+          }
+        }
+      } catch { cardPurifier = null; }
+      if (!cardPurifier) cardPurifier = html => DOMPurify.sanitize(html, CARD_PURIFY_CONFIG);
+    }
+    return cardPurifier(html);
+  }
+
   function renderMarkdownPreservingLocalPaths(text) {
     const mathGuard = guardMarkdownMath(normalizeMarkdownPathBreaks(text));
     const guard = guardMarkdownLocalPaths(mathGuard.text);
     const rawHtml = parseCardMarkdown(marked, guard.text);
-    const sanitized = DOMPurify.sanitize(rawHtml, { ADD_ATTR: ['target', 'data-lang'] });
+    const sanitized = sanitizeCardHtml(rawHtml);
     const withPaths = restoreMarkdownLocalPaths(sanitized, guard);
     return restoreMarkdownMath(withPaths, mathGuard);
   }
@@ -145,6 +194,18 @@ const detailControls = createCardDetailControls({
     }
     return activity.result;
   },
+  // 「查看全文」同时给入参：结构化 Claude 的实时入参是截短的，原件按需从会话读；其他来源用卡片里已有的入参。
+  resolveInput: async element => {
+    const card = element.closest('.turn-card'), turn = state._sessionTurns.get(element.closest('[data-turn]')?.dataset.turn || card?.dataset.turnId);
+    const id = element.closest('[data-activity-id]')?.dataset.activityId;
+    const activity = (turn?.toolCalls || []).map(normalizeToolActivity).find(a => a.id === id);
+    if (!activity) return '';
+    const full = activity.resultRef && options.readToolInput ? await options.readToolInput(activity.resultRef) : null;
+    if (typeof full === 'string') return full;
+    const input = activity.input;
+    return input && typeof input === 'object' && Object.keys(input).length ? JSON.stringify(input, null, 2) : '';
+  },
+  resolveToolImage: key => _resolveToolImage(key),
   openAttachment: options.openAttachment,
 });
 
@@ -177,8 +238,163 @@ function _activityStatusHtml(activity) {
   return `<span class="turn-activity-status ${status}" data-activity-status="${status}">${labels[status]}</span>`;
 }
 
+// 工具结果里的图片（差距清单 #7）：读图、截图、生图在工具行下方出缩略图，点开放大。
+// 内嵌图片（base64）的正文不在实时快照里：同一次工具调用的所有图片只读一次整份输出，原图留在内存缓存里供点开放大，
+// 卡片里只放缩到 440×280 以内的小图。缓存键是「工具结果来源#序号」，同一结果的内容不会变，不会串成旧图。
+// 本地文件不自动读：Windows 上打开文件时无法不跟随重解析点（目录联接、符号链接），路径若在核对和打开之间被换成
+// 指向网络共享的链接，自动预览会先触达远端。所以本地图片只放「点开查看」，用户点了才异步核对并读取（每次点都重新读）。
+const _toolImageFull = new Map();   // 「来源#序号」→ 原图 data URL
+const _toolImageThumb = new Map();  // 「来源#序号」→ 缩略图 data URL
+const _toolImageJobs = new Map();   // 来源 → 读取整份输出的 Promise（同一工具只读一次）
+const _THUMB_W = 440, _THUMB_H = 280, _THUMB_INLINE_MAX = 200000;
+// 原图缓存按总字节封顶（200 MB），缩略图另按 32 MB；超出时先丢最早放进来的。
+const _CACHE_BYTES = new Map([[_toolImageFull, 200 * 1024 * 1024], [_toolImageThumb, 32 * 1024 * 1024]]);
+const _cacheBytes = new Map();
+function _remember(map, key, value) {
+  const size = typeof value === 'string' ? value.length : 0;
+  let total = _cacheBytes.get(map) || 0;
+  if (map.has(key)) total -= typeof map.get(key) === 'string' ? map.get(key).length : 0;
+  map.delete(key);
+  map.set(key, value);
+  total += size;
+  const limit = _CACHE_BYTES.get(map) || Infinity;
+  while (total > limit && map.size > 1) {
+    const oldest = map.keys().next().value;
+    total -= typeof map.get(oldest) === 'string' ? map.get(oldest).length : 0;
+    map.delete(oldest);
+  }
+  _cacheBytes.set(map, total);
+}
+// 本地图片：必须是本机绝对路径、位图扩展名、非网络共享；相对路径定位不到工作目录，直接标不可用。只看字面，不碰文件系统。
+function _localImagePath(image, tools) {
+  let file = typeof image.path === 'string' ? image.path : null;
+  if (!file && typeof image.url === 'string' && /^file:/i.test(image.url)) {
+    try {
+      const url = new URL(image.url);
+      if (url.host && url.host.toLowerCase() !== 'localhost') return null;
+      file = require('node:url').fileURLToPath(url);
+    } catch { return null; }
+  }
+  if (!file || tools.isNetworkPath(file) || !require('node:path').isAbsolute(file) || !tools.isImageFileName(file)) return null;
+  return file;
+}
+function _renderToolImages(activity) {
+  const images = Array.isArray(activity.images) ? activity.images : [];
+  if (!images.length) return '';
+  const tools = require('../core/tool-images.js');
+  const items = images.map((image, i) => {
+    const index = image.index ?? i;
+    const label = '图片 ' + (i + 1) + (image.mimeType ? ' · ' + image.mimeType : '');
+    // state：ready 有缩略图；pending 正在读内嵌图（不可点）；click 点开才读（本地文件、外链）；none 不可用。
+    let src = '', attrs = '', state = 'none', note = '图片暂不可用';
+    try {
+      if (image.path || (typeof image.url === 'string' && /^file:/i.test(image.url))) {
+        const file = _localImagePath(image, tools);
+        if (file) { attrs = ' data-image-path="' + escapeHtml(file) + '"'; state = 'click'; note = '本地图片 · 点开查看'; }
+      } else if (typeof image.url === 'string' && /^https?:\/\//i.test(image.url)) {
+        // 外部网址不自动加载（页面安全策略也不许），点击后交给系统浏览器打开。
+        attrs = ' data-image-url="' + escapeHtml(image.url) + '"'; state = 'click'; note = '外链图片 · 在浏览器打开';
+      } else if (image.src || (image.inline && activity.resultRef)) {
+        const key = image.src ? 'src:' + (activity.id || '') + '#' + index : JSON.stringify(activity.resultRef) + '#' + index;
+        if (image.src && !_toolImageFull.has(key)) _remember(_toolImageFull, key, image.src);
+        const thumb = _toolImageThumb.has(key) ? _toolImageThumb.get(key)
+          : image.src && image.src.length <= _THUMB_INLINE_MAX ? image.src : null;
+        if (thumb) { src = thumb; attrs = ' data-tool-image-key="' + escapeHtml(key) + '"'; state = 'ready'; }
+        else if (thumb === null) { attrs = ' data-tool-image-key="' + escapeHtml(key) + '" data-tool-image-pending="1"'; state = 'pending'; note = '图片载入中…'; }
+        // thumb === ''：之前读过、确实没有图（输出里的图片数据已剥离或读取失败），不再反复去读。
+      }
+    } catch { src = ''; attrs = ''; state = 'none'; note = '图片暂不可用'; }
+    const clickable = state === 'ready' || state === 'click';
+    return '<button type="button" class="tc-tool-image" data-action="card-open-image" title="' + escapeHtml(label) + '"' + attrs
+      + (clickable ? '' : ' disabled') + '>'
+      + (src ? '<img class="tc-tool-image-img" alt="' + escapeHtml(label) + '" src="' + escapeHtml(src) + '">'
+        : '<span class="tc-tool-image-wait">' + escapeHtml(note) + '</span>') + '</button>';
+  });
+  return '<div class="tc-tool-images" aria-label="工具返回 ' + images.length + ' 张图片">' + items.join('') + '</div>';
+}
+
+// 整份工具输出里的全部图片，按出现顺序给出 data URL（与实时快照里的序号一致）；不是图片的位置为空串。
+function _toolImagesFromResult(full) {
+  const tools = require('../core/tool-images.js');
+  const text = typeof full === 'string' ? full.trim() : '';
+  let found = [];
+  try { found = tools.collectToolImages(JSON.parse(text)); }
+  catch { if (/^[A-Za-z0-9+/=\s]{64,}$/.test(text.slice(0, 512))) found = [{ mimeType: 'image/png', data: text }]; }
+  return found.map(image => tools.dataUrl(image));
+}
+
+function _makeThumb(src) {
+  if (!src) return Promise.resolve('');
+  if (typeof win.Image !== 'function' || typeof doc.createElement !== 'function') {
+    return Promise.resolve(src.length <= _THUMB_INLINE_MAX ? src : '');
+  }
+  return new Promise(resolve => {
+    const img = new win.Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, _THUMB_W / (img.naturalWidth || 1), _THUMB_H / (img.naturalHeight || 1));
+        if (scale >= 1 && src.length <= _THUMB_INLINE_MAX) return resolve(src);
+        const canvas = doc.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/png'));
+      } catch { resolve(''); }
+    };
+    img.onerror = () => resolve('');
+    img.src = src;
+  });
+}
+
+// 点开放大用原图：缓存里有就直接给，没有就按来源读一次。
+async function _resolveToolImage(key) {
+  if (_toolImageFull.has(key)) return _toolImageFull.get(key);
+  const cut = key.lastIndexOf('#');
+  if (!key.startsWith('{') || cut < 0) return '';
+  await _fetchToolImages(key.slice(0, cut));
+  return _toolImageFull.get(key) || '';
+}
+
+function _fetchToolImages(refKey) {
+  if (_toolImageJobs.has(refKey)) return _toolImageJobs.get(refKey);
+  const job = Promise.resolve()
+    .then(() => options.readToolResult ? options.readToolResult(JSON.parse(refKey)) : '')
+    .then(full => { _toolImagesFromResult(full).forEach((src, i) => { if (src) _remember(_toolImageFull, refKey + '#' + i, src); }); })
+    .catch(() => {})
+    .finally(() => { _toolImageJobs.delete(refKey); });
+  _toolImageJobs.set(refKey, job);
+  return job;
+}
+
+const _toolImageThumbJobs = new Map(); // 「来源#序号」→ 生成缩略图的 Promise（流式每 150 ms 重绘也只做一次）
+function _loadToolImages(cardEl) {
+  const pending = cardEl?.querySelectorAll?.('.tc-tool-image[data-tool-image-pending]') || [];
+  const keys = new Set([...pending].map(button => button.dataset.toolImageKey).filter(Boolean));
+  const apply = (key, thumb) => {
+    for (const target of doc.querySelectorAll('.tc-tool-image[data-tool-image-pending]')) {
+      if (target.dataset.toolImageKey !== key) continue;
+      target.removeAttribute('data-tool-image-pending');
+      if (!thumb) { target.innerHTML = '<span class="tc-tool-image-wait">图片暂不可用</span>'; target.disabled = true; continue; }
+      target.innerHTML = '<img class="tc-tool-image-img" alt="' + escapeHtml(target.title || '图片') + '" src="' + escapeHtml(thumb) + '">';
+      target.disabled = false;
+    }
+  };
+  for (const key of keys) {
+    if (_toolImageThumb.has(key)) { apply(key, _toolImageThumb.get(key)); continue; }
+    if (_toolImageThumbJobs.has(key)) continue;
+    const job = _resolveToolImage(key).then(_makeThumb).catch(() => '').then(thumb => {
+      // 读不到也记一笔空结果：之后的重绘直接显示「不可用」，不再重发读取。
+      _remember(_toolImageThumb, key, thumb || '');
+      _toolImageThumbJobs.delete(key);
+      apply(key, thumb);
+    });
+    _toolImageThumbJobs.set(key, job);
+  }
+}
+
 function _renderToolRow(tc, index = 0) {
   const activity = tc && tc.title ? tc : normalizeToolActivity(tc || {}, index);
+  const imagesHtml = _renderToolImages(activity);
   const name = escapeHtml(activity.name || '?');
   const cmd = escapeHtml(activity.detail || _toolCmdFromInput(activity.input));
   const duration = activity.durationMs !== null && activity.durationMs !== undefined && Number.isFinite(Number(activity.durationMs))
@@ -194,14 +410,15 @@ function _renderToolRow(tc, index = 0) {
   const head = `<span class="turn-activity-kind kind-${escapeHtml(activity.kind || 'other')}" aria-hidden="true"></span><span class="tc-row-name"${human ? ` title="${name}"` : ''}>${shownName}</span>${shownCmd ? ` <span class="tc-row-cmd">${shownCmd}</span>` : ''}<span class="turn-activity-row-meta">${duration}${exit}${statusHtml}</span>`;
   const hasResult = typeof activity.result === 'string' && activity.result.length > 0;
   const activityAttrs = ` data-activity-id="${escapeHtml(activity.id || `activity-${index}`)}" data-activity-kind="${escapeHtml(activity.kind || 'other')}"`;
-  if (!hasResult) return `<div class="tc-row turn-activity-item"${activityAttrs}>${head}</div>`;
+  if (!hasResult) return `<div class="tc-row turn-activity-item"${activityAttrs}>${head}${imagesHtml}</div>`;
   const isErr = activity.status === 'failed' || activity.isError === true;
   const rawLen = activity.result.length;
+  const display = typeof activity.resultDisplay === 'string' ? activity.resultDisplay : activity.result;
   const deferred = activity.resultTruncated;
   const truncated = deferred || rawLen > _TOOL_RESULT_HARD_LIMIT;
-  const body = truncated
-    ? activity.result.slice(0, _TOOL_RESULT_HARD_LIMIT)
-    : activity.result;
+  const body = truncated || display.length > _TOOL_RESULT_HARD_LIMIT
+    ? display.slice(0, _TOOL_RESULT_HARD_LIMIT)
+    : display;
   const sizeText = rawLen.toLocaleString('zh-CN') + ' 字符';
   const errBadge = isErr && !(human && human.statusText) ? '<span class="tc-row-errbadge">✗ 错误</span>' : '';
   const humanLines = human && human.lines.length
@@ -217,12 +434,14 @@ function _renderToolRow(tc, index = 0) {
       </div>
       <pre class="tc-result${isErr ? ' tc-result-err' : ''}" data-result-raw>${escapeHtml(body)}</pre>
     </div>${humanLines ? '</details>' : ''}
-  </details>`;
+  </details>${imagesHtml ? `<div class="tc-row-images">${imagesHtml}</div>` : ''}`;
 }
 
 function _toolHuman(activity) {
   try { return require('../core/human-readable').toolHumanSummary(activity); } catch { return null; }
 }
+
+const isAcpPlanTool = tool => !!tool && (tool.name === 'acpPlan' || (tool.input && typeof tool.input === 'object' && tool.input.type === 'acpPlan'));
 
 function renderToolCluster(turnId, toolCalls, total = toolCalls?.length || 0) {
   if (!Array.isArray(toolCalls) || toolCalls.length === 0) return '';
@@ -239,7 +458,8 @@ function renderToolCluster(turnId, toolCalls, total = toolCalls?.length || 0) {
     counts.declined ? `${counts.declined} 已拒绝` : '',
   ].filter(Boolean).join(' · ');
   const items = activities.map(_renderToolRow).join('');
-  const activeOutput = [...activities].reverse().find(a => a.status === 'running' && (a.name === 'commandExecution' || a.name === 'run_command') && a.result);
+  // ACP 把工具名换成了标题（如「Run command」），按归一后的 kind=execute 也认作命令（P1-6）。
+  const activeOutput = [...activities].reverse().find(a => a.status === 'running' && (a.name === 'commandExecution' || a.name === 'run_command' || a.kind === 'execute') && a.result);
   const outputTail = activeOutput ? String(activeOutput.result).slice(-600).trim().split(/\r?\n/).slice(-2).join('\n') : '';
   return `<details class="tc-cluster turn-activity-rail${activities.length === 1 ? ' tc-cluster-single' : ''}" data-turn="${escapeHtml(turnId)}" data-activity-count="${total}">
     <summary class="tc-cluster-head"><span class="turn-activity-title">活动 ${total}</span><span class="turn-activity-breakdown">${total > activities.length ? `最近 ${activities.length} 项：` : ''}${escapeHtml(breakdown)}</span></summary>
@@ -288,13 +508,15 @@ function _captureCardUiState(card) {
     }
   } catch {}
   const parent = card.parentElement;
+  // 有跟随控制器的卡片区由它负责滚动位置，不再量父容器的滚动几何（每次流式原位重画前都会走这里，读了就是一次强制排版）。
+  const follow = parent?._cardFollowController;
   return {
     disclosures,
     selection,
     parent,
-    followSnapshot: parent?._cardFollowController?.capture(),
-    parentScrollTop: parent ? parent.scrollTop : 0,
-    parentBottomGap: parent ? Math.max(0, parent.scrollHeight - parent.scrollTop - parent.clientHeight) : 0,
+    followSnapshot: follow?.capture(),
+    parentScrollTop: parent && !follow ? parent.scrollTop : 0,
+    parentBottomGap: parent && !follow ? Math.max(0, parent.scrollHeight - parent.scrollTop - parent.clientHeight) : 0,
   };
 }
 
@@ -376,11 +598,31 @@ function _restoreCardUiState(card, snapshot) {
 
 function _postProcessTurnCard(card, sessionId, deferActivity = false) {
   if (!card) return;
+  // 整卡新挂、整卡换新沿用原来的加工顺序（图片缩略图在路径链接、公式之前）；段落级原地更新拆成下面两步。
+  if (typeof postProcessCardCodeBlocks === 'function') postProcessCardCodeBlocks(card);
+  if (typeof postProcessToolResults === 'function') postProcessToolResults(card);
+  _loadToolImages(card);
+  const bodyEl = card.querySelector('.turn-body');
+  if (bodyEl && typeof wrapPathLinksInElement === 'function') wrapPathLinksInElement(bodyEl, { sessionId });
+  postProcessCardMath(card);
+  if (typeof postProcessLongTextFold === 'function') postProcessLongTextFold(card);
+  require('./message-disclosure-state').restore(card);
+  if (!deferActivity) require('./conversation-message-view').syncResponseNeighbors(card);
+}
+// 不依赖排版、也不依赖卡片已挂进页面的加工：段落级原地更新时先在离屏的新卡上做完，再和旧卡逐节点比。
+function _preProcessTurnCard(card, sessionId) {
   if (typeof postProcessCardCodeBlocks === 'function') postProcessCardCodeBlocks(card);
   if (typeof postProcessToolResults === 'function') postProcessToolResults(card);
   const bodyEl = card.querySelector('.turn-body');
   if (bodyEl && typeof wrapPathLinksInElement === 'function') wrapPathLinksInElement(bodyEl, { sessionId });
   postProcessCardMath(card);
+}
+// 挂进页面之后才能做的：图片缩略图按页面查找目标、长文折叠要量高度、折叠状态与相邻回复分组。
+function _postProcessMountedTurnCard(card, sessionId, deferActivity = false, relink = false) {
+  // 段落级原地更新时，路径链接已在离屏新卡上加过；网络共享盘路径要等后台查到才补成链接，补的时候只认挂在页面上的元素，
+  // 所以对齐完再在页面上的正文里跑一遍（已有链接跳过，只补还是纯文字的，审查 P1）。
+  if (relink) { const bodyEl = card.querySelector('.turn-body'); if (bodyEl && typeof wrapPathLinksInElement === 'function') wrapPathLinksInElement(bodyEl, { sessionId }); }
+  _loadToolImages(card);
   if (typeof postProcessLongTextFold === 'function') postProcessLongTextFold(card);
   require('./message-disclosure-state').restore(card);
   if (!deferActivity) require('./conversation-message-view').syncResponseNeighbors(card);
@@ -390,23 +632,43 @@ function patchTurnCardInPlace(existing, newCard, sessionId) {
   if (!existing || !newCard || typeof existing.replaceChildren !== 'function') return null;
   require('./conversation-header-activity').restoreActivitySources(existing.parentElement);
   const snapshot = _captureCardUiState(existing);
+  const wasTall = !!existing.querySelector(':scope .body-fold-toggle');
   const workingIndicator = existing.querySelector('.streaming-indicator');
   const workingAnimations = workingIndicator?.getAnimations?.({subtree:true}).map(animation=>({
     element:animation.effect?.target,name:animation.animationName,time:animation.currentTime,
   })) || [];
   const priorSessionId = existing.dataset.sessionId || String(sessionId || '');
   const patchCount = Number(existing.dataset.patchCount || 0) + 1;
-  for (const attribute of Array.from(existing.attributes || [])) {
-    if (attribute.name !== 'data-session-id') existing.removeAttribute(attribute.name);
-  }
-  for (const attribute of Array.from(newCard.attributes || [])) {
-    existing.setAttribute(attribute.name, attribute.value);
+  const morph = win.__hubCardMorph !== false;
+  if (morph) require('./card-morph').syncRootAttributes(existing, newCard, ['data-session-id', 'data-patch-count', 'data-render-mode']);
+  else {
+    for (const attribute of Array.from(existing.attributes || [])) {
+      if (attribute.name !== 'data-session-id') existing.removeAttribute(attribute.name);
+    }
+    for (const attribute of Array.from(newCard.attributes || [])) {
+      existing.setAttribute(attribute.name, attribute.value);
+    }
   }
   existing.dataset.sessionId = priorSessionId;
   existing.dataset.patchCount = String(patchCount);
   existing.dataset.renderMode = 'in-place';
-  existing.replaceChildren(...Array.from(newCard.childNodes));
-  if (workingIndicator) {
+  // 段落级原地更新（2026-12-03 负责人 #262）：新卡先离屏加工，再逐节点对到旧卡上，没变的段落 DOM 不动、不重新排版。
+  // 退路开关：界面控制台 window.__hubCardMorph = false 回到整卡换新。
+  let morphStats = null;
+  if (morph) {
+    // 加工时用到卡片根上的会话、编号（代码块折叠记忆的 key 等），与整卡换新时看到的一致
+    newCard.dataset.sessionId = priorSessionId;
+    newCard.dataset.patchCount = String(patchCount);
+    newCard.dataset.renderMode = 'in-place';
+    _preProcessTurnCard(newCard, sessionId);
+    // 打字机在旧卡上藏起的字、隐藏标记和光标先还原成全文，否则旧卡永远和新渲染的全文对不上；重画后照常重新接管。
+    try { streamTyper?.release(existing); } catch {}
+    morphStats = require('./card-morph').morphCardChildren(existing, newCard,
+      node => node.nodeType === 1 && node.classList?.contains('streaming-indicator'));
+  } else {
+    existing.replaceChildren(...Array.from(newCard.childNodes));
+  }
+  if (workingIndicator && (!morph || workingIndicator.parentElement !== existing.querySelector('.turn-head') || workingIndicator.nextSibling)) {
     existing.querySelector('.turn-head')?.appendChild(workingIndicator);
     // A streaming patch must not restart the ring/breathing on every delta.
     for (const saved of workingAnimations) {
@@ -414,7 +676,10 @@ function patchTurnCardInPlace(existing, newCard, sessionId) {
       if (animation && typeof saved.time==='number') animation.currentTime=saved.time;
     }
   }
-  _postProcessTurnCard(existing, sessionId, true);
+  if (wasTall) existing.dataset.foldKnownTall = '1';
+  if (morph) _postProcessMountedTurnCard(existing, sessionId, true, true);
+  else _postProcessTurnCard(existing, sessionId, true);
+  delete existing.dataset.foldKnownTall;
   const selectionRestored = _restoreCardUiState(existing, snapshot);
   require('./message-disclosure-state').restore(existing);
   // 原位重绘会重置 class 和子节点：所有重绘路径（流式更新、rerenderTurn）都在这里补回相邻消息的分组标记。
@@ -422,6 +687,10 @@ function patchTurnCardInPlace(existing, newCard, sessionId) {
   require('./conversation-message-view').syncResponseNeighbors(existing);
   if (!win.__cardRenderMetrics) win.__cardRenderMetrics = { inPlacePatches: 0, rootReplacements: 0 };
   win.__cardRenderMetrics.inPlacePatches += 1;
+  if (morphStats) {
+    const m = win.__cardRenderMetrics.morph || (win.__cardRenderMetrics.morph = { patches: 0, kept: 0, patched: 0, text: 0, replaced: 0, added: 0, removed: 0 });
+    m.patches += 1; for (const key of Object.keys(morphStats)) m[key] += morphStats[key];
+  }
   win.__cardRenderMetrics.lastSelection = {
     captured: snapshot.selection,
     restored: selectionRestored,
@@ -473,6 +742,18 @@ function _fmtDuration(ms) {
   if (s >= 60) return (s / 60).toFixed(1) + 'min';
   return s.toFixed(1) + 's';
 }
+// 程序消息一行里的发件人（2026-12-02）：会话标题完整显示（窄了才省略，悬停看全名）；能找到对应会话的可点击跳过去。
+// 团队成员写「m13 R2-B Anti复审」，编号在前、标题在后；宽度不够时 CSS 先压编号后面的「等 N 个会话」。
+function senderHtml(d, escapeHtml) {
+  const jump = d.jump && (d.jump.short || d.jump.title);
+  const attrs = jump ? ` role="link" tabindex="0" data-jump-short="${escapeHtml(d.jump.short || '')}" data-jump-title="${escapeHtml(d.jump.title || '')}"` : '';
+  const tip = (d.senderCode && d.senderTitle && d.senderCode !== d.senderTitle ? `${d.senderCode}（${d.senderTitle}）` : d.senderTitle || d.sender)
+    + (d.jump?.short ? `（${d.jump.short}）` : '') + (jump ? ' · 点击打开这个会话' : '');
+  const more = d.senders > 1 ? `<span class="notice-sender-more">等 ${d.senders} 个会话</span>` : '';
+  const main = d.senders > 1 ? d.sender.replace(/ 等 \d+ 个会话$/, '') : d.sender;
+  return `<span class="turn-who notice-sender${jump ? ' notice-sender-link' : ''}" title="${escapeHtml(tip)}"${attrs}><span class="notice-sender-name">${escapeHtml(main)}</span>${more}</span>`;
+}
+
 function _renderMetaPills(turn, compact = false) {
   // Item timestamps inherit the logical turn end; repeating that elapsed time
   // on every progress item is both noisy and misleading.
@@ -492,11 +773,10 @@ function _renderMetaPills(turn, compact = false) {
   }
   const contextTokens = turn.usage && (Object.hasOwn(turn.usage, 'context_tokens')
     ? turn.usage.context_tokens : turn.usage.input_tokens);
-  if (typeof contextTokens === 'number' && contextTokens >= 0) {
-    const win = turn.usage.context_window || _modelCtxWindow(turn.model);
-    const pct = Math.min(100, Math.round(contextTokens / win * 100));
-    pills.push(`<span class="pill pill-ctx">📊 ${pct}% ctx</span>`);
-  }
+  // 结构化卡片与底栏共用 core/context-meter.js 的结果（同一轮只出一个数）；其余卡片按原规则估。
+  const meter = turn.contextMeter || (typeof contextTokens === 'number' && contextTokens >= 0
+    ? require('../core/context-meter').meter(contextTokens, turn.usage.context_window || turn.usage.context_window_raw || _modelCtxWindow(turn.model)) : null);
+  if (meter) pills.push(`<span class="pill pill-ctx" title="上下文${meter.title ? '：' + meter.title : ''}">📊 ${meter.pct}% ctx</span>`);
   const durationMs = turn.durationMs ?? (turn.tsEnd > turn.ts ? turn.tsEnd - turn.ts : null);
   if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0) {
     pills.push(`<span class="pill pill-time">⏱ ${_fmtDuration(durationMs)}</span>`);
@@ -510,14 +790,46 @@ function renderTurnSpeed(turn) {
   return display ? `<span class="turn-speed" title="${escapeHtml(display.title)}" aria-label="${escapeHtml(display.text)}"><span class="turn-speed-detail">${escapeHtml(display.mode ? display.mode + ' · ' : '')}${display.label} </span>≈${escapeHtml(display.rate)}${display.whole ? `<span class="turn-speed-detail"> · 整轮 ${escapeHtml(display.whole)}</span>` : ''}<span class="turn-speed-unit"> tok</span>/s</span>` : '';
 }
 
+// 等回执胶囊（含「看进展」）、档位与生成速度、工具条数、时间，和上下文 / token / 缓存 / 思考 / $ 同一行；卡片头那行不动。
+// 结构化卡片接在原用量行里；PTY 等没有用量行的卡片只写有的字段（上下文、速度、工具、时间）。正在跑的回合不写（实况条在管）。
+// hasProcess：卡片头画了「工具 N 条」明细时，底部才给可点的「工具 N 条」（点了展开卡头那份，不会点了没反应）。
+function renderFootStatus(turn, live, { isUser, isProgress, teamFold, ts, toolCount, failures, hasProcess }) {
+  if (isUser || isProgress || teamFold || turn.phase === 'activity' || live?.live) return '';
+  // 底部只写生成速度（档位、整轮速度与算法在悬停里），给这一行省宽度；不用 turn-speed 类名，免得和卡片头那份混在一起。
+  const sd = require('./turn-speed-display').speedDisplay(turn.turnSpeed);
+  const tail = [
+    sd && ['foot-speed', `<span title="${escapeHtml(sd.title)}">≈${escapeHtml(sd.rate)} tok/s</span>`],
+    hasProcess && toolCount && ['foot-tools', `<button type="button" class="turn-foot-tools" data-foot-tools title="展开卡片头的工具明细">▸ 工具 ${toolCount} 条${failures ? `<span class="chat-process-warning"> · ${failures} 项失败</span>` : ''}</button>`],
+    ts && ['foot-time', `<span title="本轮时间">${escapeHtml(ts)}</span>`],
+  ];
+  const liveView = require('./turn-live-status');
+  if (live && live.outcome) {
+    // 底部这枚不再带 role="status"：文字每秒在走，头尾两枚都播报，读屏会念两遍。
+    const lead = live.wait ? require('./session-waits').renderWaitChip(live.wait, escapeHtml).replace(' role="status"', '') : '';
+    return liveView.renderFootMeta(live, escapeHtml, { lead, tail });
+  }
+  // 没有结局的实况数据（只带改动文件）和 PTY 卡片同样处理，同一后端不出现时有时无（审查 P2）。
+  const contextTokens = turn.usage && (Object.hasOwn(turn.usage, 'context_tokens') ? turn.usage.context_tokens : turn.usage.input_tokens);
+  const meter = turn.contextMeter || (typeof contextTokens === 'number' && contextTokens > 0
+    ? require('../core/context-meter').meter(contextTokens, turn.usage.context_window || turn.usage.context_window_raw || _modelCtxWindow(turn.model)) : null);
+  const items = [meter && ['foot-ctx', `<span title="上下文${meter.title ? '：' + escapeHtml(meter.title) : ''}">上下文 ${escapeHtml(meter.pct)}%</span>`], ...tail].filter(Boolean);
+  // 只有时间一项时不另起一行（卡片头已经有了）。
+  if (items.length < 2) return '';
+  return liveView.footStatusRow('', items);
+}
+
 // === Spec 1 v0.9.0 · turn 卡片渲染 ===
 function renderCardActions(turn) {
   const user = turn.role === 'user', activity = turn.phase === 'activity';
   const copy = activity ? '' : '<button class="ta-btn" data-action="copy" title="复制" aria-label="复制这条消息">复制</button>'
+    // 2026-11-28：复制旁的下拉给「复制为图片」，把整张卡片按界面样式复制成图片。
+    + '<details class="card-actions-menu card-copy-menu"><summary class="card-actions-more card-copy-caret" title="更多复制方式" aria-label="更多复制方式">▾</summary>'
+    + '<div class="card-actions-popover card-copy-popover"><button class="ta-btn" data-action="copy-image" title="把这张卡片按界面样式复制成图片">复制为图片</button></div></details>'
     + '<button class="ta-btn ta-quote" data-action="quote" title="引用到输入框：发送时带上来源，让 AI 知道你说的是哪一段" aria-label="引用这条消息">引用</button>';
   const multi = '<button class="ta-btn ta-multi" data-action="multi-select">多选</button>';
   const secondary = user
     ? '<button class="ta-btn" data-action="resend">重发这条消息</button><button class="ta-btn" data-action="edit-resend">编辑重发</button><button class="ta-btn" data-action="prompt-inspect">查看完整 Prompt</button>'
+      + (require('./rewind-entry').rewindAvailable(turn) ? '<button class="ta-btn" data-action="rewind" title="回到这一轮重来：在真实终端用 /rewind 选择，可连同文件一起回退">回退到此轮…</button>' : '')
       : ''
       + (!activity && turn.phase !== 'commentary' ? '<button class="ta-btn" data-action="regen" title="先查看待重发正文">重新生成…</button>' : '');
   return copy + '<details class="card-actions-menu"><summary class="card-actions-more" aria-label="更多消息操作">更多</summary>'
@@ -550,9 +862,20 @@ function renderTurnCard(turn) {
   const isSimple = turn.simpleChat === true;
   const isProgress = !isUser && turn.phase === 'commentary';
   // inherited = 从父会话补进来的「分支前」对话（见 core/branch-transcript-inheritance.js）。
-  const teamFold = isUser ? require('./team-notice-identity').teamNoticeSummary(turn.assistantContext?.userText ?? turn.text) : null;
+  const teamFold = isUser ? (require('./team-notice-identity').teamNoticeSummary(turn.assistantContext?.userText ?? turn.text)
+    || require('./team-notice-identity').promptNoticeOfTurn(turn)) : null;
+  // 「无新进展」暗号（[[hub:no-update]]）的回合只在「整轮什么都没做、且已结束」时整张藏起（简洁视图）。
+  // 做过工具活的、或还在跑（后台续作并进来了）的照常显示：正文写「无新进展」，工具步骤和实况条都在
   const noUpdate = !isUser && require('../core/team-silent-reply').isNoUpdateReply(turn.text);
-  const cls = (isUser ? 'turn-card user' : 'turn-card assistant') + (turn.inherited ? ' inherited' : '') + (teamFold ? ' team-notice' : '') + (RELAY_KINDS.has(teamFold?.kind) ? ' relay-notice' : '') + (noUpdate ? ' no-update' : '') + (isUser && turn.assistantContext?.autoTask ? ' auto-task-q' : '');
+  // 结构化投影里进行中的回合 stopReason 明确为 null；终端记录解析出的回合没有这个字段，按已结束处理（保持原样藏起）。
+  // ACP 投影给进行中的回合填的是 stopReason:'inProgress'（不是 null），同样算还在跑（P1-5）。
+  const noUpdateEnded = !((turn.stopReason === null || turn.stopReason === 'inProgress') && !turn.nativeOutcome);
+  const hideNoUpdate = noUpdate && !(turn.toolCalls || []).length && noUpdateEnded;
+  // 已结束、做过工具活的暗号回合：折成卡头一行「无新进展 · N 步」，不每次心跳占一整张卡，也不打断团队通知的分组
+  // （W-H 审查 agy 方 P1）；工具明细仍在卡头「工具 N 条」里。还在跑的照常整张显示（W-H 根因：整张藏掉会只剩「工作中」）。
+  const noUpdateTools = noUpdate && noUpdateEnded ? (turn.toolCalls || []).filter(Boolean) : [];
+  const compactNoUpdate = noUpdateTools.length > 0;
+  const cls = (isUser ? 'turn-card user' : 'turn-card assistant') + (turn.inherited ? ' inherited' : '') + (teamFold ? ' team-notice' : '') + (RELAY_KINDS.has(teamFold?.kind) ? ' relay-notice' : '') + (hideNoUpdate ? ' no-update' : '') + (compactNoUpdate ? ' no-update-compact' : '') + (isUser && turn.assistantContext?.autoTask ? ' auto-task-q' : '');
   const teamSender = isUser ? require('./team-notice-identity').teamNoticeSender(turn.assistantContext?.userText ?? turn.text) : null;
   const who = teamSender ? teamSender.label : teamFold?.kind === 'kickoff' ? '负责人' : isUser ? '用户' : (turn.model || (turn.source==='antigravity-cli' ? 'Antigravity' : turn.source==='acp' ? require('../core/ai-kinds').getKindLabel(turn.kind) : turn.kind) || 'Claude');
   const ts = turn.ts ? formatAbsoluteTime(turn.ts) : '';
@@ -560,7 +883,7 @@ function renderTurnCard(turn) {
   // 头像分支
   let avatarHtml;
   if (teamSender && !teamSender.onlyHub) {
-    avatarHtml = `<span class="turn-avatar av-logo av-character av-team-sender" title="${teamSender.relay ? '会话间消息' : '团队消息'}：${escapeHtml(teamSender.names.join('、'))} 发来，Hub 转交"><img src="${chatAvatarSrc('claude')}" alt="${escapeHtml(teamSender.label)}"></span>`;
+    avatarHtml = `<span class="turn-avatar av-logo av-character av-team-sender" title="${teamSender.relay ? '会话间消息' : '团队消息'}：${escapeHtml(teamSender.names.join('、'))} 发来，Hub 转交"><img src="${chatAvatarSrc(turn.teamSenderKind || 'claude')}" alt="${escapeHtml(teamSender.label)}"></span>`;
   } else if (isUser) {
     avatarHtml = `<span class="turn-avatar av-logo av-user"><img src="${USER_AVATAR_SRC}" alt="用户 · AI Hub"></span>`;
   } else {
@@ -570,7 +893,7 @@ function renderTurnCard(turn) {
       : `<span class="turn-avatar av-letter">${escapeHtml(aiLetterFallback(turn.kind))}</span>`;
   }
 
-  const emptyNative = noUpdate && !require('./conversation-message-view').hideCompactMarkers(turn.text).trim() ? '无新进展' : !turn.text && ({completed:'本轮已完成，没有回答正文',interrupted:'本轮已中断',failed:'本轮执行失败'})[turn.nativeOutcome];
+  const emptyNative = noUpdate && !require('./conversation-message-view').hideCompactMarkers(turn.text).trim() ? '无新进展' : !turn.text && !(turn.claudeDetails?.compactions || []).length && ({completed:'本轮已完成，没有回答正文',interrupted:'本轮已中断',failed:'本轮执行失败'})[turn.nativeOutcome];
   // An engine-initiated turn (channel input, scheduled task) that could not
   // continue an earlier card is marked in the head, not above the body: the
   // body reads like every other answer, matching Codex's card density.
@@ -583,25 +906,42 @@ function renderTurnCard(turn) {
       {collapseLong:false,escapeHtml,renderMarkdown:renderMarkdownPreservingLocalPaths}))
       || require('./conversation-message-view').renderMessageBody(turn.assistantContext?.userText ?? turn.text,
       {isUser,collapseLong:false,escapeHtml,renderMarkdown:renderMarkdownPreservingLocalPaths}));
-  const receiver = String(turn.receiverTitle || '').replace(/\s+/g, ' ').trim() || '本会话';
-  const clipName = (s, n) => s.length > n ? s.slice(0, n) + '…' : s;
-  const routeHtml = teamFold ? `<span class="team-notice-to" title="发给：${escapeHtml(receiver)}">→ ${escapeHtml(clipName(receiver, 12))}</span>` : '';
+  // 收件人就是本会话自己，不再显示「→ 本会话」；送达勾、字数、编号挪到悬停提示和展开后。
+  const digest = teamFold ? require('./team-notice-identity').noticeDigest(turn.assistantContext?.userText ?? turn.text) : null;
+  const rowLine = digest ? (digest.kind === 'notice' && digest.count > 1 ? `${digest.count} 条 · 最新：` : '') + digest.summary : teamFold?.summary;
+  const rowTip = digest ? [digest.kind === 'notice' ? `${digest.sender} 发来 ${digest.count} 条团队消息` : `${digest.sender} 发来`, ts,
+    `${(turn.assistantContext?.userText ?? turn.text ?? '').length} 字`,
+    turn.promptReceipt ? require('../core/native-feedback').receiptBadge(turn.promptReceipt)?.title : '', '点击整行展开全文'].filter(Boolean).join(' · ') : '';
+  const itemsHtml = digest && digest.items.length > 1
+    ? `<ol class="notice-items">${digest.items.map(x => `<li><details class="notice-item"><summary><b class="notice-item-from">${escapeHtml(x.from.name || x.from.code)}</b><span class="notice-item-line">${escapeHtml(x.summary)}</span>${x.at ? `<span class="notice-item-at">${escapeHtml(x.at)}</span>` : ''}</summary><div class="notice-item-body">${renderMarkdownPreservingLocalPaths(x.text || '')}</div></details></li>`).join('')}</ol>`
+      + `<details class="notice-raw"><summary>原始消息（发给模型的格式）</summary>${body}</details>`
+    : '';
   const foldedBody = teamFold
-    ? `<details class="team-notice-fold"><summary class="team-notice-line" title="点击展开完整消息">${escapeHtml(teamFold.summary)}</summary><div class="team-notice-full">${body}</div></details>`
+    ? `<details class="team-notice-fold"><summary class="team-notice-line" title="${escapeHtml(rowTip || '点击展开完整消息')}">${escapeHtml(rowLine)}</summary><div class="team-notice-full">${itemsHtml || body}</div></details>`
     : body;
   const attachments = isUser ? renderImageAttachments(turn.attachments, { escapeHtml, cwd: turn.attachmentCwd }) : '';
   // 程序注入的消息折成一行后，不再另挂「本轮请求」那一行（展开后正文就是原文）。
-  const assistantContext = isUser && turn.assistantContext && teamFold?.kind !== 'system'
+  const assistantContext = isUser && turn.assistantContext && !['system', 'hub-hint', 'command'].includes(teamFold?.kind)
     ? `<details class="assistant-turn-context"><summary>本轮请求 · 查看原生提交内容</summary><pre>${escapeHtml(turn.assistantContext.rawText)}</pre></details>` : '';
   const presentation = turn.presentation || buildTurnPresentation(turn);
   // 活动轨保留原 tc-cluster class 兼容现有交互/样式，同时增加显式 lifecycle。
-  const toolHtml = renderToolCluster(turn.id || '', _fullActivityTurns.has(turn.id) ? turn.toolCalls : presentation.activities, presentation.activityCount);
+  // ACP 的「执行计划」（acpPlan）是计划清单，不是一次工具调用：不进工具列表，也不因为没有结束状态报「结果未确认」（P1-5）。
+  // 计划进度由卡片底栏的「计划 N/M」显示。
+  const planToolIds = new Set((turn.toolCalls || []).filter(isAcpPlanTool).map(t => t.id));
+  const shownActivities = (_fullActivityTurns.has(turn.id) ? turn.toolCalls : presentation.activities)
+    .filter(a => !(isAcpPlanTool(a) || (a && planToolIds.has(a.id))));
+  const shownActivityCount = Math.max(0, Number(presentation.activityCount || 0) - planToolIds.size);
+  const toolHtml = renderToolCluster(turn.id || '', shownActivities, shownActivityCount);
   const deliveryHtml = !isUser && turn.phase !== 'commentary' && turn.phase !== 'activity' ? renderDeliverySummary(presentation.delivery) : '';
   const glanceHtml = deliveryHtml && !isSimple ? renderDeliveryGlance(presentation.delivery) : '';
-  const bodyHtml = `<div class="turn-body${isProgress && !emptyNative ? ' conversation-progress-row' : ''}${turn.text || emptyNative ? '' : ' turn-body-empty'}">${foldedBody}</div>
+  // 正在逐字流的回答：交给卡片打字机在两次重画之间匀速补字（renderer/card-stream-typer.js）。
+  const typerAttrs = !isUser && turn.liveCard?.live && turn.liveCard.streaming && turn.text ? ' data-stream-typer="body" data-stream-cursor' : '';
+  const bodyHtml = `<div class="turn-body${isProgress && !emptyNative ? ' conversation-progress-row' : ''}${turn.text || emptyNative ? '' : ' turn-body-empty'}"${typerAttrs}>${foldedBody}</div>${teamFold && ts ? `<span class="team-notice-time" title="${escapeHtml(rowTip || ts)}">${escapeHtml(ts)}</span>` : ''}
       ${attachments}
-      ${assistantContext}
-      ${isUser && turn.promptReceipt ? `<div class="turn-prompt-receipt" role="status">${escapeHtml(turn.promptReceipt)}</div>` : ''}`;
+      ${assistantContext}`;
+  // U1 底线 4：回执是时间旁的小标（正常 ✓，悬停看原回执），不再整行挂在气泡下面。
+  const receiptBadge = isUser && turn.promptReceipt ? require('../core/native-feedback').receiptBadge(turn.promptReceipt) : null;
+  const receiptHtml = receiptBadge ? `<span class="turn-prompt-receipt" role="status" data-tone="${escapeHtml(receiptBadge.tone)}" title="${escapeHtml(receiptBadge.title)}" aria-label="${escapeHtml(receiptBadge.title)}">${escapeHtml(receiptBadge.mark)}</span>` : '';
   const primaryHtml = !isUser && !isProgress && turn.phase !== 'activity'
     ? `<div class="turn-primary${glanceHtml ? ' has-glance' : ''}"><div class="turn-primary-copy">${bodyHtml}</div>${glanceHtml}</div>`
     : bodyHtml;
@@ -625,26 +965,50 @@ function renderTurnCard(turn) {
       </details>`;
   }
 
-  const progressMessages = turn.chatProcessMessages || [];
+  const live = isUser ? null : turn.liveCard || null;
+  const liveView = require('./turn-live-status');
+  const stripHtml = live ? liveView.renderLiveStrip(live, escapeHtml,
+      (turn.toolCalls || []).length ? `<div class="tc-cluster-list" data-turn="${escapeHtml(turn.id || '')}">${turn.toolCalls.map(_renderToolRow).join('')}</div>` : '') : '';
+  const permHtml = live ? liveView.renderPermBoxes(live, escapeHtml, { renderMarkdown: renderMarkdownPreservingLocalPaths }) : '';
+  const filesHtml = live ? liveView.renderFileChips(live, escapeHtml) : '';
+  // W-C：本轮发生自动 / 手动压缩时插一行「已自动压缩：180k → 40k」。
+  const compactHtml = !isUser ? require('./turn-info').compactionsHtml(turn, escapeHtml) : '';
+  const doneChip = live ? liveView.renderDoneChip(live, escapeHtml) : '';
+  const bgWaitHtml = live ? liveView.renderBackgroundWait(live, escapeHtml) : '';
+  // 正在流的思考由实况条下的思考框显示最近一两行；进展时间线里先不放这条（流完再归入，避免同一段思考两处显示）。
+  // 思考默认只留最新几条（thought-fold.js）；对用户说的进展话不折叠，且与思考分开显示。
+  const thoughtFold = require('./thought-fold');
+  const thoughtOpen = thoughtFold.isExpanded(turn.id);
+  const folded = thoughtFold.foldThoughts((turn.chatProcessMessages || []).filter(m => !(live?.thinking && m.streaming && m.fromThinking)), { open: thoughtOpen });
+  const progressMessages = folded.visible;
+  const thoughtToggleHtml = isSimple ? thoughtFold.toggleHtml({ ...folded, open: thoughtOpen }) : '';
   const progressHtml = isSimple && progressMessages.length
-    ? require('./conversation-message-view').renderMessageSequence(progressMessages,
+    ? thoughtToggleHtml + require('./conversation-message-view').renderMessageSequence(progressMessages,
       { escapeHtml, renderMarkdown: renderMarkdownPreservingLocalPaths, foldLong: false }) : '';
-  const processCount = Number(presentation.activityCount || 0);
+  const processCount = shownActivityCount;
   // The activity preview shows only the latest items; warnings count the full reply.
-  const processFailures = (turn.toolCalls || []).map(normalizeToolActivity).filter(a => a.status === 'failed' || a.isError === true).length;
-  const processHtml = isSimple && (toolHtml || (!isUser && _renderMetaPills(turn)))
+  const processFailures = (turn.toolCalls || []).filter(t => !isAcpPlanTool(t)).map(normalizeToolActivity).filter(a => a.status === 'failed' || a.isError === true).length;
+  const hasProcess = !!(isSimple && (toolHtml || (!isUser && _renderMetaPills(turn))));
+  const processHtml = hasProcess
     ? `<details class="chat-process" data-copy-exclude><summary title="展开本轮工具结果与用量">工具${processCount ? ` ${processCount} 条` : ''}${processFailures ? `<span class="chat-process-warning"> · ${processFailures} 项失败</span>` : ''}</summary><div class="chat-process-body">${toolHtml}${_renderMetaPills(turn)}</div></details>` : '';
+  const footHtml = isSimple ? renderFootStatus(turn, live, { isUser, isProgress, teamFold, ts, toolCount: processCount, failures: processFailures, hasProcess }) : '';
 
-  return `<div class="${cls}"${isSimple ? ' data-chat-style="message"' : ''}${isUser && turn.promptReceipt ? ` data-submission-id="${escapeHtml(turn.clientSubmissionId)}" data-receipt-authoritative="${turn.receiptAuthoritative === true}" data-delivery-status="${escapeHtml(turn.deliveryStatus || '')}"` : ''} data-turn-id="${escapeHtml(turn.id || '')}" data-response-id="${escapeHtml(turn.logicalTurnId || '')}" data-response-agent="${escapeHtml(turn.kind || '')}" data-phase="${escapeHtml(turn.phase || 'message')}"${teamFold ? ` data-notice-kind="${escapeHtml(teamFold.kind)}" data-notice-from="${escapeHtml(who)}" data-notice-line="${escapeHtml(teamFold.summary)}"` : ''} data-presentation-source="${escapeHtml(presentation.source || 'deterministic')}"${turn.inherited ? ' data-inherited="1"' : ''}>
+  return `<div class="${cls}"${isSimple ? ' data-chat-style="message"' : ''}${isUser && turn.promptReceipt ? ` data-submission-id="${escapeHtml(turn.clientSubmissionId)}" data-receipt-authoritative="${turn.receiptAuthoritative === true}" data-delivery-status="${escapeHtml(turn.deliveryStatus || '')}"` : ''} data-turn-id="${escapeHtml(turn.id || '')}" data-response-id="${escapeHtml(turn.logicalTurnId || '')}"${Array.isArray(turn.mergedTurnIds) && turn.mergedTurnIds.length > 1 ? ` data-merged-turn-ids="${escapeHtml(turn.mergedTurnIds.join(','))}"` : ''} data-response-agent="${escapeHtml(turn.kind || '')}" data-phase="${escapeHtml(turn.phase || 'message')}"${compactNoUpdate ? ` data-noupdate-steps="${noUpdateTools.length}"` : ''}${teamFold ? ` data-notice-kind="${escapeHtml(teamFold.kind)}" data-notice-from="${escapeHtml(who)}" data-notice-line="${escapeHtml(digest ? digest.summary : teamFold.summary)}"${digest ? ` data-notice-digest="${escapeHtml(digest.kind)}"` : ''}` : ''} data-presentation-source="${escapeHtml(presentation.source || 'deterministic')}"${turn.inherited ? ' data-inherited="1"' : ''}>
     ${avatarHtml}
     <div class="turn-content">
       <div class="turn-head">
-        <span class="turn-who"${teamFold ? ` title="${escapeHtml(who)}"` : ''}>${escapeHtml(teamFold ? clipName(who, 18) : who)}</span>${routeHtml}
+        ${digest ? senderHtml(digest, escapeHtml) : `<span class="turn-who">${escapeHtml(who)}</span>`}
         ${!isUser && turn.phase ? `<span class="conversation-phase">${turn.phase === 'final_answer' ? '结果' : turn.phase === 'commentary' ? '进展' : turn.phase === 'activity' ? '活动记录' : '消息'}</span>` : ''}
         ${!isUser && !isSimple ? require('./conversation-header-activity').renderHeaderActivity('', '', true) : ''}
-        ${turn.inherited ? '<span class="turn-branch-chip" title="分支前的对话，继承自父会话">分支前</span>' : ''}${nativeChip}${isUser && turn.steer ? '<span class="turn-branch-chip turn-steer-chip" title="这条消息是在执行中插话，DSH 在当前步骤结束后收到">插话</span>' : ''}${isUser && turn.phoneOrigin ? '<span class="turn-branch-chip turn-phone-chip" title="这句话是从手机 App 发给会话的">手机</span>' : ''}
-        <span class="turn-meta">${escapeHtml(ts)}</span>
-        ${isUser ? `<button class="ta-btn turn-compose-btn" data-action="prompt-composition" title="查看这条消息发出去的组成：系统提示、规则、记忆和你输入的正文">发送内容${turn.hubAttached?.length ? `<span class="turn-compose-count"> +${turn.hubAttached.length}</span>` : ''}</button>` : ''}
+        ${turn.inherited ? '<span class="turn-branch-chip" title="分支前的对话，继承自父会话">分支前</span>' : ''}${nativeChip}${compactNoUpdate ? `<span class="turn-noupdate-line" title="这一轮做了这些步骤，没有新结论；步骤在「工具」里">无新进展 · ${noUpdateTools.length} 步</span>` : ''}${isUser && turn.steer ? (turn.deliveryStatus === 'interrupted' && !turn.receiptAccepted
+          ? '<span class="turn-branch-chip turn-steer-chip" title="停止本轮时这条插话还没被读到，已撤回、没有发给模型；可点「重发这条消息」">插话未发出</span>'
+          : turn.deliveryStatus === 'unknown' && !turn.receiptAccepted
+          ? '<span class="turn-branch-chip turn-steer-chip" title="停止本轮时引擎没答复这条插话撤没撤回，是否送达待核对；不会自动重发，引擎回显到了会自动对上">插话待核对</span>'
+          : !turn.receiptAccepted && !['interrupted', 'unknown', 'rejected'].includes(turn.deliveryStatus)
+          ? '<span class="turn-branch-chip turn-steer-chip" title="这条插话已交给 Claude，当前这一步做完后读到，并入本轮回答">将在下一步插入</span>'
+          : '<span class="turn-branch-chip turn-steer-chip" title="这条消息是在执行中插话，模型在当前步骤结束后读到并入本轮">插话</span>') : ''}${isUser && turn.phoneOrigin ? '<span class="turn-branch-chip turn-phone-chip" title="这句话是从手机 App 发给会话的">手机</span>' : ''}
+        <span class="turn-meta">${escapeHtml(ts)}</span>${doneChip}
+        ${receiptHtml}${isUser ? `<button class="ta-btn turn-compose-btn" data-action="prompt-composition" title="查看这条消息发出去的组成：系统提示、规则、记忆和你输入的正文">发送内容${turn.hubAttached?.length ? `<span class="turn-compose-count"> +${turn.hubAttached.length}</span>` : ''}</button>` : ''}
         ${!isUser ? renderTurnSpeed(turn) : ''}
         ${isSimple && isUser ? _renderMetaPills(turn, true) : ''}
         ${processHtml}
@@ -652,7 +1016,7 @@ function renderTurnCard(turn) {
           ${isProgress && !isSimple ? '<button class="conversation-response-copy" data-action="conversation-response-copy" title="复制本轮当前已收到的完整回复">复制本轮</button>' : renderCardActions(turn)}
         </div>
       </div>
-      ${isSimple ? `${progressHtml ? `<div class="chat-progress-timeline" aria-label="本轮进展">${progressHtml}</div>` : ''}<div class="chat-message-bubble">${primaryHtml}${deliveryHtml}</div>` : `${thinkingHtml}${primaryHtml}${deliveryHtml}${toolHtml}${_renderMetaPills(turn)}`}
+      ${isSimple ? `${stripHtml}${progressHtml ? `<div class="chat-progress-timeline" aria-label="本轮进展">${progressHtml}</div>` : ''}${compactHtml}${permHtml}${filesHtml}<div class="chat-message-bubble${live?.streaming ? ' is-streaming' : ''}">${primaryHtml}${deliveryHtml}${bgWaitHtml}</div>${footHtml}` : `${thinkingHtml}${primaryHtml}${deliveryHtml}${toolHtml}${_renderMetaPills(turn)}`}
     </div>
   </div>`;
   // 2026-06-28 maintainer · 深空灰气泡皮肤：气泡背景挂在 .turn-body 上，故把工具簇与 meta-pills
@@ -753,7 +1117,8 @@ function postProcessLongTextFold(cardEl) {
   if (body.querySelector('.conversation-long-message')) return;
   // 已存在折叠按钮（rerender 路径） → 跳过
   if (cardEl.querySelector('.body-fold-toggle')) return;
-  if (body.scrollHeight <= _BODY_FOLD_THRESHOLD_PX) return;
+  // 原位重画前就已经是长文（流式只会越写越长）：不再当场量高度——刚换完子节点就读 scrollHeight 会逼整张卡排一次版（2026-12-03 #252）。
+  if (cardEl.dataset.foldKnownTall !== '1' && body.scrollHeight <= _BODY_FOLD_THRESHOLD_PX) return;
   const turnId = `${cardEl.dataset.sessionId || ''}:${cardEl.dataset.turnId || ''}`;
   const expanded = _bodyFoldState.get(turnId) !== false;
   body.classList.add('body-foldable');
@@ -772,6 +1137,13 @@ listen('click', (e) => {
   if (bridgeAction) {
     e.preventDefault(); e.stopPropagation();
     void bridgeThreads.act(bridgeAction);
+    return;
+  }
+  const thoughtBtn = e.target.closest && e.target.closest('[data-action="thought-fold-toggle"]');
+  if (thoughtBtn) {
+    e.preventDefault(); e.stopPropagation();
+    const card = thoughtBtn.closest('.turn-card');
+    if (card?.dataset.turnId) { require('./thought-fold').toggle(card.dataset.turnId); rerenderTurn(card.dataset.turnId); }
     return;
   }
   const btn = e.target.closest && e.target.closest('[data-action="body-expand"], [data-action="body-collapse"]');
@@ -971,6 +1343,8 @@ function mountOptimisticUserCard(sessionId, text, kind, options = {}) {
   cardEl.dataset.optimistic = 'true';
   cardEl.dataset.optimisticText = text;
   if (options.clientSubmissionId) cardEl.dataset.clientSubmissionId = options.clientSubmissionId;
+  // W-B（负责人 #2108）：冷接终端时卡片发的占位——交回成功按 ID 认领；改送终端落盘没有 ID 时允许按文本认领。
+  if (options.allowTextClaim) cardEl.dataset.allowTextClaim = '1';
   cardEl.dataset.submittedAt = String(turn.ts);
 
   // 插在 streaming-indicator 之前（与 mountSessionTurnCard 一致），保证位置正确
@@ -1035,6 +1409,8 @@ function turnRenderSignature(turn) {
     promptReceipt: turn.promptReceipt || '',
     phoneOrigin: turn.phoneOrigin === true,
     chatProcessMessages: turn.chatProcessMessages || null,
+    liveCard: turn.liveCard ? require('./turn-live-status').liveCardSignature(turn.liveCard) : '',
+    compactions: turn.claudeDetails?.compactions || null,
   });
   let hash = 2166136261;
   for (let i = 0; i < raw.length; i++) {
@@ -1078,7 +1454,9 @@ function mountSessionTurnCard(sessionId, turn, opts = {}) {
       const strict = normalize(realText);
       const pick = sameText => Array.from(opts2).find(opt => {
         if (opt.dataset.sessionId !== sidStr) return false;
-        if (turn.clientSubmissionId || opt.dataset.clientSubmissionId) return turn.clientSubmissionId === opt.dataset.clientSubmissionId;
+        // 真条目带 ID、或占位带 ID 且不允许文本认领：必须 ID 相等（纯结构化、Codex 热附着照旧严格）；
+        // 占位标了 allowTextClaim（冷接终端时卡片发）而真条目没 ID（改送终端落盘）：回退按发送时刻 + 文本。
+        if (turn.clientSubmissionId || (opt.dataset.clientSubmissionId && opt.dataset.allowTextClaim !== '1')) return turn.clientSubmissionId === opt.dataset.clientSubmissionId;
         const sentAt = Number(opt.dataset.submittedAt);
         return (!sentAt || (Number(turn.ts) >= sentAt - 1000)) && sameText(opt.dataset.optimisticText || '');
       });
@@ -1123,7 +1501,7 @@ function mountSessionTurnCard(sessionId, turn, opts = {}) {
     if (prevSig === nextSig) {
       state._sessionTurns.set(turn.id, turnForRender2);
       _turnRenderSigs.set(turn.id, nextSig);
-      publishTurnPresentation(sessionId, turnForRender2);
+      publishTurnPresentation(sessionId, turnForRender2); afterLiveCardMount(sessionId, turnForRender2, existing);
       if (typeof updateStreamingIndicator === 'function') updateStreamingIndicator(sessionId);
       return existing;
     }
@@ -1141,7 +1519,7 @@ function mountSessionTurnCard(sessionId, turn, opts = {}) {
     if (!patchedCard) return null;
     state._sessionTurns.set(turn.id, turnForRender2);
     _turnRenderSigs.set(turn.id, nextSig);
-    publishTurnPresentation(sessionId, turnForRender2);
+    publishTurnPresentation(sessionId, turnForRender2); afterLiveCardMount(sessionId, turnForRender2, patchedCard);
     if (patchedCard.classList?.contains?.('bridge-msg')) bridgeThreads.schedule(container);
     return patchedCard;
   }
@@ -1196,7 +1574,7 @@ function mountSessionTurnCard(sessionId, turn, opts = {}) {
   // Use turnForRender (kind merged) so rerenderTurn won't lose kind on fold/unfold
   state._sessionTurns.set(turn.id, turnForRender);
   _turnRenderSigs.set(turn.id, turnRenderSignature(turnForRender));
-  publishTurnPresentation(sessionId, turnForRender);
+  publishTurnPresentation(sessionId, turnForRender); afterLiveCardMount(sessionId, turnForRender, cardEl);
 
   // 9. autoScroll — 2026-05-06 maintainer scroll-respect-user:仅当用户原本在底部时才滚
   //   (向上翻历史时不打断,避免被新 turn 拍回底部)
@@ -1219,6 +1597,31 @@ function mountSessionTurnCard(sessionId, turn, opts = {}) {
 if (!options.root) win._mountSessionTurnCard = mountSessionTurnCard;
 
 
+// 长消息悬停按钮：只复制这段长消息（文字口径与卡片「复制」相同：用户看到的正文），或复制为图片。
+async function copyLongMessage(button) {
+  const frame = button.closest('.conversation-long-frame');
+  if (!frame || button.disabled) return;
+  const text = require('./visible-card-text').extractVisibleCardText(frame.querySelector('.conversation-full-text'));
+  const original = button.textContent, originalTitle = button.title;
+  const reset = (label, title) => {
+    button.textContent = label; if (title) button.title = title;
+    setTimeout(() => { button.textContent = original; button.title = originalTitle; button.disabled = false; }, 1800);
+  };
+  button.disabled = true;
+  if (button.dataset.action === 'long-copy') {
+    try { await clipboardApi.writeText(text); reset('已复制'); }
+    catch (error) { reset('复制失败'); console.warn('[long-copy]', error); }
+    return;
+  }
+  button.textContent = '生成中…';
+  const imageCopy = require('./message-image-copy');
+  const result = await imageCopy.copyElementAsImage(frame, { doc, win, fallbackText: text,
+    copyText: value => clipboardApi.writeText(value) });
+  const shown = imageCopy.describeResult(result);
+  reset(shown.label, shown.notice || button.title);
+  if (shown.notice && typeof options.notify === 'function') options.notify(shown.notice, result.ok ? 'info' : 'error');
+}
+
 // click handler — code-copy + code-expand/collapse
 listen('click', (e) => {
   if (!options.root && e.target.closest('[data-split-secondary]')) return;
@@ -1230,6 +1633,12 @@ listen('click', (e) => {
       .map(card=>require('./visible-card-text').extractVisibleCardText(card.querySelector('.turn-body'))).filter(Boolean).join('\n\n');
     Promise.resolve(clipboardApi.writeText(text)).then(()=>{responseCopy.textContent='已复制';})
       .catch(error=>{responseCopy.textContent='复制失败';console.warn('[conversation-response-copy]',error);});
+    return;
+  }
+  const longCopy = e.target.closest('[data-action="long-copy"],[data-action="long-copy-image"]');
+  if (longCopy) {
+    e.preventDefault();e.stopPropagation();
+    void copyLongMessage(longCopy);
     return;
   }
   const messageCopy = e.target.closest('[data-action="conversation-copy"]');
@@ -1271,6 +1680,118 @@ listen('click', (e) => {
 
 
 
+  // === 结构化 Claude 卡片实况（u-02）：卡内批准、实况计时 ===
+  // 批准按钮读点击当下会话里的同一条请求再回应，走和输入框旁旧表单相同的 claude-native:respond。
+  const livePermIpc = options.ipcRenderer || bridgeIpc;
+  listen('click', (e) => {
+    const button = e.target.closest?.('.turn-perm [data-action^="perm-"]');
+    if (!button) return;
+    e.preventDefault(); e.stopPropagation();
+    const box = button.closest('.turn-perm');
+    const card = box.closest('.turn-card');
+    const session = getSessionContext(card?.dataset.sessionId);
+    const error = box.querySelector('.turn-perm-error');
+    const action = button.dataset.action.replace(/^perm-/, '');
+    box.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    box.dataset.pending = action;
+    if (error) error.textContent = '';
+    const note = box.querySelector('.turn-perm-note')?.value || '';
+    require('./turn-live-status').respondClaudePermission(livePermIpc, session, box.dataset.requestId, action, action === 'deny' ? note : '')
+      .catch(failure => {
+        delete box.dataset.pending;
+        box.querySelectorAll('button').forEach(b => { b.disabled = false; });
+        if (error) error.textContent = failure.message;
+      });
+  });
+  // 卡片批准框的单行拒绝理由里回车 = 带着理由拒绝；批准只能点按钮（W-E）。
+  listen('keydown', (e) => {
+    const field = e.target.closest?.('.turn-perm input.turn-perm-note');
+    if (!field || e.key !== 'Enter' || e.isComposing || e.shiftKey) return;
+    e.preventDefault(); e.stopPropagation();
+    field.closest('.turn-perm')?.querySelector('[data-action="perm-deny"]:not(:disabled)')?.click();
+  });
+  // 拒绝理由 / 计划修改意见：边打边记，卡片重画批准框后原样填回。
+  listen('input', (e) => {
+    const field = e.target.closest?.('.turn-perm .turn-perm-note');
+    if (!field) return;
+    require('./turn-live-status').setPermNote(field.closest('.turn-perm').dataset.requestId, field.value);
+  });
+  // 卡片头「等待回执」：点会话名或「看进展」跳到那个会话（renderer 接 hub:session-jump 调 selectSession）。
+  listen('click', (e) => {
+    const jump = e.target.closest?.('.turn-wait-item[data-session-jump], .turn-wait-progress[data-session-jump]');
+    if (!jump) return;
+    e.preventDefault(); e.stopPropagation();
+    try { win.dispatchEvent(new win.CustomEvent('hub:session-jump', { detail: { sessionId: jump.dataset.sessionJump } })); } catch {}
+  });
+  // 底部「工具 N 条」：展开卡片头的工具明细并滚过去（明细只有卡头一份，不在底部再画一遍）。
+  listen('click', (e) => {
+    const btn = e.target.closest?.('[data-foot-tools]');
+    if (!btn) return;
+    e.preventDefault(); e.stopPropagation();
+    const details = btn.closest('.turn-card')?.querySelector('.turn-head details.chat-process');
+    if (!details) return;
+    details.open = true;
+    try { details.scrollIntoView({ block: 'nearest' }); } catch {}
+  });
+  // 实况条的计时每秒原地走，不为它重画整张卡。
+  let liveTicker = null;
+  function ensureLiveTicker() {
+    if (liveTicker || typeof win.setInterval !== 'function') return;
+    liveTicker = win.setInterval(() => {
+      const timers = root.querySelectorAll ? root.querySelectorAll('.turn-live-timer[data-live-since]') : [];
+      // 卡片头「等待回执」：同一个计时器原地刷新已等多久，过 30 分钟换提醒色（2026-12-02）。
+      const waits = root.querySelectorAll ? root.querySelectorAll('.turn-wait-chip[data-wait-since]') : [];
+      if (!timers.length && !waits.length) { win.clearInterval(liveTicker); liveTicker = null; return; }
+      const now = Date.now();
+      for (const timer of timers) {
+        const text = require('./turn-live-status').fmtElapsed(now - Number(timer.dataset.liveSince));
+        if (timer.textContent !== text) timer.textContent = text;
+      }
+      for (const chip of waits) require('./session-waits').tickWaitChip(chip, now);
+    }, 1000);
+  }
+  // 卡片里的批准框出现/消失后通知输入框旁的原生面板，同一条请求只留一处。
+  const livePermSigs = new Map();
+  // 卡片批准框被隐藏或重新显示（切到后台/终端视图再切回、换会话再回来）时尺寸会在 0 与非 0 之间变，
+  // ResizeObserver 借此通知输入框旁的面板重新判断：同一条请求只在看得见的那一处显示。
+  const permObserved = new WeakSet();
+  const permResize = typeof win.ResizeObserver === 'function' ? new win.ResizeObserver(entries => {
+    const sessions = new Set();
+    for (const entry of entries) {
+      const box = entry.target;
+      if (!box.isConnected) { permResize.unobserve(box); permObserved.delete(box); }
+      const sid = box.closest?.('.turn-card')?.dataset.sessionId || box.dataset.sessionId;
+      if (sid) sessions.add(sid);
+    }
+    for (const sessionId of sessions) {
+      try { win.dispatchEvent(new win.CustomEvent('hub:card-perm-changed', { detail: { sessionId } })); } catch {}
+    }
+  }) : null;
+  // 卡片打字机：正在流的回答正文 / 思考框在两次重画之间逐字补出（只认 data-stream-typer 目标，已结束的卡片没有）。
+  const streamTyper = typeof win.requestAnimationFrame === 'function' && typeof doc.createTreeWalker === 'function'
+    ? require('./card-stream-typer').createStreamTyper({ win, doc }) : null;
+  if (!options.root) win.__cardStreamTyper = streamTyper;
+  function afterLiveCardMount(sessionId, turn, card) {
+    if (streamTyper && card && turn?.role === 'assistant') {
+      try { streamTyper.attach(card); } catch (error) { console.warn('[turn-card] stream typer failed:', error && error.message); }
+    }
+    const live = turn?.liveCard;
+    if (live?.live || live?.background || live?.wait) ensureLiveTicker();
+    if (permResize && live?.requests?.length && root.querySelectorAll) {
+      for (const box of root.querySelectorAll('.turn-perm')) {
+        if (permObserved.has(box)) continue;
+        box.dataset.sessionId = box.closest('.turn-card')?.dataset.sessionId || '';
+        permObserved.add(box); permResize.observe(box);
+      }
+    }
+    const sig = (live?.requests || []).map(r => r.id).join(',');
+    if ((livePermSigs.get(sessionId) || '') === sig) return;
+    livePermSigs.set(sessionId, sig);
+    try { win.dispatchEvent(new win.CustomEvent('hub:card-perm-changed', { detail: { sessionId } })); } catch {}
+  }
+
+  function setThoughtKeep(value) { require('./thought-fold').setKeep(value); }
+
   function setCodeFoldThreshold(value) {
     if (typeof value === 'number' && !Number.isNaN(value)) _codeFoldThreshold = value;
   }
@@ -1299,6 +1820,10 @@ listen('click', (e) => {
     },
     dispose() { for (const [type, handler] of listeners) root.removeEventListener(type, handler); detailControls.dispose(); },
     renderToolCluster,
+    prepareTurnForRender,
+    // 工具图片：卡片后处理里触发载入；点开放大取原图（单测也经这两个入口验证按工具合并读取）。
+    loadToolImages: _loadToolImages,
+    resolveToolImage: _resolveToolImage,
     confirmCardResend,
     renderTurnCard,
     rerenderTurn,
@@ -1312,8 +1837,9 @@ listen('click', (e) => {
     turnRenderSignature,
     mountSessionTurnCard,
     setCodeFoldThreshold,
+    setThoughtKeep,
     clearTurnRenderSignatures,
   };
 }
 
-module.exports = { createTurnCardRenderer, turnWithSessionKind };
+module.exports = { createTurnCardRenderer, turnWithSessionKind, teamSenderAvatarKind };

@@ -3,7 +3,7 @@
 // 支持: 相对路径(docs/foo.md), Windows 绝对(C:\..), POSIX 绝对(/usr/..), URL(http(s)://)
 // 注意: 变量名加 _PL_ 前缀，避免与 renderer.js 的全局 const URL_RE / FILE_EXT_RE 冲突
 const _PL_FILE_EXT_RE = /(?<![\w:./\\-])[\w:./\\\-]+\.(html?|markdown|md|json|py|jsx?|tsx?|css|scss|png|jpg|jpeg|gif|svg|pdf|txt|log|yaml|yml|toml|sh|ps1|bat)\b/gi;
-const _PL_URL_RE = /\bhttps?:\/\/[^\s<>'"]+/gi;
+const _PL_URL_RE = /\bhttps?:\/\/[^\s<>'"\u3000-\u3002\u3008-\u3011\u3014-\u301f\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f]+/gi;
 const _PL_PATH_TOKEN_BREAK_RE = /(?<![^\s"'`<>|])([^\s"'`<>|]+)\r?\n[ \t]*([^\s"'`<>|]+)/g;
 
 function _looksLikeWrappedPathToken(left, right) {
@@ -40,7 +40,7 @@ function extractPathLinks(text) {
     let url = m[0];
     // Strip common trailing punctuation that's almost never part of URL
     // (period/comma/semicolon/colon/exclam/question/closing brackets/quotes)
-    const stripped = url.replace(/[.,;:!?)\]}>'"]+$/, '');
+    const stripped = url.replace(/[.,;:!?)\]}>'"，。；：！？）》】」』、]+$/, '');
     if (stripped.length >= 8) { // at least "http://x"
       out.push({ path: stripped, start: m.index, end: m.index + stripped.length, kind: 'url' });
     }

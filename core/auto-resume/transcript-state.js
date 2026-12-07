@@ -10,8 +10,24 @@
 //   bgPending  还挂着的后台任务数（run_in_background 启动、没等到完成通知的）；orphanExit 通知里写着「上个 Claude 进程退出了」
 const SKIP_TYPES = new Set(['file-history-snapshot', 'cost-state', 'tools-used', 'last-prompt', 'ai-title', 'mode', 'permission-mode',
   'session-owner', 'atis-latch', 'queue-operation', 'attachment', 'summary', 'custom-title', 'tag']);
+// stop_hook_summary 不算回合结束：Stop 钩子拦下要求继续时也会写它（W-G 审查 P2），跳过即可。
 const SKIP_SYSTEM = new Set(['stop_hook_summary', 'away_summary', 'local_command', 'bridge_status']);
-const ERR_RE = /^API Error|hit your (?:session |5-hour |weekly )?limit|You've hit your|reached your .{0,20}limit|limit · resets|OAuth token|Please run \/login/i;
+// 回合结束的证据：终端版写 turn_duration；结构化（stream-json）会话不写它，只有助手最后一条带
+// stop_reason=end_turn。只认 turn_duration 会把结构化会话每个正常收尾都判成「回复半截」
+// （2026-11-30 W-G 取证：当晚 13 条结构化 Claude 的「回复半截」提醒全是误报，末尾都是 end_turn）。
+const END_SYSTEM = new Set(['turn_duration']);
+const END_STOP_REASONS = new Set(['end_turn', 'stop_sequence', 'refusal']);
+// 只认「开头就是报错」的短消息：CLI 的报错整条就是这句。正常回复里引用、讨论这些报错原文（如分析红色提示的表格）
+// 短消息（CLI 报错的长度）沿用原来的宽松匹配，关键词在句中也算（如「Invalid API key · Please run /login」，审查 P1）；
+// 长回复只认开头就是报错（可带 markdown 前缀）。
+const ERR_LOOSE_RE = /^API Error|hit your (?:session |5-hour |weekly )?limit|You've hit your|reached your .{0,20}limit|limit reached|limit · resets|OAuth token|Please run \/login/i;
+const ERR_HEAD_RE = /^[\s>*_`⎿]*(?:API Error|You've hit your|(?:You have )?hit your (?:session |5-hour |weekly )?limit|(?:Claude (?:AI )?)?usage limit reached|OAuth token)/i;
+const ERR_SHORT_LEN = 300, ERR_MAX_LEN = 600;
+function looksLikeCliError(text) {
+  const s = String(text || '').trim();
+  if (s.length <= ERR_SHORT_LEN) return ERR_LOOSE_RE.test(s) || ERR_HEAD_RE.test(s);
+  return s.length <= ERR_MAX_LEN && ERR_HEAD_RE.test(s);
+}
 const QUOTA_RE = /limit|resets|usage-credits|额度/i;
 const AUTH_RE = /\b401\b|\b403\b|\/login|OAuth|Verification|authenticat|token (?:revoked|expired)|account .{0,20}(?:disabled|suspended)/i;
 const DONE_STATUS = /<status>\s*(completed|failed|killed|stopped|error|cancelled|canceled)\s*<\/status>/i;
@@ -53,7 +69,7 @@ function kindOf(entry) {
   if (entry.type === 'system') {
     const sub = entry.subtype;
     if (SKIP_SYSTEM.has(sub)) return null;
-    if (sub === 'turn_duration') return { kind: 'turn-end-marker' };
+    if (END_SYSTEM.has(sub)) return { kind: 'turn-end-marker' };
     if (sub === 'compact_boundary') return { kind: 'compact' };
     if (sub === 'api_error') return { kind: 'api-error', text: String(entry.content || JSON.stringify(entry.error || '')).slice(0, 300) };
     if (sub === 'informational' && /limit/i.test(String(entry.content || ''))) return { kind: 'api-error', text: String(entry.content || '').slice(0, 300) };
@@ -62,11 +78,11 @@ function kindOf(entry) {
   if (entry.type === 'assistant') {
     const content = msg && msg.content;
     const text = textOf(content);
-    if (entry.isApiErrorMessage || ERR_RE.test(text.trim())) return { kind: 'api-error', text: text.slice(0, 300) };
+    if (entry.isApiErrorMessage || looksLikeCliError(text)) return { kind: 'api-error', text: text.slice(0, 300) };
     const parts = Array.isArray(content) ? content : [];
     if (parts.some(p => p && p.type === 'tool_use')) return { kind: 'tool-pending', text };
     if (!text.trim()) return { kind: 'assistant-thinking' };
-    return { kind: 'partial-reply', text };
+    return { kind: 'partial-reply', text, ended: END_STOP_REASONS.has(msg && msg.stop_reason) };
   }
   if (entry.type === 'user') {
     if (entry.isMeta) return null;
@@ -124,7 +140,8 @@ function summarize(entries, { until = Infinity } = {}) {
     // 压缩前停在哪一步（回合已结束 / 回合中途）：压缩本身不算停住，要看压缩前。
     if (k.kind === 'compact' && last && last.kind !== 'compact') state.preCompactKind = last.kind === 'turn-end-marker' ? 'turn-end' : last.kind;
     else if (k.kind !== 'compact') state.preCompactKind = null;
-    prevMeaningful = last;
+    // 连续的结束标记（stop_hook_summary 后跟 turn_duration）不覆盖前一条真正的内容，报错结束仍认得出。
+    if (!(k.kind === 'turn-end-marker' && last && last.kind === 'turn-end-marker')) prevMeaningful = last;
     last = { ...k, at };
   }
   state.bgPending = pendingIds.size;
@@ -134,6 +151,10 @@ function summarize(entries, { until = Infinity } = {}) {
     // 回合结束标记：看它前面那条——报错结束的仍算报错后停。
     if (prevMeaningful && prevMeaningful.kind === 'api-error') { kind = 'api-error'; text = prevMeaningful.text; }
     else kind = 'turn-end';
+    state.turnEnded = true;
+  } else if (kind === 'partial-reply' && last.ended) {
+    // 助手这条回复自己写明正常收尾（stop_reason=end_turn）：回合已结束，不是写到一半。
+    kind = 'turn-end';
     state.turnEnded = true;
   }
   state.lastKind = kind; state.lastAt = last.at; state.lastText = String(text).slice(-400);

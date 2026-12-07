@@ -71,3 +71,8 @@
 .mr-gc-messages .turn-delivery-body { overflow-wrap: anywhere; }
 .mr-gc-messages .turn-delivery-summary a { word-break: break-word; }
 @media (prefers-reduced-motion: reduce) { .card-question-nav * { transition: none; } }
+
+/* 2026-12-03 走查第 5 条：重启后还没加载的早期提问也列在目录里，字色稍淡；点开时显示「正在加载这段对话…」 */
+.card-question-nav-item.question-unloaded .question-directory-title { opacity: .72; }
+.card-question-nav-item.question-loading { cursor: progress; }
+.card-question-nav-item.question-loading small { color: var(--accent, #3478f6); }

@@ -176,7 +176,8 @@ function registerSessionReferenceIpc(ipcMain, deps = {}) {
     return { ok: true, path: filePath, title, fresh: true, ...(await referenceExtras(filePath)) };
   }
 
-  ipcMain.handle('session-reference:resolve', async (_e, { sessionId = '', meetingId = '' } = {}) => {
+  // 解析逻辑单独成函数：「分享给同事」（session-share-handlers.js）复用同一份聊天记录与进展卡。
+  async function resolveReference({ sessionId = '', meetingId = '' } = {}) {
     if (meetingId) {
       // id 会拼进文件路径，只接受 uuid 这类字符。
       if (!/^[\w-]+$/.test(String(meetingId))) return { ok: false, error: 'bad-meeting', message: '群聊 ID 不合法' };
@@ -224,7 +225,10 @@ function registerSessionReferenceIpc(ipcMain, deps = {}) {
     // 记下「这份聊天记录是哪个会话的」：引用行发出后，交接跟人走据此认出旧会话（main/reference-handoff.js）。
     try { deps.onResolved?.(found.path, id); } catch {}
     return { ok: true, path: found.path, title: found.title || '', fresh, ...(await referenceExtras(found.path)) };
-  });
+  }
+
+  ipcMain.handle('session-reference:resolve', (_e, args = {}) => resolveReference(args || {}));
+  return { resolve: resolveReference };
 }
 
 module.exports = { groupReferencePath, mdIsCurrent, referenceExtras, registerSessionReferenceIpc };

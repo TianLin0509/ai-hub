@@ -119,10 +119,19 @@
     paint();
   }
 
-  async function load() {
+  async function load({ preserveActiveEditor = false } = {}) {
     try { S.data = await call('snapshot'); }
     catch (e) { S.data = null; toast('读取规则失败：' + e.message, true); }
     await loadScenes();
+    if (preserveActiveEditor && root) {
+      const activeId = document.activeElement?.id;
+      if ((activeId === 'rl-mine-editor' && S.view === 'mine')
+          || (activeId === 'rl-scene-editor' && S.view === 'scenes' && S.sceneMode === 'edit')) {
+        paintSummary();
+        paintBusy();
+        return;
+      }
+    }
     paint();
   }
   async function sceneCall(name, args) {
@@ -325,8 +334,11 @@
     else if (S.sceneMode === 'sent') content = h('pre', { class: 'rl-raw', id: 'rl-scene-sent', text: sc.sent });
     else if (S.sceneMode === 'kb' && kb) content = renderMarkdown(h('div', { class: 'rl-doc', id: 'rl-scene-kb' }), kb.index);
     else if (S.sceneMode === 'edit') content = sceneEditor(sc);
-    else content = renderMarkdown(h('div', { class: 'rl-doc' }), sc.body);
+    else content = renderMarkdown(h('div', { class: 'rl-doc' }), S.sceneDraft !== null ? S.sceneDraft : sc.body);
     const sizeText = coding ? '' : `实际发送 ${(sc.sentBytes / 1024).toFixed(1)} KB`;
+    const dirtyChip = !coding && S.sceneMode !== 'edit' && sceneDirty(sc)
+      ? h('span', { class: 'rl-muted dirty', text: '· 有未保存的修改（切到「编辑」保存或撤销）' })
+      : null;
     return h('div', { class: 'rl-scene-detail' },
       h('div', { class: 'rl-card' },
         h('div', { class: 'rl-row' }, h('div', { class: 'rl-grow' }, h('div', { class: 'rl-strong', text: sc.label }), h('div', { class: 'rl-muted', text: sc.desc })),
@@ -334,7 +346,7 @@
           kb ? h('button', { type: 'button', class: 'rl-btn', text: '打开知识库', onclick: () => guarded(() => sceneCall('open-folder', { id: sc.id, which: 'knowledge' })) }) : null),
         h('table', { class: 'rl-table rl-scene-load' }, h('tbody', null, ...rows.map(([k, v]) => h('tr', null, h('th', { text: k }), h('td', { text: v })))))),
       h('div', { class: 'rl-card rl-doc-card' },
-        h('div', { class: 'rl-row rl-doc-head' }, h('div', { class: 'rl-strong', text: coding ? '提示词' : '场景提示词' }), h('span', { class: 'rl-muted', text: sizeText }), h('span', { class: 'rl-spacer' }), modeBar),
+        h('div', { class: 'rl-row rl-doc-head' }, h('div', { class: 'rl-strong', text: coding ? '提示词' : '场景提示词' }), h('span', { class: 'rl-muted', text: sizeText }), dirtyChip, h('span', { class: 'rl-spacer' }), modeBar),
         content,
         sc.file ? h('div', { class: 'rl-path', text: sc.file }) : null));
   }
@@ -394,12 +406,13 @@
     if (visible) {
       const home = document.getElementById('btn-home');
       if (home) { home.classList.remove('active'); home.removeAttribute('aria-current'); }
-      window.__xresearchHide?.(); window.__studyHide?.(); window.__writingHide?.(); window.__ranHide?.(); window.__assistantHide?.(); window.__wirelessHide?.();
+      const hidePages = ['__xresearchHide', '__studyHide', '__writingHide', '__ranHide', '__assistantHide', '__wirelessHide', '__squadLinkHide', '__cloudHide', '__teamHide', '__timerHide', '__profileHide', '__remoteHide', '__webSessionHide', '__webRoundtableHide', '__companyAssistantHide', '__companyMeetingHide', '__companyForumHide'];
+      for (const name of hidePages) { try { window[name]?.(); } catch {} }
       for (const id of ['terminal-panel', 'meeting-room-panel']) { const el = document.getElementById(id); if (el) el.style.display = 'none'; }
       const accountPage = document.getElementById('account-page');
       if (accountPage && !accountPage.hidden) document.getElementById('btn-rail-accounts')?.click();
       switchView(S.view);
-      load();
+      load({ preserveActiveEditor: true });
     }
   }
 

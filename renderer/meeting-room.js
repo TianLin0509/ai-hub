@@ -325,7 +325,7 @@ if (typeof document !== 'undefined') (function () {
       _restoreGroupChatScroll(panel, opts.scroll, opts.restoreOpts || {});
     }
     if (opts.forceMeetingBottom) {
-      _scrollMeetingContentToBottom(panel, meeting);
+      _scrollMeetingContentToBottom(panel, meeting, { openLatest: opts.openLatestQuestion === true });
     }
     return true;
   }
@@ -366,6 +366,8 @@ if (typeof document !== 'undefined') (function () {
   //   提交时: chips 内容拼到 prompt 头部"基于以下引用追问:\n[💎 第N轮 X: \"...\"]\n用户问题: ..."
   //   清空: 提交后 / 切 meeting 时
   let _gcQuoteChips = [];     // [{ sid, slotIndex, slotLabel, turnN, text }]
+  const _failedQuoteChipsByMeeting = {};
+  const _legacyRestoredGoalByMeeting = {};
   let _gcQuoteFloatBtn = null; // body 级浮按钮 DOM, lazy 创建
 
   function _renderQuoteChips() {
@@ -430,6 +432,86 @@ if (typeof document !== 'undefined') (function () {
     if (_gcQuoteChips.length === 0) return;
     _gcQuoteChips = [];
     _renderQuoteChips();
+  }
+
+  function _serializeComposerBlocks(rawComposerText) {
+    if (!rawComposerText || !_pasteChips.hasPasteMarkers(rawComposerText)) return null;
+    const blocks = [];
+    const template = String(rawComposerText).replace(/\uE000(p[a-z0-9]+)\uE001/g, (_full, id) => {
+      const entry = _pasteChips.pasteEntry(id);
+      if (!entry || typeof entry.text !== 'string') return '';
+      const idx = blocks.length;
+      blocks.push({ text: entry.text, label: entry.label || '', kind: entry.kind || '' });
+      return `\uE000b${idx}\uE001`;
+    });
+    return blocks.length ? { template, blocks } : null;
+  }
+
+  function _hydrateComposerBlocks(serialized) {
+    if (!serialized || typeof serialized.template !== 'string' || !Array.isArray(serialized.blocks)) return null;
+    return serialized.template.replace(/\uE000b(\d+)\uE001/g, (_full, idxStr) => {
+      const b = serialized.blocks[Number(idxStr)];
+      if (!b || typeof b.text !== 'string') return '';
+      const pid = _pasteChips.registerPaste(b.text, {
+        ...(b.label ? { label: b.label } : {}),
+        ...(b.kind ? { kind: b.kind } : {}),
+      });
+      return `${_pasteChips.MARK_START}${pid}${_pasteChips.MARK_END}`;
+    });
+  }
+
+  const _pendingInputRestoreQueue = new Map();
+  function _rememberInputRestoreMeta(meetingId, finalText, meta) {
+    if (!meetingId) return;
+    const key = `${meetingId}\0${String(finalText || '')}`;
+    const list = _pendingInputRestoreQueue.get(key) || [];
+    list.push(meta);
+    _pendingInputRestoreQueue.set(key, list);
+  }
+  function _takeInputRestoreMeta(meetingId, finalText) {
+    if (!meetingId) return null;
+    const key = `${meetingId}\0${String(finalText || '')}`;
+    const list = _pendingInputRestoreQueue.get(key);
+    if (!list || !list.length) return null;
+    const meta = list.shift();
+    if (!list.length) _pendingInputRestoreQueue.delete(key);
+    return meta;
+  }
+
+  function _restoreFailedSubmission(meetingId, rawText, quoteChips, legacyGoal) {
+    if (legacyGoal) _legacyRestoredGoalByMeeting[meetingId] = legacyGoal;
+    let restoredQuotes = false;
+    if (Array.isArray(quoteChips) && quoteChips.length > 0) {
+      if (meetingId === activeMeetingId) {
+        const existingKeys = new Set(_gcQuoteChips.map(c => `${c.sid || ''}:${c.turnN || ''}:${c.text || ''}`));
+        for (const c of quoteChips) {
+          const k = `${c.sid || ''}:${c.turnN || ''}:${c.text || ''}`;
+          if (_gcQuoteChips.length < 5 && !existingKeys.has(k)) {
+            _gcQuoteChips.push({ ...c });
+            existingKeys.add(k);
+            restoredQuotes = true;
+          }
+        }
+        if (restoredQuotes) _renderQuoteChips();
+      } else {
+        const queued = Array.isArray(_failedQuoteChipsByMeeting[meetingId]) ? _failedQuoteChipsByMeeting[meetingId] : [];
+        const existingKeys = new Set(queued.map(c => `${c.sid || ''}:${c.turnN || ''}:${c.text || ''}`));
+        for (const c of quoteChips) {
+          const k = `${c.sid || ''}:${c.turnN || ''}:${c.text || ''}`;
+          if (queued.length < 5 && !existingKeys.has(k)) {
+            queued.push({ ...c });
+            existingKeys.add(k);
+          }
+        }
+        _failedQuoteChipsByMeeting[meetingId] = queued;
+        restoredQuotes = queued.length > 0;
+      }
+    }
+    const recovery = _restoreQuestionAndPreserveDraft(meetingId, rawText);
+    return {
+      restored: recovery.restored || restoredQuotes,
+      mergedWithDraft: recovery.mergedWithDraft,
+    };
   }
 
   // mouseup 选区检测 + 浮按钮 (IIFE 顶层一次性挂)
@@ -2885,6 +2967,7 @@ if (typeof document !== 'undefined') (function () {
 
   function _captureGroupChatScroll(panel, meeting) {
     if (!panel || !meeting || !meeting.groupChat) return null;
+    if (panel.__mrGcMeeting && panel.__mrGcMeeting.id !== meeting.id) return null;
     const el = panel.querySelector('.mr-gc-messages');
     if (!el) return null;
     const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
@@ -2901,7 +2984,8 @@ if (typeof document !== 'undefined') (function () {
     if (!el) return;
     const follow = el._cardFollowController;
     if (follow) {
-      if (opts.forceBottom || snapshot.stickToBottom) follow.follow();
+      if (opts.forceBottom) { if (opts.openLatest) follow.openLatest(); else follow.follow(); }
+      else if (snapshot.stickToBottom) follow.follow();
       else { follow.pause(); follow.restore({...follow.capture(),top:snapshot.scrollTop}); }
     } else el.scrollTop = opts.forceBottom || snapshot.stickToBottom ? el.scrollHeight : snapshot.scrollTop;
   }
@@ -2909,12 +2993,12 @@ if (typeof document !== 'undefined') (function () {
   // 用户从左侧栏重新进入群聊时，“打开该会话”与普通 session 一样表示查看最新。
   // 聊天流只有一个消息滚动容器；卡片视图则每家 AI 都有自己的 preview，tab 模式
   // 还可能由外层 bottom 承担滚动，因此两层都置底。后台刷新不传此标记，仍保留阅读位置。
-  function _scrollMeetingContentToBottom(panel, meeting) {
+  function _scrollMeetingContentToBottom(panel, meeting, { openLatest = false } = {}) {
     if (!panel || !meeting) return;
     const apply = () => {
       if (meeting.groupChat) {
         const messages = panel.querySelector('.mr-gc-messages');
-        if (messages?._cardFollowController) messages._cardFollowController.follow();
+        if (messages?._cardFollowController) { if (openLatest) messages._cardFollowController.openLatest(); else messages._cardFollowController.follow(); }
         else if (messages) messages.scrollTop = Math.max(0, messages.scrollHeight - messages.clientHeight);
         return;
       }
@@ -2999,15 +3083,16 @@ if (typeof document !== 'undefined') (function () {
     if (meeting.id !== activeMeetingId) return;
     const panel = _ensureGcPanel();
     const forceMeetingBottom = opts.forceMeetingBottom === true;
-    const forceGroupChatBottom = (forceMeetingBottom || !!opts.forceGroupChatBottom)
+    const forceGroupChatBottom = (forceMeetingBottom || !!opts.forceGroupChatBottom || opts.openLatestQuestion === true)
       && !!meeting.groupChat;
     const groupScroll = forceGroupChatBottom
       ? { scrollTop: 0, stickToBottom: true }
       : _captureGroupChatScroll(panel, meeting);
     _renderGcPanelInto(panel, meeting, state, {
       scroll: groupScroll,
-      restoreOpts: { forceBottom: forceGroupChatBottom },
+      restoreOpts: { forceBottom: forceGroupChatBottom, openLatest: opts.openLatestQuestion === true },
       forceMeetingBottom,
+      openLatestQuestion: opts.openLatestQuestion === true,
     });
     // 2026-06-28 maintainer：nextActions(综合共识/互相挑错/生成交接/引用焦点卡)已移到作战面板，
     //   轮次状态随每次 refresh 变化，故同步刷新作战面板，让按钮在轮次结束时即时出现/消失。
@@ -3034,7 +3119,7 @@ if (typeof document !== 'undefined') (function () {
       });
       const cnt = panel.querySelector('.mr-gc-search-count');
       if (cnt) cnt.textContent = kw ? (hits + ' 条匹配') : '';
-      if (kw && first) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (kw && first) { msgEl._cardFollowController?.pause(); first.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
     });
   }
 
@@ -3060,7 +3145,12 @@ if (typeof document !== 'undefined') (function () {
   function _setupScrollToBottom(panel) {
     const el = panel?.querySelector('.mr-gc-messages'), button = panel?.querySelector('.mr-gc-scroll-bottom');
     if (!el || !button || el._cardFollowController) return;
-    const follow = require('./card-follow-scroll').createCardFollowScroll({element:el,window,document,button});
+    // 打开群聊时同样定位到最新一条用户提问（派发卡、成员回答不算），开关与普通会话共用。
+    const follow = require('./card-follow-scroll').createCardFollowScroll({element:el,window,document,button,
+      landingTarget: () => [...el.querySelectorAll('.mr-gc-msg[data-user-question="true"]')].pop() || null,
+      landOnOpen: () => document.documentElement.dataset.cardOpenAt !== 'bottom',
+      // 群聊面板整块重绘会新建控制器：只在打开群聊时显式定位，重绘、后台刷新不定位。
+      armOnSwitch: false});
     follow.activate(activeMeetingId);
   }
 
@@ -4311,7 +4401,7 @@ if (typeof document !== 'undefined') (function () {
       if (isLatest) delete _gcActiveSids[mid];
       _discardPendingUserMessage(mid, { clientId: opts.pendingClientId });
       clearOptimistic();
-      const recovery = _restoreQuestionAndPreserveDraft(mid, opts.userInput);
+      const recovery = _restoreFailedSubmission(mid, opts.restoreInput !== undefined ? opts.restoreInput : opts.userInput, opts.quoteChips, opts.legacyGoal);
       const recoveryText = recovery.mergedWithDraft
         ? '；失败问题与当前草稿均已保留在输入框'
         : recovery.restored ? '；问题已恢复到输入框' : '';
@@ -4321,7 +4411,9 @@ if (typeof document !== 'undefined') (function () {
     ipcRenderer.invoke('groupchat:turn', {
       meetingId: meeting.id,
       userInput: opts.userInput || '',
+      ...(opts.mentionInput !== undefined ? { mentionInput: opts.mentionInput } : {}),
       recipientSids: opts.recipientSids,
+      ...(opts.authoritativeRecipients ? { authoritativeRecipients: true } : {}),
       // 本次发送的身份。服务端把它写进权威 user 消息，渲染层据此撤掉本地那条 pending
       // 气泡 —— 内容和时间都认不出「是不是同一条」，只有这个 id 能（见
       // core/groupchat-pending-claim.js 顶部两次被推翻的判据）。
@@ -4417,10 +4509,11 @@ if (typeof document !== 'undefined') (function () {
     btn.setAttribute('aria-label', on ? `${workflowLabel}，${roundCount} 轮，点击修改` : '工作流设置');
   }
 
-  async function runSerialWorkflow(meeting, userInput) {
+  async function runSerialWorkflow(meeting, userInput, restoreText = userInput, sentQuoteChips = null, legacyGoal = null, durableRawGoal = userInput) {
     const m = meetingData[meeting.id] || meeting;
     const trimmed = String(userInput || '').trim();
     const pendingUser = trimmed ? _rememberPendingUserMessage(m, trimmed) : null;
+    const composerBlocks = _serializeComposerBlocks(restoreText);
     try {
       // Timeline remains the human-facing original goal; internal step prompts
       // are produced and checkpointed by the main-process workflow engine.
@@ -4428,6 +4521,10 @@ if (typeof document !== 'undefined') (function () {
       const result = await ipcRenderer.invoke('serial:start', {
         meetingId: m.id,
         userInput: trimmed,
+        ...(durableRawGoal !== undefined ? { rawUserInput: durableRawGoal } : {}),
+        ...(Array.isArray(sentQuoteChips) && sentQuoteChips.length ? { quoteChips: sentQuoteChips } : {}),
+        ...(legacyGoal ? { legacyGoal } : {}),
+        ...(composerBlocks ? { composerBlocks } : {}),
       });
       if (!result || !result.ok) {
         throw new Error(result && result.reason || 'serial_start_failed');
@@ -4435,7 +4532,7 @@ if (typeof document !== 'undefined') (function () {
       _showGcEscapeNotice(Conversation.enabled(m) ? '已按保存的顺序发言' : '串行工作流已启动；刷新或 Hub 重启后会从持久检查点继续', 'info');
     } catch (error) {
       _discardPendingUserMessage(m.id, { clientId: pendingUser && pendingUser.clientId });
-      const recovery = _restoreQuestionAndPreserveDraft(m.id, trimmed);
+      const recovery = _restoreFailedSubmission(m.id, restoreText !== undefined ? restoreText : trimmed, sentQuoteChips, legacyGoal);
       const suffix = recovery.mergedWithDraft
         ? '；原问题与当前草稿均已保留'
         : recovery.restored ? '；原问题已恢复到输入框' : '';
@@ -4762,9 +4859,8 @@ if (typeof document !== 'undefined') (function () {
     }
   });
 
-  // Stage 2 容错升级：软提醒 banner —— watcher 在 T1=90s/T2=180s 触发，UI 弹非阻塞 banner
-  // 提示用户"还在等"，提供"一键提取/跳过/继续等"操作。永不阻塞按钮（按钮 disabled
-  // 由 _allParticipantsSettled 决定，与本 banner 无关）。
+  // Stage 2 容错升级：watcher 在 T1=90s/T2=180s 触发软提醒。2026-12-05 起不再弹横幅，
+  // 只把成员卡片状态写成 soft_alert 并重渲。永不阻塞按钮（由 _allParticipantsSettled 决定）。
   ipcRenderer.on('groupchat-soft-alert', (_event, payload = {}) => {
     if (!_acceptGcPush(payload)) return;
     const { meetingId, sid, label, level, mode, turnNum } = payload;
@@ -4785,23 +4881,6 @@ if (typeof document !== 'undefined') (function () {
     // === Phase 2: banner DOM 与 panel 重渲（仅 active）===
     if (meetingId !== activeMeetingId) return;
     _updateInputPreflight(meeting);
-    const banner = document.getElementById('mr-gc-soft-alert-banner');
-    if (banner) {
-      const levelLabel = level === 't2' ? '3 分钟' : '90 秒';
-      const hint = '尚未收到本轮结束确认，状态可能过期；请先查看对应 CLI，避免重复发送。';
-      banner.className = 'mr-gc-soft-alert-banner';
-      banner.innerHTML = `
-        <div class="mr-gc-soft-alert-msg">
-          <strong>${escapeHtml(label || sid.slice(0, 8))}</strong> 已等待 <strong>${levelLabel}</strong>。
-          <span class="mr-gc-soft-alert-hint">${hint}</span>
-        </div>
-        <button class="mr-gc-soft-alert-close" data-gc-banner-close="1" title="关闭提示">×</button>
-      `;
-      banner.style.display = 'flex';
-      banner.querySelectorAll('[data-gc-banner-close]').forEach(b => {
-        b.addEventListener('click', () => { banner.style.display = 'none'; banner.innerHTML = ''; }, { once: true });
-      });
-    }
     if (cached) {
       const panel = _ensureGcPanel();
       // 群聊弹顶 bug 修复（2026-06-05 maintainer）：soft-alert 90s/180s 触发时全量重渲
@@ -4853,20 +4932,26 @@ if (typeof document !== 'undefined') (function () {
     if(!ok || meeting.id!==activeMeetingId)return;
     const panel=document.getElementById('meeting-room-panel');
     if(!panel)return;
-    const members=_groupMemberMap(meeting),scroll=_captureGroupChatScroll(panel,meeting);
+    const members=_groupMemberMap(meeting),scroll=_captureGroupChatScroll(panel,meeting),patched=[];
     for(const m of state.messages || []) {
       if(m.sid!==payload.sid || m.sourceMessage || m.status==='progress_update')continue;
       const displayMessages=require('../core/conversation-display').groupDisplayMessages(m,state.displayMessagesByAttempt?.[m.attemptId]);
       if(!displayMessages?.length)continue;
       const old=panel.querySelector(`[data-gc-msg-id="${CSS.escape(m.id)}"]`);
       if(!old)continue;
+      // 这张卡的内容和上次一样就不动它：同一成员的历史卡不再每个事件都重建、重扫。
+      const html=_renderGroupChatMessage({...m,displayMessages},meeting,members);
+      if(old.__gcSourceHtml===html)continue;
       const temp=document.createElement('div');
-      temp.innerHTML=_renderGroupChatMessage({...m,displayMessages},meeting,members);
+      temp.innerHTML=html;
       require('./conversation-message-view').patchConversationArticle(old,temp.firstElementChild);
+      old.__gcSourceHtml=html;
+      patched.push(old);
     }
     _patchGroupChatPendingMessage(panel,meeting,payload.sid,state);
     require('./groupchat-journal').enhance(panel);
-    _enhanceGroupCardContent(panel);
+    // 每个 Agent 事件只重新识别这次改到的卡片（待定卡片在上一步里已处理），不再把整面板全部卡片重扫一遍。
+    for(const card of patched)_enhanceGroupCardContent(card);
     _restoreGroupChatScroll(panel,scroll);
   });
 
@@ -5309,7 +5394,30 @@ if (typeof document !== 'undefined') (function () {
       }
       if (!payload.currentTurnNum && !payload.completedStepCount && payload.goal) {
         _discardPendingUserMessage(payload.meetingId);
-        _restoreQuestionAndPreserveDraft(payload.meetingId, payload.goal);
+        if (payload.legacyGoal) {
+          _legacyRestoredGoalByMeeting[payload.meetingId] = String(payload.legacyGoal).trim();
+        }
+        const hydrated = _hydrateComposerBlocks(payload.composerBlocks);
+        if (hydrated !== null) {
+          _restoreFailedSubmission(payload.meetingId, hydrated, payload.quoteChips, payload.legacyGoal || null);
+        } else if (payload.rawGoal !== undefined || Array.isArray(payload.quoteChips)) {
+          const rawOut = payload.rawGoal !== undefined ? payload.rawGoal : payload.goal;
+          if (payload.legacyGoal && rawOut === payload.legacyGoal) {
+            const pid = _pasteChips.registerPaste(payload.legacyGoal, { label: '历史引用提问' });
+            _restoreQuestionAndPreserveDraft(payload.meetingId, `${_pasteChips.MARK_START}${pid}${_pasteChips.MARK_END}`);
+          } else {
+            _restoreFailedSubmission(payload.meetingId, rawOut, payload.quoteChips, payload.legacyGoal || null);
+          }
+        } else {
+          const legacyGoal = String(payload.goal || '').trim();
+          if (legacyGoal.startsWith('基于以下引用追问:\n')) {
+            _legacyRestoredGoalByMeeting[payload.meetingId] = legacyGoal;
+            const pid = _pasteChips.registerPaste(legacyGoal, { label: '历史引用提问' });
+            _restoreQuestionAndPreserveDraft(payload.meetingId, `${_pasteChips.MARK_START}${pid}${_pasteChips.MARK_END}`);
+          } else {
+            _restoreQuestionAndPreserveDraft(payload.meetingId, payload.goal);
+          }
+        }
       }
       _showGcEscapeNotice(`串行工作流已暂停：${payload.error && payload.error.reason || '步骤失败'}。可点击作战面板中的「继续」。`, 'error');
     }
@@ -5971,8 +6079,12 @@ if (typeof document !== 'undefined') (function () {
     const liveDraft = inp ? String(inp.innerText || '').trim() : '';
     const storedDraft = String(_inputDraftByMeeting[meetingId] || '').trim();
     const existingDraft = liveDraft || storedDraft;
-    const mergedWithDraft = !!existingDraft && !existingDraft.includes(restoredText);
-    const merged = mergedWithDraft ? `${restoredText}\n\n${existingDraft}` : (existingDraft || restoredText);
+    const expandedExisting = _pasteChips.expandPasteMarkers(existingDraft).trim();
+    const expandedRestored = _pasteChips.expandPasteMarkers(restoredText).trim();
+    const mergedWithDraft = !!expandedExisting && !expandedExisting.includes(expandedRestored);
+    const merged = mergedWithDraft
+      ? `${restoredText}\n\n${existingDraft}`
+      : (expandedExisting === expandedRestored ? restoredText : (existingDraft || restoredText));
     _setInputDraft(meetingId, merged);
     if (inp) {
       _renderComposerRaw(inp, merged);
@@ -6003,6 +6115,8 @@ if (typeof document !== 'undefined') (function () {
     if (activeMeetingId !== meetingId) {
       document.getElementById('mr-group-chat-panel')?._groupSelection?.hide();
       if (_gcQuoteFloatBtn) _gcQuoteFloatBtn.style.display = 'none';
+      if (typeof _clearQuoteChips === 'function') _clearQuoteChips();
+      if (typeof _hideGcMentionMenu === 'function') _hideGcMentionMenu();
       _closePromptHistoryMenu();
       document.querySelector('#mr-input-editor-overlay [data-action="apply"]')?.click();
       _inputModelUi?.closeModelPicker();
@@ -6036,6 +6150,11 @@ if (typeof document !== 'undefined') (function () {
     // 这里兜底恢复草稿:无论 setupInput 内是首次绑定路径还是 bypass 路径,都保证
     // 切换 meeting 后 inputBox 显示当前 meeting 的草稿。
     _restoreInputDraft(meetingId);
+    if (Array.isArray(_failedQuoteChipsByMeeting[meetingId]) && _failedQuoteChipsByMeeting[meetingId].length > 0) {
+      _gcQuoteChips = _failedQuoteChipsByMeeting[meetingId].slice(0, 5);
+      delete _failedQuoteChipsByMeeting[meetingId];
+      _renderQuoteChips();
+    }
     // IF-C1：开启 CLI ready 轮询，驱动卡片"创建中→待命"切换。
     // IF-C6（多方审查 medium 修复）：拿首次 poll 的 promise，等它返回后再 refresh panel
     //   避免首屏闪烁——一次 IPC < 100ms，对用户感知近乎瞬间。
@@ -6045,6 +6164,8 @@ if (typeof document !== 'undefined') (function () {
     if (_isPanelCapableMeeting(meeting)) {
       refreshGroupChatPanel(meeting, {
         forceMeetingBottom: opts.forceScrollBottom === true,
+        // 打开 / 切到群聊（侧栏、右键、重启恢复等）：定位到最新一条用户提问；全局搜索命中传 false，不定位。
+        openLatestQuestion: opts.forceScrollBottom !== false,
       });
       // 异步等首次 poll 后再 refresh 一次（poll 内部已会重渲，这里只是兜底，不阻塞 UI）
       if (firstPoll && typeof firstPoll.then === 'function') {
@@ -6409,7 +6530,7 @@ if (typeof document !== 'undefined') (function () {
     document.getElementById('mr-btn-close').addEventListener('click', async () => {
       const result = await ipcRenderer.invoke('close-meeting', meeting.id);
       if (result !== true) {
-        alert(result?.message || '删除会议室失败，请稍后重试。');
+        require('./ui-feedback').showHubErrorNotice(result?.message || '删除会议室失败，请稍后重试。', { key: 'meeting-delete-failed' });
         return;
       }
       closeMeetingPanel();
@@ -7187,18 +7308,18 @@ if (typeof document !== 'undefined') (function () {
 
     const doSend = () => {
       const box = document.getElementById('mr-input-box');
-      // 粘贴块在这里展开成原文：发给 AI 的必须是完整内容。
+      const rawComposer = box ? String(box.innerText || '') : '';
+      // 粘贴块在这里展开成原文：发给 AI 的必须是完整内容；但点名路由不扫描折叠芯片内部。
       const userText = box ? readContenteditablePlainText(box).trim() : '';
+      const unexpandedUserText = _pasteChips.hasPasteMarkers(rawComposer)
+        ? rawComposer.replace(/\uE000p[a-z0-9]+\uE001/g, ' ').trim()
+        : userText;
       // F6 Phase 3: 既无 text 又无 quote chips → 不发
       if (!userText && _gcQuoteChips.length === 0) return;
       const mid = activeMeetingId;
       const m = meetingData[mid];
       if (!m) return;
-      let recipientSids;
-      if(m.groupChat){
-        try{recipientSids=Recipients.resolveRecipients(m);}
-        catch(error){_showGcEscapeNotice(error.message,'error');return;}
-      }
+      const recipientSids = m.groupChat ? Recipients.selectedSids(m) : undefined;
       // free-mode（2026-05-04）：0 人勾选时拒绝发送
       // CSS readonly 对 contenteditable 无效，必须 JS 二次防御，防 race 导致按钮意外还原
       if (m.mode === 'free' && !m.groupChat) {
@@ -7218,6 +7339,7 @@ if (typeof document !== 'undefined') (function () {
         m.sendTarget = 'all';
       }
       // F6 Phase 3: 拼接引用 chips 到 prompt 头部, 让 AI 知道用户基于哪些片段追问
+      const sentQuoteChips = _gcQuoteChips.map(c => ({ ...c }));
       let finalText = userText;
       if (_gcQuoteChips.length > 0) {
         const quoteSection = '基于以下引用追问:\n' + _gcQuoteChips.map(c =>
@@ -7227,10 +7349,12 @@ if (typeof document !== 'undefined') (function () {
           ? `${quoteSection}\n\n用户问题: ${userText}`
           : `${quoteSection}\n\n(请就以上引用展开评论或继续讨论)`;
       }
-      _dispatchMeetingInput(m, finalText, recipientSids);
+      if (_dispatchMeetingInput(m, finalText, recipientSids, userText, sentQuoteChips, unexpandedUserText, rawComposer.trim()) === false) return;
       _pushPromptHistory(m.id, userText || finalText);
       if (box) box.textContent = '';
       _clearInputDraft(m.id);
+      delete _failedQuoteChipsByMeeting[m.id];
+      delete _legacyRestoredGoalByMeeting[m.id];
       _clearQuoteChips();
       _updateInputPreflight(m);
     };
@@ -7238,48 +7362,97 @@ if (typeof document !== 'undefined') (function () {
     // 发送三岔路。抽成独立函数是为了让「开工」弹窗能带着任务说明走完全相同的一条路，
     // 而不是往输入框里塞文本再模拟点击。
     // 开发群聊处于讨论阶段时，循环配置虽然在，也只走普通群聊 —— 这是「先讨论再开工」的全部机制。
-    function _dispatchMeetingInput(m, finalText, recipientSids=Recipients.selectedSids(m)) {
+    function _dispatchMeetingInput(m, finalText, recipientSids=Recipients.selectedSids(m), rawUserText, sentQuoteChips, rawMentionCandidate, rawComposerText) {
+      let mentionSource = rawMentionCandidate !== undefined ? rawMentionCandidate : (rawUserText !== undefined ? rawUserText : finalText);
+      const restoreText = rawComposerText !== undefined ? rawComposerText : (rawUserText !== undefined ? rawUserText : finalText);
+      const legacyGoal = _legacyRestoredGoalByMeeting[m.id] || null;
+      const legacyStillInChip = !!(legacyGoal && rawComposerText && _pasteChips.hasPasteMarkers(rawComposerText) && !mentionSource.includes('基于以下引用追问:'));
+      if (legacyGoal && !legacyStillInChip && typeof mentionSource === 'string') {
+        if (mentionSource.includes(legacyGoal)) {
+          mentionSource = mentionSource.split(legacyGoal).join(' ');
+        } else {
+          const budget = new Map();
+          for (const hit of legacyGoal.matchAll(/@([A-Za-z0-9_\-\u4e00-\u9fff]+)/g)) {
+            const key = hit[1].toLowerCase();
+            budget.set(key, (budget.get(key) || 0) + 1);
+          }
+          mentionSource = mentionSource.replace(/@([A-Za-z0-9_\-\u4e00-\u9fff]+)/g, (full, tok) => {
+            const key = String(tok || '').toLowerCase();
+            const left = budget.get(key) || 0;
+            if (left > 0) {
+              budget.set(key, left - 1);
+              return ' ';
+            }
+            return full;
+          });
+        }
+      }
+      const hasExplicitMention = /@[A-Za-z0-9_\-\u4e00-\u9fff]+/.test(mentionSource || '');
       // AI 编排模式：默认只发给负责人；@成员 时直接发给被点名的成员并抄送负责人。
       if (OrchUI.active(m)) {
-        const route = OrchUI.resolveRecipients(m, finalText, sid => (typeof sessions !== 'undefined' && sessions.get(sid)?.title) || '');
-        if (!route.sids.length) { _restoreQuestionAndPreserveDraft(m.id, finalText); _showGcEscapeNotice('负责人会话不可用，消息未发送', 'error'); return; }
+        const route = OrchUI.resolveRecipients(m, mentionSource, sid => (typeof sessions !== 'undefined' && sessions.get(sid)?.title) || '');
+        if (!route.sids.length) { _showGcEscapeNotice('负责人会话不可用，消息未发送', 'error'); return false; }
         void OrchUI.noteUserMessage(m, finalText, route.direct);
-        handleMeetingSend(finalText, m, { recipientSids: route.sids });
-        return;
+        handleMeetingSend(finalText, m, { recipientSids: route.sids, authoritativeRecipients: true, mentionInput: mentionSource, restoreInput: restoreText, quoteChips: sentQuoteChips, legacyGoal });
+        return true;
       }
       // 循环工作流（评审 gate + 自动重来）→ main 进程驱动（崩溃续跑）；串行 → renderer 驱动；否则普通群聊单轮
       if (Delivery.enabled(m) && m.serialWorkflow.enabled) {
         void DeliveryControls.submit(m,finalText,recipientSids).then(result=>{
-          if(result.plain)return handleMeetingSend(finalText, m, { recipientSids });
+          if(result.plain)return handleMeetingSend(finalText, m, { recipientSids, mentionInput: mentionSource, restoreInput: restoreText, quoteChips: sentQuoteChips, legacyGoal });
           if(result.supplement)return _presentUserSupplement(m,result);
         }).catch(error=>{
-          _restoreQuestionAndPreserveDraft(m.id,finalText);
+          _restoreFailedSubmission(m.id,restoreText,sentQuoteChips,legacyGoal);
           _showGcEscapeNotice(error.message,'error');
         });
       } else if (DevFile.enabled(m) || DevDiscuss.isDiscussing(m)) {
-        handleMeetingSend(finalText, m, { recipientSids });
+        if (m.groupChat && (!recipientSids || !recipientSids.length) && !hasExplicitMention && !DevFile.enabled(m)) {
+          _showGcEscapeNotice('请先点亮至少一位成员头像，或用 @ 指定成员', 'error');
+          return false;
+        }
+        handleMeetingSend(finalText, m, { recipientSids, mentionInput: mentionSource, restoreInput: restoreText, quoteChips: sentQuoteChips, legacyGoal });
       } else if (m.scene && m.serialWorkflow && m.serialWorkflow.enabled !== false && m.serialWorkflow.loop && m.serialWorkflow.loop.enabled &&
           Array.isArray(m.serialWorkflow.steps) && m.serialWorkflow.steps.length) {
-        // 循环已经在跑时，这句话的语义是「给当前任务补一句」，不是「开一个新任务」。
-        // 以前这里照样调 loop:start，主进程以 already_running 拒绝，消息被退回输入框 ——
-        // 用户以为说了，其实一个字都没送出去。现在先问主进程「循环在跑吗」（不信 renderer
-        // 缓存），在跑就走插话闭环：落盘 + 当前执行者即时收到 + 待命者记账下次补。
+        _rememberInputRestoreMeta(m.id, finalText, { restoreText, sentQuoteChips, legacyGoal });
         void _routeLoopInput(m, finalText, recipientSids);
       } else if (m.serialWorkflow && m.serialWorkflow.enabled &&
           Array.isArray(m.serialWorkflow.steps) && m.serialWorkflow.steps.length) {
+        _rememberInputRestoreMeta(m.id, finalText, {
+          restoreText,
+          sentQuoteChips,
+          legacyGoal,
+          durableRawGoal: rawUserText !== undefined ? rawUserText : finalText,
+        });
         void _routeSerialInput(m, finalText, recipientSids);
       } else {
-        handleMeetingSend(finalText, m, { recipientSids });
+        if (m.groupChat && (!recipientSids || !recipientSids.length) && !hasExplicitMention) {
+          _showGcEscapeNotice('请先点亮至少一位成员头像，或用 @ 指定成员', 'error');
+          return false;
+        }
+        handleMeetingSend(finalText, m, { recipientSids, mentionInput: mentionSource, restoreInput: restoreText, quoteChips: sentQuoteChips, legacyGoal });
       }
+      return true;
     }
 
     async function _routeSerialInput(m, finalText, recipientSids) {
       try {
         const status = await ipcRenderer.invoke('loop:status', {meetingId:m.id});
         if (status?.running) await _sendUserSupplement(m, finalText, recipientSids);
-        else runSerialWorkflow(m, finalText);
+        else {
+          const meta = _takeInputRestoreMeta(m.id, finalText);
+          runSerialWorkflow(
+            m,
+            finalText,
+            meta ? meta.restoreText : finalText,
+            meta ? meta.sentQuoteChips : null,
+            meta ? meta.legacyGoal : null,
+            meta && meta.durableRawGoal !== undefined ? meta.durableRawGoal : finalText,
+          );
+        }
       } catch (error) {
-        _restoreQuestionAndPreserveDraft(m.id, finalText);
+        const meta = _takeInputRestoreMeta(m.id, finalText);
+        if (meta) _restoreFailedSubmission(m.id, meta.restoreText, meta.sentQuoteChips, meta.legacyGoal);
+        else _restoreQuestionAndPreserveDraft(m.id, finalText);
         _showGcEscapeNotice('无法核对工作流状态，补充内容已恢复到输入框：' + error.message, 'error');
       }
     }
@@ -7300,6 +7473,7 @@ if (typeof document !== 'undefined') (function () {
     // 主进程返回「谁即时收到了、谁要等下次运行」，这里如实说给用户听 ——
     // 待命者没收到不是失败，但真发不出去必须让用户看见。
     async function _sendUserSupplement(m, finalText, recipientSids) {
+      const meta = _takeInputRestoreMeta(m.id, finalText);
       let result = null;
       try {
         result = await ipcRenderer.invoke('groupchat:user-supplement', { meetingId: m.id, text: finalText, recipientSids });
@@ -7307,7 +7481,12 @@ if (typeof document !== 'undefined') (function () {
         console.error('[loop] supplement IPC failed:', e && e.message);
       }
       if (!result || !result.ok) {
-        const recovery = _restoreQuestionAndPreserveDraft(m.id, finalText);
+        const recovery = _restoreFailedSubmission(
+          m.id,
+          meta ? meta.restoreText : finalText,
+          meta ? meta.sentQuoteChips : null,
+          meta ? meta.legacyGoal : null,
+        );
         const tail = recovery.restored ? '；这句话已恢复到输入框' : '';
         _showGcEscapeNotice('这句话没能送出去：' + ((result && result.reason) || '未知') + tail, 'error');
         return;
@@ -7334,10 +7513,16 @@ if (typeof document !== 'undefined') (function () {
     }
 
     function _startLoopWithGoal(m, finalText) {
+      const meta = _takeInputRestoreMeta(m.id, finalText);
       const pendingLoopQuestion = _rememberPendingUserMessage(m, finalText);
       const restoreLoopStartFailure = (reason) => {
         _discardPendingUserMessage(m.id, { clientId: pendingLoopQuestion && pendingLoopQuestion.clientId });
-        const recovery = _restoreQuestionAndPreserveDraft(m.id, finalText);
+        const recovery = _restoreFailedSubmission(
+          m.id,
+          meta ? meta.restoreText : finalText,
+          meta ? meta.sentQuoteChips : null,
+          meta ? meta.legacyGoal : null,
+        );
         const recoveryText = recovery.mergedWithDraft
           ? '；失败问题与当前草稿均已保留在输入框'
           : recovery.restored ? '；问题已恢复到输入框' : '';
@@ -7487,6 +7672,11 @@ if (typeof document !== 'undefined') (function () {
       } catch (e) { console.warn('[meeting-room] append-user-turn failed:', e.message); }
       triggerGroupChat(current, {
         userInput: text,
+        ...(opts.mentionInput !== undefined ? { mentionInput: opts.mentionInput } : {}),
+        ...(opts.restoreInput !== undefined ? { restoreInput: opts.restoreInput } : {}),
+        ...(Array.isArray(opts.quoteChips) && opts.quoteChips.length ? { quoteChips: opts.quoteChips } : {}),
+        ...(opts.legacyGoal ? { legacyGoal: opts.legacyGoal } : {}),
+        ...(opts.authoritativeRecipients ? { authoritativeRecipients: true } : {}),
         pendingClientId: pendingUser && pendingUser.clientId,
         recipientSids: opts.recipientSids,
       });
@@ -7685,7 +7875,7 @@ if (typeof document !== 'undefined') (function () {
   // --- Expose global ---
 
   function focusSearchHit(hit = {}) {
-    const panel = document.getElementById('mr-gc-panel');
+    const panel = document.getElementById('mr-group-chat-panel') || document.getElementById('mr-gc-panel');
     if (!panel || panel.style.display === 'none') return false;
     const normalize = value => String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
     const fullNeedle = normalize(hit.text);
@@ -7700,6 +7890,7 @@ if (typeof document !== 'undefined') (function () {
       });
     if (!target) return false;
     target.classList.add('global-search-focus');
+    panel.querySelector('.mr-gc-messages')?._cardFollowController?.pause();
     target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     setTimeout(() => { if (target.isConnected) target.classList.remove('global-search-focus'); }, 1500);
     return true;

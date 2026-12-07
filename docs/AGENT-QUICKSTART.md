@@ -1,10 +1,10 @@
 # Agent 安装手册：替用户装好并交付可用的 AI Hub
 
-适用：Windows 10/11 x64。固定发布版：**v1.0.2**。先选择「直接使用」或「借鉴开发」，不要把装好文件当成账号已经可用。
+适用：Windows 10/11 x64。固定发布版：**v1.2.0**。先选择「直接使用」或「借鉴开发」，不要把装好文件当成账号已经可用。
 
 ## 可以直接交给 Agent 的任务
 
-> 请安装 https://github.com/TianLin0509/ai-hub 的 v1.0.2。读取 AGENTS.md 和 docs/AGENT-QUICKSTART.md，按便携安装路线执行，保留本机已有 Hub、CLI 和账号。默认复用现有 CLI；缺少时按我的账号选择 Claude 或 Codex，通过官方安装器补齐。完成下载校验、启动、官方登录状态检查和一条真实消息验收。需要本人授权时打开官方窗口让我完成，不索取密码、验证码或 token。把版本、安装目录、校验值、实际通过/失败项交付给我。公司网络不通时报告具体下载地址和错误，不绕过访问策略。
+> 请安装 https://github.com/TianLin0509/ai-hub 的 v1.2.0。读取 AGENTS.md 和 docs/AGENT-QUICKSTART.md，按便携安装路线执行，保留本机已有 Hub、CLI 和账号。默认复用现有 CLI；缺少时按我的账号选择 Claude 或 Codex，通过官方安装器补齐。完成下载校验、启动、官方登录状态检查和一条真实消息验收。需要本人授权时打开官方窗口让我完成，不索取密码、验证码或 token。把版本、安装目录、校验值、实际通过/失败项交付给我。公司网络不通时报告具体下载地址和错误，不绕过访问策略。
 
 ## 路线 A：直接使用（免 Node / Git / Python / 管理员权限）
 
@@ -12,8 +12,8 @@
 
 ```powershell
 $setup = Join-Path $env:TEMP ('ai-hub-install-' + [guid]::NewGuid() + '.ps1')
-Invoke-WebRequest -UseBasicParsing 'https://github.com/TianLin0509/ai-hub/releases/download/v1.0.2/install-release.ps1' -OutFile $setup
-powershell -NoProfile -ExecutionPolicy Bypass -File $setup -Version v1.0.2
+Invoke-WebRequest -UseBasicParsing 'https://github.com/TianLin0509/ai-hub/releases/download/v1.2.0/install-release.ps1' -OutFile $setup
+powershell -NoProfile -ExecutionPolicy Bypass -File $setup -Version v1.2.0
 ```
 
 已有 AI CLI 时到此不再安装其他工具。完全没有 CLI、希望使用 Codex 时，最后一行添加 `-Provider codex`；Claude 添加 `-Provider claude`。两者调用官方原生安装器，不依赖 Node。Gemini 需要另行具备 Node/npm，再使用 `-Provider gemini`。不自动升级已有 CLI、不自动选择较低模型。
@@ -29,19 +29,20 @@ Agent 无人值守安装文件时添加 `-NoLaunch -NoShortcut -ResultPath <绝�
 从同一个 Release 取得并通过公司批准渠道转入：
 
 - `install-release.ps1`
-- `AIHub-1.0.2-win-x64.zip`
+- `AIHub-1.2.0-win-x64.zip`
 - `SHA256SUMS.txt`
-- 可选：`AIHub-source-1.0.2.zip`，用于借鉴源码
+
+如需查看源码，可下载发布页附带的 Source code (zip)。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-release.ps1 -Version v1.0.2 -PackagePath .\AIHub-1.0.2-win-x64.zip -ChecksumPath .\SHA256SUMS.txt -NoLaunch -NoShortcut
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-release.ps1 -Version v1.2.0 -PackagePath .\AIHub-1.2.0-win-x64.zip -ChecksumPath .\SHA256SUMS.txt -NoLaunch -NoShortcut
 ```
 
 离线模式本身不联网；不要添加 `-Provider`，否则可能触发 CLI 联网安装。Hub 的模型服务仍需要公司批准的网络与用户自己的账号。SHA256 校验用于确认下载内容与 GitHub 发布清单一致，不替代企业代码签名或软件准入。
 
 ## 最小验收（逐项执行，不省略）
 
-1. 系统为 Windows x64；安装脚本退出 0；保存 `installation.json` 和可选 JSON 回执。核对 Release 的 `release-manifest.json` 中版本、sourceSha、资产摘要。
+1. 确认系统为 Windows x64，安装脚本退出码为 0，保存 `installation.json` 和可选 JSON 回执。在 Release 的 `latest.json` 中核对版本、源提交和安装包 SHA-256。较早版本的对应信息见 `release-manifest.json`。
 2. 启动回执里的 executable；首页应出现版本和 CLI 检测。没有 CLI 时给出「待安装」，不得说已经可以聊天。
 3. 首页 → 登录 / 检查账号 → 对应 CLI 检查登录。已有有效授权直接复用；没有授权则打开官方登录，用户自己完成，再检查。网页登录与 CLI 登录不同。
 4. 新建普通会话，选已安装/授权的 provider、用户允许的工作目录和账户实际有权访问的模型。发送「只回复安装验收通过，不修改文件」；看到实际回复和终态后才算在线验收。
@@ -54,7 +55,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-release.ps1 -Versi
 
 | 失败位置 | 下一步 |
 |---|---|
-| GitHub 下载失败 | 记录 URL、HTTP 状态；转用批准代理或上述离线四件套 |
+| GitHub 下载失败 | 记录 URL 和 HTTP 状态，转用批准代理或上述离线安装文件 |
 | SHA256 mismatch | 停止执行该包，从同一 Release 重新下载 ZIP 和清单，不绕过校验 |
 | Node / Python 缺失 | 便携 Hub 不需要 Node 或 Python，状态回报用系统自带的 PowerShell；源码开发或 Gemini CLI 才需要 Node |
 | Claude 会话起不来 | Claude Code 在 Windows 上需要 Git for Windows（Git Bash）；首页检测会给出提示 |
@@ -88,4 +89,4 @@ AI Hub 版本：（窗口标题或 installation.json 里的版本）
 
 ## 路线 C：借鉴或定制
 
-下载同版本源码 ZIP，或者 clone 后 checkout `v1.0.2`。先读 [ARCHITECTURE.md](ARCHITECTURE.md)，再按 [CUSTOMIZE.md](CUSTOMIZE.md) 的任务模板建立自己的分支或仓库。安装包的 `resources/guides` 内也包含说明，离线可以读。
+下载同版本源码 ZIP，或者 clone 后 checkout `v1.2.0`。先读 [ARCHITECTURE.md](ARCHITECTURE.md)，再按 [CUSTOMIZE.md](CUSTOMIZE.md) 的任务模板建立自己的分支或仓库。安装包的 `resources/guides` 内也包含说明，离线可以读。

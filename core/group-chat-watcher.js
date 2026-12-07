@@ -169,7 +169,8 @@ function probeStrongPtyWorkStart(sessionManager, sid, kind, probeState) {
   // Prefer bytes produced after this send. Ring truncation/reset falls back to
   // the available buffer rather than silently disabling the probe.
   const current = raw.length >= baselineLength ? raw.slice(baselineLength) : raw;
-  const clean = stripAnsi(current).replace(/\r/g, '\n');
+  // Claude 2.1.32x 底栏用跳列隔开单词（⏸ manual mode on），先还原成空格再剥控制码，底栏规则才认得出（2026-12-03）。
+  const clean = stripAnsi(current.replace(/\x1b\[(\d*)G/g, (_m, n) => (Number(n) > 1 ? ' ' : ''))).replace(/\r/g, '\n');
   const runtime = classifyTerminalRuntime(kind, clean.split(/\n/));
   probeState.lastRingRuntime = runtime;
   probeState.lastRingTail = clean.slice(-1200);
@@ -380,6 +381,42 @@ async function writeSubmitFallbackSignals(sessionManager, sid, kind, tries = 1, 
 // waitCliReady — 群聊发送 prompt 前的等待轮询。判定逻辑独立到
 //   core/group-chat-cli-ready-detector.js（marker + buffer 静默双门 + monotonic guard）。
 //   timeout 提到 60s 兜底（Claude Opus 1M 启动 + 配置加载在慢机可能 30s+）。
+// 负责人 #1367：Antigravity 终端刚启动（1 分钟内）的首条投递前，复用适配器的启动稳定判断——
+// 启动后约 5–10 秒会异步弹服务端公告横幅（esc to dismiss），弹出时清空输入框里已贴入的消息。
+// 横幅确认出现、且没有回合在跑时按 Esc；真机（#1384 bp-1）横幅刚画出时第一下 Esc 常被吞，1.5 秒后仍在屏才补第二下，最多 2 下。
+// 没有横幅则等到启动满 15 秒且画面 2 秒不变。每个终端只判一次，总上限 20 秒，到点照常发。
+const AGY_SETTLE_FRESH_MS = 60000, AGY_SETTLE_CAP_MS = 20000, AGY_SETTLE_POLL_MS = 250, AGY_BANNER_ESC_MAX = 2, AGY_BANNER_ESC_GAP_MS = 1500;
+async function settleAntigravityStartup(sid) {
+  const { sessionManager } = _deps;
+  const s = sessionManager?.sessions?.get?.(sid);
+  const pty = s?.pty;
+  const startedAt = Number(pty?.hubStartedAt) || 0;
+  if (!pty || pty.hubStartupSettled || !startedAt || Date.now() - startedAt > AGY_SETTLE_FRESH_MS) return null;
+  pty.hubStartupSettled = true;
+  const adapter = require('./channel/adapters/agy');
+  const screen = require('./channel/screen');
+  const read = () => screen.readPty(pty, { lastLines: adapter.screenLines || 40 });
+  const begin = Date.now();
+  let last = read(), changedAt = begin, escCount = 0, lastEscAt = 0, verdict = null;
+  while (Date.now() - begin < AGY_SETTLE_CAP_MS) {
+    try { await screen.flush(pty); } catch {}
+    const text = read();
+    if (text !== last) { last = text; changedAt = Date.now(); }
+    verdict = adapter.startupSettle(text, { sinceLaunchMs: Date.now() - startedAt, quietMs: Date.now() - changedAt, bannerDismissed: escCount > 0 });
+    if (verdict.state === 'done') break;
+    if (verdict.state === 'banner' && escCount < AGY_BANNER_ESC_MAX && (!escCount || Date.now() - lastEscAt >= AGY_BANNER_ESC_GAP_MS)
+        && sessionManager.getSession?.(sid)?.status !== 'running') {
+      escCount++; lastEscAt = Date.now();
+      try { sessionManager.writeToSession(sid, '\x1b'); } catch {}
+    }
+    await new Promise(r => setTimeout(r, AGY_SETTLE_POLL_MS));
+  }
+  const result = { settled: verdict?.state === 'done', why: verdict?.why || verdict?.state || null, esc: escCount, ms: Date.now() - begin };
+  if (!result.settled) console.warn(`[group-chat] gemini(${sid.slice(0, 8)}) startup not settled in ${AGY_SETTLE_CAP_MS}ms; sending anyway`, result);
+  else console.log(`[group-chat] gemini(${sid.slice(0, 8)}) startup settled`, JSON.stringify(result));
+  return result;
+}
+
 async function waitCliReady(sid, kind, maxMs = 60000) {
   const { sessionManager, cliReadyDetector } = _deps;
   const native = (sessionManager.getNativeSession?.(sid) || sessionManager.getNativeCodex?.(sid));
@@ -446,7 +483,29 @@ async function runExclusive(sid, fn, options = {}) {
     });
   } finally { release?.(receipt); }
 }
+// 控制器投递时会带上 CHANNEL_ROUTED 回到这里，走下面原有的闭环发送。
+const { CHANNEL_ROUTED } = require('./session-channel-host');
 async function sendToPty(sid, prompt, kind, options = {}) {
+  const manager = _deps?.sessionManager;
+  // W-A：破坏性 / 换线程斜杠命令（/logout /exit /resume、Codex 与 Antigravity 的 /new /fork /clear）在进控制器、待发箱之前拦下。
+  // 群聊、自动投递和 session:send-prompt 的终端发送都经这里，是进待发箱前的公共提交点（审查第 6 轮 P1-4）。控制器回投的不再判。
+  if (!options[CHANNEL_ROUTED] && typeof prompt === 'string') {
+    const source = ['user', 'group', 'auto'].includes(options.channelSource) ? options.channelSource : 'group';
+    const blocked = require('./slash-command-route').blockedForSession(manager?.getSession?.(sid), prompt, { source });
+    if (blocked) return { ok: false, notSent: true, blocked: true, sendStatus: 'rejected', error: 'slash-blocked', message: blocked };
+  }
+  if (!options[CHANNEL_ROUTED] && !options[exclusiveSubmission] && manager?.isChannelManaged?.(sid)) {
+    const source = ['user', 'group', 'auto'].includes(options.channelSource) ? options.channelSource : 'group';
+    const queued = await manager.getChannelController().submit(sid, prompt, source, options,
+      (text, opts) => sendToPty(sid, text, kind, { ...opts, [CHANNEL_ROUTED]: true }));
+    // 进程内的自动投递方（助理、公司回执、续跑…）只认「送没送到」：交接期间排进待发箱的，
+    // 在这里等它真正发出（交接总时限内），拿到真实回执再交回去；等不到就原样返回 queued，由调用方按未确认处理。
+    const waitMs = Number(options.awaitChannelMs) || 0;
+    if (waitMs > 0 && require('./channel-collab').isChannelQueued(queued)) {
+      return require('./channel-collab').waitQueuedDelivery(manager, sid, queued, { timeoutMs: waitMs });
+    }
+    return queued;
+  }
   const exclusive = options[exclusiveSubmission];
   if (exclusive) {
     if (!exclusive.active || exclusive.sid !== sid) throw new Error('独占提交已结束');
@@ -526,7 +585,10 @@ async function sendToPtyImpl(sid, prompt, kind, options = {}) {
       || require('./deepseek-claude-profile').isDeepSeekClaudeKind(sessionManager.getSession?.(sid)?.kind))) {
     await sessionManager.tokenPlanFallback.beforeSend(sid);
   }
-  const native = (sessionManager.getNativeSession?.(sid) || sessionManager.getNativeCodex?.(sid));
+  // W-B（agy #1880 P1-1）：Codex 热附着时，真实终端视图里发的 / 代输入（openTerminalAndType）打进挂着的 TUI（attachedPty），
+  // 走下面的终端提交闭环（writeToSession 在挂接时写 attachedPty、屏幕缓冲读它的输出）；卡片发的照旧走 app-server。
+  const attachedTerminal = options.viewOrigin === 'terminal' && !!sessionManager.sessions?.get?.(sid)?.attachedPty;
+  const native = attachedTerminal ? null : (sessionManager.getNativeSession?.(sid) || sessionManager.getNativeCodex?.(sid));
   if (native) return native.send(prompt, {
     ...options, clientSubmissionId:options.clientSubmissionId || options.submissionReceipt?.clientSubmissionId,
   });
@@ -544,7 +606,7 @@ async function sendToPtyImpl(sid, prompt, kind, options = {}) {
     finally { screen?.dispose(); }
   }
   // 原生 Codex 断了连接时不能退回 PTY 粘贴；PTY Codex 正常走下面的提交闭环。
-  if (session && session.runtimeBackend === 'codex-app-server') {
+  if (session && session.runtimeBackend === 'codex-app-server' && !attachedTerminal) {
     throw new Error('Codex 原生连接不可用，消息未发送');
   }
   const nativeClaude = sessionManager.getNativeClaude?.(sid);
@@ -619,11 +681,17 @@ async function sendToPtyImpl(sid, prompt, kind, options = {}) {
       console.warn(`[group-chat] cli not ready for ${kind}(${sid.slice(0, 8)}) after 60s; bufLen=${buf.length}; tail=${JSON.stringify(buf.slice(-160))}`);
       // 现场落盘：负责人收到的失败提示里带上终端最后一屏的路径，不用再猜它卡在哪（2026-11-23）。
       const screenFile = require('./cli-start-timeout-dump').dumpStartTimeout({ dataDir: _deps.hubDataDir, sid, kind, buf, waitedMs: 60000 });
+      // 冷启动就退回了宿主 Shell：报 cli-exited，组队据此当场重启，不按「启动未完成」空等退避（W5）。
+      if (require('./ai-kinds').isAiKind(String(kind).replace(/-resume$/, '')) && detectHostShellTakeover(buf)) {
+        return { ok: false, notSent: true, sendStatus: 'rejected', code: 'cli-exited', error: 'cli-exited', screenFile,
+          message: 'CLI 已退出到系统终端，消息未发送；请先重启会话' + (screenFile ? '。终端最后一屏：' + screenFile : '') };
+      }
       return {ok:false,notSent:true,sendStatus:'rejected',error:'cli-not-ready',screenFile,
         message:'助理启动尚未完成，本条消息未发送；稍后再发送即可。' + (screenFile ? `终端最后一屏：${screenFile}` : '')};
     }
     sessionManager.setGroupChatReady(sid, true);
   }
+  if (isAntigravityKind(kind)) await settleAntigravityStartup(sid);
   { const blocked = writeGate(options); if (blocked) return blocked; }
 
   // The TUI can exit after readiness was cached (for example a failed resume).
@@ -733,8 +801,11 @@ async function sendToPtyImpl(sid, prompt, kind, options = {}) {
     }
     if (!usedCodexEditorInput) await writeBracketedPaste(sessionManager, sid, prompt, {
       inlinePieces: isClaudeFamily(kind), // 不让 Claude 把整段标成 <pasted_content>（见 pty-prompt-submit）
-      chunkSize: Number(_deps && _deps.bracketedPasteChunkSize) || undefined,
-      gapMs: Number(_deps && _deps.bracketedPasteChunkGapMs) || undefined,
+      crNewlines: isAntigravityKind(kind), // OpenConsole 1.25 + Kitty 模式下 \n 会变成 \x1b[13;5u
+      // agy（ultraviolet）高负载下单次写入 >4096 UTF-8 字节会回绕覆盖开头的 \x1b[200~，导致后续 \r 被当回车拆分提交；
+      // 512 字符（中文 ≤1.5 KB）分片留足余量，短消息仍一次写完。
+      chunkSize: Number(_deps && _deps.bracketedPasteChunkSize) || (isAntigravityKind(kind) ? 512 : undefined),
+      gapMs: Number(_deps && _deps.bracketedPasteChunkGapMs) || (isAntigravityKind(kind) ? 25 : undefined),
     });
     const codexPasteFlushed = usedCodexEditorInput || require('./codex-pty-input').flushCodexPasteInput(sessionManager,sid,kind,prompt);
     noteSubmittedPrompt(sid, kind, prompt); // codex 记录原始 prompt 供 transcript 提交校验（claude no-op）
@@ -1109,7 +1180,7 @@ function extractStreamingText(sid, _kind) {
   const nativeClaude = _deps.sessionManager?.getNativeClaude?.(sid);
   if (nativeClaude) {
     const record = nativeClaude.active;
-    const answer = record && nativeClaude.transcript().find(item => item.id === record.userMessageId + ':assistant');
+    const answer = record && (typeof nativeClaude.turnsFor === 'function' ? nativeClaude.turnsFor(record.userMessageId) : nativeClaude.transcript()).find(item => item.id === record.userMessageId + ':assistant');
     const text = answer?.text || '';
     return { source: 'claude-stream-json', text, blocks: text ? [{ type: 'text', text }] : [] };
   }
@@ -1258,7 +1329,12 @@ async function resendCurrentPrompt({ sid, kind, prompt, promptHeader, timing, al
       //   150ms + \r"，正是本次要修掉的那套开环时序。补发是这个 bug 的**恢复路径**，
       //   它自己再踩一次同一个坑就毫无意义，所以改走与主路径同一套分块 + 自适应 settle。
       const baselineMarker = snapshotPasteMarker(sessionManager, sid);
-      await writeBracketedPaste(sessionManager, sid, prompt, { inlinePieces: isClaudeFamily(kind) });
+      await writeBracketedPaste(sessionManager, sid, prompt, {
+        inlinePieces: isClaudeFamily(kind),
+        crNewlines: isAntigravityKind(kind),
+        chunkSize: isAntigravityKind(kind) ? 512 : undefined,
+        gapMs: isAntigravityKind(kind) ? 25 : undefined,
+      });
       require('./codex-pty-input').flushCodexPasteInput(sessionManager,sid,kind,prompt);
       noteSubmittedPrompt(sid, kind, prompt);
       await waitForPasteSettled({
@@ -1300,6 +1376,7 @@ module.exports = {
   drainSubmission: sid => promptSubmissionQueues.get(sid)?.catch(() => {}) || Promise.resolve(),
   init,
   waitCliReady,
+  settleAntigravityStartup,
   sendToPty,
   extractStreamingText,
   cleanBufLen,

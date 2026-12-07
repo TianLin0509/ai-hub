@@ -18,6 +18,7 @@ function applyCardDisplaySettings(document, config = {}) {
     root.style.setProperty('--card-content-font-size', `${normalized.cardFontSize}px`);
     root.style.setProperty('--card-content-font-family', CARD_FONT_STACKS[normalized.cardFontFamily]);
   }
+  if (root && root.dataset) root.dataset.cardOpenAt = normalized.cardOpenAt;
   return normalized;
 }
 

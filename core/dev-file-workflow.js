@@ -66,7 +66,7 @@ function appendProjectPrep(text) {
   if (base.includes(PROJECT_PREP_PROMPT)) return base;
   return base ? `${base}\n\n${PROJECT_PREP_PROMPT}` : PROJECT_PREP_PROMPT;
 }
-const enabled = m => !!(m?.groupChat && m.serialWorkflow?.fileFlowVersion === VERSION);
+const enabled = m => !!(m?.groupChat && m.serialWorkflow?.enabled !== false && m.serialWorkflow?.fileFlowVersion === VERSION);
 function directory(dataDir, id) {
   if (!/^[a-zA-Z0-9_-]{1,255}$/.test(String(id || ''))) throw new Error('无效的群聊任务目录');
   return path.join(dataDir, 'task-docs', id);

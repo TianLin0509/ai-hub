@@ -47,6 +47,8 @@ function setBehindCardsPaused(terminal, paused, { refresh = true, env = process.
   // 暂停期间的输出只更新了内容，这里整屏补画；隐藏期间记下的选区由 xterm-hidden-render-guard 一起补上。
   const pending = rs.__hubHiddenGuard && rs.__hubHiddenGuard.pending;
   if (pending) { rs.__hubHiddenGuard.pending = null; rs.__hubHiddenGuard.replayed++; rs.handleSelectionChanged(...pending); }
+  // 压在卡片后面时攒下的滚动区同步（xterm-hidden-render-guard 的 Viewport 守卫）一起补上，切回终端时滚动条和位置是新的。
+  try { require('./xterm-hidden-render-guard.js').flushHiddenViewport(terminal); } catch {}
   if (refresh) { try { terminal.refresh(0, Math.max(0, terminal.rows - 1)); } catch {} }
   return true;
 }

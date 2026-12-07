@@ -9,8 +9,13 @@ const { openSessionScreen } = require('../../core/codeagent-model-picker');
 
 const isCodexKind = kind => /^codex(?:-resume)?$/.test(kind || '');
 const isDshKind = kind => /^deepseek-acp(?:-resume)?$/.test(kind || '');
+// 结构化 Claude 的「问一下」驱动由 Claude 适配器提供（一次性分叉进程，不碰主会话 transcript）；
+// 约定导出 askClaudeStructuredSide({ session, question, now }) -> { answer, truncated }。
+function loadClaudeStructuredDriver() {
+  try { return require('../../core/btw-claude-structured').askClaudeStructuredSide || null; } catch { return null; }
+}
 
-function btwSupport(session, entry) {
+function btwSupport(session, entry, { claudeStructured = null } = {}) {
   if (!session) return { supported: false, reason: '请先打开一个 Claude、Codex 或 DSH 会话' };
   // DSH：Hub 的观察插件在 DSH 进程里调它自带的 /btw 旁问（core/dsh-cli-observer.mjs），不碰输入框。
   if (isDshKind(session.kind)) {
@@ -19,11 +24,19 @@ function btwSupport(session, entry) {
     return { supported: true, reason: '', engine: 'dsh' };
   }
   if (isCodexKind(session.kind)) {
-    if (session.runtimeBackend || session.agentRuntime !== 'pty') return { supported: false, reason: '此 Codex 会话使用原生后端，问一下目前只支持 Codex 终端会话', engine: 'codex' };
+    if (session.runtimeBackend && session.runtimeBackend !== 'codex-app-server') return { supported: false, reason: '此 Codex 会话的后端不支持问一下', engine: 'codex' };
+    if (!session.runtimeBackend && session.agentRuntime !== 'pty') return { supported: false, reason: '此 Codex 会话使用原生后端，问一下目前只支持 Codex 终端会话', engine: 'codex' };
     if (!session.codexSid) return { supported: false, reason: 'Codex 还没有原生会话记录，请等首轮回答开始后再问', engine: 'codex' };
     return { supported: true, reason: '', engine: 'codex' };
   }
+  // Antigravity 终端版同样没有 /btw，不能许诺「终端里可用」（P1-7）。
+  if (/^gemini(?:-resume)?$/.test(session.kind || '')) return { supported: false, reason: 'Antigravity 暂不支持旁问（/btw）' };
   if (!/^claude(?:-resume)?$/.test(session.kind || '')) return { supported: false, reason: '问一下支持 Claude、Codex 和 DSH 终端会话' };
+  if (session.runtimeBackend === 'claude-stream-json') {
+    if (typeof claudeStructured !== 'function') return { supported: false, reason: '结构化 Claude 的问一下还没接上，终端里可用', engine: 'claude-structured' };
+    if (!session.ccSessionId) return { supported: false, reason: 'Claude 还没有原生会话记录，请等首轮回答开始后再问', engine: 'claude-structured' };
+    return { supported: true, reason: '', engine: 'claude-structured' };
+  }
   if (session.runtimeBackend || session.agentRuntime !== 'pty') return { supported: false, reason: '此会话使用原生 stream-json，问一下需要 Claude PTY 终端' };
   if (entry && (!entry.pty || entry.confirmedExit)) return { supported: false, reason: 'Claude 终端已退出，请先恢复会话' };
   return { supported: true, reason: '', engine: 'claude' };
@@ -31,7 +44,7 @@ function btwSupport(session, entry) {
 
 function createBtwAskService({ sessionManager, getHubDataDir, sendToRenderer = () => {},
   watcher = require('../../core/group-chat-watcher'), openScreen = openSessionScreen,
-  driver = askBtw, codexDriver = askCodexSide, now = Date.now, logger = console }) {
+  driver = askBtw, codexDriver = askCodexSide, claudeStructuredDriver = loadClaudeStructuredDriver(), now = Date.now, logger = console }) {
   const cache = new Map(), jobs = new Set(), codexLanes = new Map();
   const root = path.join(getHubDataDir(), 'btw-ask');
   const filename = sid => {
@@ -53,7 +66,7 @@ function createBtwAskService({ sessionManager, getHubDataDir, sendToRenderer = (
   }
   function support(sid) {
     const session = sessionManager.getSession(sid), entry = sessionManager.sessions?.get(sid);
-    const result = btwSupport(session, entry);
+    const result = btwSupport(session, entry, { claudeStructured: claudeStructuredDriver });
     if (result.supported && result.engine === 'claude' && !entry?.pty) return { supported: false, reason: 'Claude 终端尚未就绪，请先恢复会话' };
     return result;
   }
@@ -81,6 +94,7 @@ function createBtwAskService({ sessionManager, getHubDataDir, sendToRenderer = (
     publish(sid);
     if (capability.engine === 'codex') return askInLane(sid, item, () => codexDriver({ session: sessionManager.getSession(sid), question: item.q, now, applyNetwork: applyCodexSideNetwork,
       historyTmpRoots: [path.join(getHubDataDir(), 'tmp')] }));
+    if (capability.engine === 'claude-structured') return askInLane(sid, item, () => claudeStructuredDriver({ session: sessionManager.getSession(sid), question: item.q, now }));
     if (capability.engine === 'dsh') return askInLane(sid, item, async () => ({ ...await sessionManager.sessions.get(sid).pty.askSide(item.q), truncated: false }));
     const job = watcher.runExclusive(sid, async submit => {
       let screen, entry, originalPty, started = now();

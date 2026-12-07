@@ -1,0 +1,126 @@
+/*
+   不新增浮层横幅：① 状态行文字 ② 后台按钮小圆点 ③ 对话流里的决策卡。 */
+
+/* ① 状态行：90 秒无输出、交接失败、等你确认时整行琥珀色；交接中用品牌色。 */
+.composer[data-channel-tone='warn'] .composer-status-text { color: var(--status-warning); }
+.composer[data-channel-tone='warn'] .composer-status-dot { background: var(--status-warning); box-shadow: none; }
+.composer[data-channel-tone='busy'] .composer-status-text { color: var(--brand-text); }
+.composer-status-action[data-action-kind='channel-open-backstage'] {
+  margin-left: 0;
+  color: var(--status-warning);
+}
+.composer-status-action[data-action-kind='channel-open-backstage']::before { content: '· '; color: var(--fg-muted); }
+.composer-status-action[data-action-kind='channel-open-backstage']:hover { text-decoration: underline; text-underline-offset: 2px; }
+
+/* ② 后台按钮小圆点：有新输出或已进入后台即消失。 */
+.backstage-toggle.has-channel-dot { position: relative; }
+.backstage-toggle.has-channel-dot::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-warning, #d08a1e);
+  box-shadow: 0 0 0 2px var(--bg-surface, #fff);
+}
+
+/* ③ 对话流里的决策卡：跟在最后一张卡片下面，处理后变灰并留一行记录。 */
+.channel-decisions { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 12px 52px; max-width: 760px; }
+.channel-decision {
+  border: 1px solid rgba(var(--rgb-brand, 52, 120, 246), .28);
+  background: rgba(var(--rgb-brand, 52, 120, 246), .05);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--fg-default);
+}
+.channel-decision-title { font-weight: 700; margin-bottom: 3px; color: var(--fg-strong, inherit); }
+.channel-decision-desc { color: var(--fg-muted); font-size: 12.5px; white-space: pre-line; }
+.channel-decision-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.channel-decision-actions button {
+  border: 1px solid var(--border-mid);
+  background: var(--bg-surface, #fff);
+  color: var(--fg-default);
+  border-radius: 6px;
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.channel-decision-actions button.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink, #fff); }
+.channel-decision-actions button:disabled { opacity: .55; cursor: default; }
+.channel-decision-done { margin-top: 6px; color: var(--fg-muted); font-size: 12.5px; }
+.channel-decision.done { opacity: .62; }
+
+/* 后台视图顶部的「在终端里接管 / 回到卡片」：跟随主题的品牌色描边按钮，浅色与深色后台都清楚。 */
+:root .codex-backstage .cb-toolbar .cb-takeover {
+  border: 1px solid var(--brand, #3478f6);
+  color: var(--brand-text, #3478f6);
+  background: transparent;
+  font-weight: 600;
+}
+:root .codex-backstage .cb-toolbar .cb-takeover:hover { background: rgba(var(--rgb-brand, 52, 120, 246), .10); color: var(--brand-hover, #2563d8); }
+:root .codex-backstage .cb-toolbar .cb-takeover[hidden] { display: none; }
+
+/* 接管中：顶部只留一行紧凑状态 + 「交回结构化」。 */
+.codex-backstage[data-channel='pty'] .cb-toolbar :is(.cb-heading, .cb-tabs, .cb-appearance, .cb-font-size, .cb-compat, .cb-export) { display: none !important; }
+.codex-backstage[data-channel='pty'] .cb-toolbar { min-height: 34px; padding-top: 3px; padding-bottom: 3px; }
+.codex-backstage[data-channel='pty'] .cb-takeover { margin-left: auto; }
+.codex-backstage .cb-channel-label { font-size: 12px; color: var(--fg-default, #cbd5db); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.codex-backstage .cb-channel-label[hidden], .codex-backstage .cb-tabs button[hidden] { display: none; }
+
+/* #1151：三家各带旁注后一行放不下——标题与说明一行，三个勾一行。 */
+.config-structured-primary { align-items: center; cursor: default; flex-wrap: wrap; row-gap: 4px; }
+.config-structured-primary > span:first-child { flex: 1 1 100%; display: flex !important; align-items: baseline; gap: 8px; }
+.config-structured-kinds label .config-structured-note { margin-left: 2px; font-size: 11px; line-height: 1; color: var(--fg-muted); }
+.config-structured-kinds label.is-unavailable { opacity: .55; cursor: not-allowed; }
+.config-structured-kinds { display: flex !important; gap: 14px; flex: 0 0 auto; white-space: nowrap; }
+.config-structured-kinds label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-size: 12.5px; }
+.config-structured-kinds input { width: auto; margin: 0; accent-color: #3fb950; }
+
+/* 状态行第二个动作（延后期间的「取消」）紧跟在主动作后面。 */
+.composer-status-action.composer-status-action-secondary { margin-left: 10px; color: var(--fg-muted); }
+.composer-status-action.composer-status-action-secondary[hidden] { display: none; }
+/* K6 常驻「用终端打开」：靠右、灰色小字，不抢眼。 */
+.composer-status-action.composer-status-action-secondary.composer-status-action-quiet { margin-left: auto; font-size: 11px; color: var(--fg-muted); opacity: .75; font-weight: 400; }
+.composer-status-action.composer-status-action-secondary.composer-status-action-quiet:hover { opacity: 1; text-decoration: underline; }
+
+.backstage-more-dots { display: none; font-size: 15px; line-height: 1; letter-spacing: 0; }
+#backstage-control[data-real-terminal='1'] #btn-backstage-menu > svg { display: none; }
+#backstage-control[data-real-terminal='1'] #btn-backstage-menu .backstage-more-dots { display: inline; }
+.composer-session-actions #backstage-control[data-real-terminal='1'] #btn-backstage-menu { display: inline-flex !important; width: 24px; height: 24px; margin-left: 2px; border-radius: 6px; color: var(--fg-muted); }
+.composer-session-actions #backstage-control[data-real-terminal='1'] #btn-backstage-menu:hover { color: var(--fg-default); background: var(--bg-tertiary); }
+.backstage-menu [data-backstage-action] small { white-space: normal; }
+
+/* U1 底线 4：用户气泡的回执改成时间旁一个小标——正常 ✓，悬停看原回执；异常给短字。 */
+.turn-head .turn-prompt-receipt { margin: 0 0 0 2px; font-size: 11px; line-height: 1; color: var(--status-success, #2f9e62); cursor: default; white-space: nowrap; }
+.msg-overlay .turn-card .turn-head .turn-prompt-receipt[data-tone] { margin-top: 0; font-size: 11px; }
+.turn-head .turn-prompt-receipt[data-tone='warn'] { color: var(--status-warning, #b7791f); }
+.turn-head .turn-prompt-receipt[data-tone='error'] { color: var(--status-error, #d0453a); }
+.turn-head .turn-prompt-receipt:is([data-tone='pending'], [data-tone='muted']) { color: var(--fg-muted); }
+
+/* U1 × u-02（负责人 #1379，mock A）：结构化 Claude 回合进行中，状态行 = 状态点 + 当前动作 · 计时，右侧上下文小条。 */
+.composer[data-live-tone='wait'] .composer-status-dot { background: var(--status-warning); box-shadow: none; }
+.composer[data-live-tone='wait'] .composer-status-text { color: var(--status-warning); }
+.composer-live-ctx { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--fg-muted); white-space: nowrap; flex: none; }
+.composer-live-ctx[hidden] { display: none; }
+.composer-live-ctx-meter { width: 46px; height: 4px; border-radius: 2px; background: var(--bg-tertiary, rgba(127, 127, 127, .18)); overflow: hidden; }
+.composer-live-ctx-meter > i { display: block; height: 100%; width: 0; background: var(--brand, #3478f6); border-radius: 2px; transition: width .3s ease; }
+.composer-live-ctx[data-level='mid'] .composer-live-ctx-meter > i { background: var(--status-warning, #b7791f); }
+.composer-live-ctx[data-level='high'] .composer-live-ctx-meter > i { background: var(--status-danger, #d0453a); }
+
+/* W-B：排队气泡上的「撤回」「打断并立即发送」——与气泡旁的小标签同一视觉层级，轻量文字按钮 */
+.channel-queued-action {
+  flex: none; margin-left: 6px; padding: 0 6px; font-size: 10px; line-height: 15px;
+  border: 1px solid var(--border-color, rgba(127, 127, 127, .3)); border-radius: 999px;
+  background: transparent; color: var(--text-secondary, #5f6b7a); cursor: pointer;
+}
+.channel-queued-action:hover:not(:disabled) { color: var(--brand, #3478f6); border-color: var(--brand, #3478f6); }
+.channel-queued-action:disabled { opacity: .5; cursor: default; }
+.channel-queued-action.channel-queued-now { color: var(--brand, #3478f6); }
+/* 2026-12-05：决策卡右上角 ×（只隐藏本窗口里的这张卡） */
+.channel-decision { position: relative; }
+.channel-decision-close { position: absolute; top: 4px; right: 6px; }

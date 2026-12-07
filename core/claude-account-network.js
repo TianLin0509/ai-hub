@@ -71,7 +71,25 @@ function pinSettingsEgress(home, strictEnv) {
 // sharedEnv: the shared accounts' own proxy settings. A shared account dir that
 // ever points at a dedicated route is put back, so no account can hop between
 // the proxy IPs in either direction.
-function pinDedicatedAccountDirs({ profiles, runtimeRoot, sharedEnv = null, onDrift = () => {} }) {
+// 已核对过、之后没再变动的运行目录（目录 → 线路配置|标记时间|settings 时间）。
+const VERIFIED_DIRS = new Map();
+// 2026-12-03 轻量化：运行目录 1,400 多个且只增不减，每分钟 readdir 全部再各 stat 两个文件。会话启动前
+// session-manager 会把该会话的运行目录重新固定到对应出口（pinSettingsEgress / alignRuntimeEgress），
+// 关着的旧会话目录没有进程在用，不必每分钟核对。巡检只看在跑会话和近 RECENT_DAYS 天内活动过的会话（7 天在生产仍有 609 个，故取 1 天）。
+const RECENT_DAYS = 1;
+function recentRuntimeHomes({ live = [], persisted = [], now = Date.now(), days = RECENT_DAYS } = {}) {
+  const cutoff = now - days * 86400000, homes = new Set();
+  // updatedAt / savedAt 在每次保存会话表时整体刷新（12-03 生产实测 1,382 个全在 7 天内），不代表用过，不算。
+  const lastActive = s => Math.max(...['lastMessageTime', 'lastCompletedAt', 'lastRunStartedAt', 'suspendedAt']
+    .map(key => Number(s?.[key]) || 0));
+  for (const s of live) if (s?.claudeRuntimeHome) homes.add(path.resolve(s.claudeRuntimeHome));
+  for (const s of persisted) if (s?.claudeRuntimeHome && lastActive(s) >= cutoff) homes.add(path.resolve(s.claudeRuntimeHome));
+  return [...homes];
+}
+// homes：只核对这些运行目录（由会话名单得出）；不给时退回整目录扫描（兼容旧调用与测试）。
+function pinDedicatedAccountDirs({ profiles, runtimeRoot, homes = null, sharedEnv = null, onDrift: reportDrift = () => {} }) {
+  let driftErrors = 0;
+  const onDrift = event => { if (event?.error) driftErrors++; return reportDrift(event); };
   const owners = new Map(), sharedIds = new Set(), sharedHomes = [];
   for (const profile of profiles) {
     let strictEnv;
@@ -88,10 +106,21 @@ function pinDedicatedAccountDirs({ profiles, runtimeRoot, sharedEnv = null, onDr
   }
   for (const [id, home] of sharedHomes) if (id !== 'default') restoreShared(id, home);
   if ((owners.size || sharedIds.size) && runtimeRoot && fs.existsSync(runtimeRoot)) {
-    for (const name of fs.readdirSync(runtimeRoot)) {
-      const home = path.join(runtimeRoot, name);
+    // 2026-12-02：运行目录攒到 1300 多个，每 60 秒在主线程逐个读标记和 settings.json 要 0.3–3 秒。
+    // 标记和 settings.json 的修改时间、以及这一轮的线路配置都没变的目录，上一轮已核对过，跳过；任何一项变了照旧逐个核对。
+    const routeKey = JSON.stringify([[...owners].map(([id, env]) => [id, env.HTTPS_PROXY]), [...sharedIds], sharedProxyEnv || null]);
+    const mtime = file => { try { return fs.statSync(file).mtimeMs; } catch { return -1; } };
+    const rootKey = path.resolve(runtimeRoot).toLowerCase() + path.sep;
+    const targets = homes ? [...homes].map(home => path.resolve(home)).filter(home => home.toLowerCase().startsWith(rootKey))
+      : fs.readdirSync(runtimeRoot).map(name => path.join(runtimeRoot, name));
+    if (homes) { const keep = new Set(targets); for (const home of VERIFIED_DIRS.keys()) if (!keep.has(home)) VERIFIED_DIRS.delete(home); }
+    for (const home of targets) {
+      const markerFile = path.join(home, '.hub-account.json'), settingsFile = path.join(home, 'settings.json');
+      const seenKey = `${routeKey}|${mtime(markerFile)}|${mtime(settingsFile)}`;
+      if (VERIFIED_DIRS.get(home) === seenKey) continue;
       let marker;
-      try { marker = JSON.parse(fs.readFileSync(path.join(home, '.hub-account.json'), 'utf8')); } catch { continue; }
+      try { marker = JSON.parse(fs.readFileSync(markerFile, 'utf8')); } catch { continue; }
+      const errorsBefore = driftErrors;
       // The route follows the account currently logged in. Since 2026-10-29 a
       // session can switch across exits, so its original (context) account no
       // longer says which exit it uses; it is only a fallback for old markers.
@@ -99,6 +128,9 @@ function pinDedicatedAccountDirs({ profiles, runtimeRoot, sharedEnv = null, onDr
         : owners.has(marker.contextProfile) ? marker.contextProfile : null;
       if (id) pinOne(id, home, owners.get(id));
       else if (sharedIds.has(marker.profile)) restoreShared(marker.profile, home);
+      // 核对通过（没报错）才记下；改写过 settings.json 的按改写后的时间记。
+      if (driftErrors === errorsBefore) VERIFIED_DIRS.set(home, `${routeKey}|${mtime(markerFile)}|${mtime(settingsFile)}`);
+      else VERIFIED_DIRS.delete(home);
     }
   }
   function pinOne(id, home, strictEnv) {
@@ -302,4 +334,4 @@ function createAccountFetch({ legacyFetch, sharedProxy = () => null }) {
   };
 }
 
-module.exports = { policy, environment, sameRoute, assertSameRoute, restoreSharedSettings, alignRuntimeEgress, verifyRoute, requestViaProxy, createAccountFetch, sharedRouteProxy, childShellScript, prepareChildShellEnv, pinSettingsEgress, pinDedicatedAccountDirs, checkDedicatedEgress, checkSharedEgress, PROXY_KEYS };
+module.exports = { policy, environment, sameRoute, assertSameRoute, restoreSharedSettings, alignRuntimeEgress, verifyRoute, requestViaProxy, createAccountFetch, sharedRouteProxy, childShellScript, prepareChildShellEnv, pinSettingsEgress, pinDedicatedAccountDirs, recentRuntimeHomes, checkDedicatedEgress, checkSharedEgress, PROXY_KEYS };

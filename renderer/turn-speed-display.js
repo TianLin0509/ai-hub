@@ -12,8 +12,12 @@ function durationText(ms) {
 const methods = { 'per-call': '逐次调用计时', 'api-duration': '按 CLI 记录的接口耗时', 'minus-tools': '整轮扣除工具执行时间' };
 // Generation is the model's own speed; the whole-turn rate also spreads tool
 // execution and waiting over the output. Both are shown when both are known.
+// 样本太少不显示（2026-12-03 走查第 7 条）：回答只有几个 token（如只答「7」）时，速度 = 几个 token ÷ 整轮时长，
+// 会出现「≈0.5 tok/s」这类没有意义、还像出了故障的数字。输出不足 MIN_SPEED_TOKENS 个 token 的回合不报速度。
+const MIN_SPEED_TOKENS = 20;
 function speedDisplay(metric) {
   if (!metric || !Number.isFinite(metric.tokensPerSecond) || metric.tokensPerSecond <= 0) return null;
+  if (Number.isFinite(metric.outputTokens) && metric.outputTokens < MIN_SPEED_TOKENS) return null;
   const mode = labels[metric.speedTier];
   const whole = rateText(metric.tokensPerSecond);
   const generation = metric.generation && Number.isFinite(metric.generation.tokensPerSecond)
@@ -62,4 +66,4 @@ function createTurnSpeedDisplay(document, getSession, getFocusedId) {
   return { paint, observe };
 }
 
-module.exports = { speedDisplay, createTurnSpeedDisplay };
+module.exports = { speedDisplay, createTurnSpeedDisplay, MIN_SPEED_TOKENS };

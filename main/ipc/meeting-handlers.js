@@ -20,8 +20,14 @@ function reindexParticipantsAfterRemoval(participants, removedIndex) {
 }
 
 function reindexSerialWorkflowAfterRemoval(serialWorkflow, removedIndex, stableRemovedMemberId = null) {
-  if (!serialWorkflow || typeof serialWorkflow !== 'object' || !Array.isArray(serialWorkflow.steps)) {
+  if (!serialWorkflow || typeof serialWorkflow !== 'object') {
     return serialWorkflow || null;
+  }
+  const hasSteps = Array.isArray(serialWorkflow.steps);
+  const hasDeliveryStages = Array.isArray(serialWorkflow.deliveryStages);
+  const hasFileStages = Array.isArray(serialWorkflow.fileStages);
+  if (!hasSteps && !hasDeliveryStages && !hasFileStages) {
+    return serialWorkflow;
   }
   const removedMemberId = stableRemovedMemberId || ('m' + (removedIndex + 1));
   const remapMemberId = (memberId) => {
@@ -32,14 +38,15 @@ function reindexSerialWorkflowAfterRemoval(serialWorkflow, removedIndex, stableR
     if (memberId === removedMemberId) return null;
     return oneBased > removedIndex + 1 ? 'm' + (oneBased - 1) : memberId;
   };
-  const mappedSteps = serialWorkflow.steps
-    .map((step, index) => ({
-      step: Array.isArray(step) ? step.map(remapMemberId).filter(Boolean) : [],
-      config: Array.isArray(serialWorkflow.stepConfigs) && serialWorkflow.stepConfigs[index]
-        ? serialWorkflow.stepConfigs[index]
-        : null,
-    }))
-    .filter(item => item.step.length > 0);
+  const rawSteps = hasSteps ? serialWorkflow.steps : [];
+  const rawMapped = rawSteps.map((step, index) => ({
+    origIndex: index,
+    step: Array.isArray(step) ? step.map(remapMemberId).filter(Boolean) : [],
+    config: Array.isArray(serialWorkflow.stepConfigs) && serialWorkflow.stepConfigs[index]
+      ? serialWorkflow.stepConfigs[index]
+      : null,
+  }));
+  const mappedSteps = rawMapped.filter(item => item.step.length > 0);
   const steps = mappedSteps.map(item => item.step);
   const stepConfigs = mappedSteps.map(item => item.config || { name: '', prompt: '' });
   const loop = serialWorkflow.loop && typeof serialWorkflow.loop === 'object'
@@ -48,12 +55,96 @@ function reindexSerialWorkflowAfterRemoval(serialWorkflow, removedIndex, stableR
         enabled: serialWorkflow.loop.enabled && steps.length >= 2,
       }
     : serialWorkflow.loop;
+
+  const droppedAnyStep = rawMapped.some(item => item.step.length === 0);
+  let serialRunState = serialWorkflow.serialRunState;
+  if (serialRunState && typeof serialRunState === 'object' && hasSteps) {
+    const newIndexByOld = new Map();
+    mappedSteps.forEach((item, newIdx) => newIndexByOld.set(item.origIndex, newIdx));
+    const shiftNextIndex = (idx) => {
+      if (!Number.isInteger(idx) || idx < 0) return idx;
+      if (steps.length === 0) return 0;
+      const droppedBefore = rawMapped.filter(item => item.origIndex < idx && item.step.length === 0).length;
+      return Math.max(0, Math.min(steps.length, idx - droppedBefore));
+    };
+    const curOrig = serialRunState.currentStepIndex;
+    const curWasDropped = Number.isInteger(curOrig) && curOrig >= 0 && !newIndexByOld.has(curOrig);
+    const nextCurrent = !Number.isInteger(curOrig) || curOrig < 0
+      ? curOrig
+      : curWasDropped
+        ? null
+        : newIndexByOld.get(curOrig);
+    const remappedCompleted = Array.isArray(serialRunState.completedSteps)
+      ? serialRunState.completedSteps
+          .filter(c => c && newIndexByOld.has(Number(c.stepIndex)))
+          .map(c => ({ ...c, stepIndex: newIndexByOld.get(Number(c.stepIndex)) }))
+      : serialRunState.completedSteps;
+    let remappedAttempts = serialRunState.attemptsByStep;
+    if (remappedAttempts && typeof remappedAttempts === 'object') {
+      remappedAttempts = {};
+      for (const [k, v] of Object.entries(serialRunState.attemptsByStep)) {
+        const oldIdx = Number(k);
+        if (newIndexByOld.has(oldIdx)) remappedAttempts[newIndexByOld.get(oldIdx)] = v;
+      }
+    }
+    serialRunState = {
+      ...serialRunState,
+      ...(droppedAnyStep && serialRunState.runId ? { runId: `${serialRunState.runId}-reindexed` } : {}),
+      ...(curOrig !== undefined ? { currentStepIndex: nextCurrent } : {}),
+      ...(curWasDropped ? { currentTurnNum: null } : {}),
+      ...(Number.isInteger(serialRunState.nextStepIndex) ? { nextStepIndex: shiftNextIndex(serialRunState.nextStepIndex) } : {}),
+      ...(Array.isArray(remappedCompleted) ? { completedSteps: remappedCompleted } : {}),
+      ...(remappedAttempts ? { attemptsByStep: remappedAttempts } : {}),
+    };
+  }
+
+  let deliveryStages = serialWorkflow.deliveryStages;
+  let deliveryStageEmpty = false;
+  if (hasDeliveryStages) {
+    deliveryStages = serialWorkflow.deliveryStages.map(stage => {
+      if (!stage || typeof stage !== 'object') return stage;
+      const members = Array.isArray(stage.members) ? stage.members.map(remapMemberId).filter(Boolean) : [];
+      if (members.length === 0) deliveryStageEmpty = true;
+      return { ...stage, members };
+    });
+  }
+
+  let fileStages = serialWorkflow.fileStages;
+  let fileStageEmpty = false;
+  if (hasFileStages) {
+    fileStages = serialWorkflow.fileStages.map(stage => {
+      if (!stage || typeof stage !== 'object') return stage;
+      const primaryDropped = Array.isArray(stage.members) && stage.members.length > 0 && !remapMemberId(stage.members[0]);
+      const members = Array.isArray(stage.members) ? stage.members.map(remapMemberId).filter(Boolean) : [];
+      if (Array.isArray(stage.members) && (members.length === 0 || primaryDropped)) fileStageEmpty = true;
+      const nextMemberId = typeof stage.memberId === 'string' && stage.memberId
+        ? (remapMemberId(stage.memberId) || '')
+        : stage.memberId;
+      if (typeof stage.memberId === 'string' && stage.memberId && !nextMemberId) fileStageEmpty = true;
+      return {
+        ...stage,
+        ...(Array.isArray(stage.members) ? { members } : {}),
+        ...(typeof stage.memberId === 'string' ? { memberId: nextMemberId } : {}),
+      };
+    });
+  }
+
+  const fileStepsIntact = !serialWorkflow.fileFlowVersion || !hasSteps || (steps.length > 0 && !droppedAnyStep);
+  const stillValid = hasDeliveryStages
+    ? (deliveryStages.length > 0 && !deliveryStageEmpty)
+    : hasFileStages
+      ? (fileStages.length > 0 && !fileStageEmpty && fileStepsIntact)
+      : (steps.length > 0 && fileStepsIntact);
+
   return {
     ...serialWorkflow,
-    enabled: !!serialWorkflow.enabled && steps.length > 0,
-    steps,
+    enabled: !!serialWorkflow.enabled && stillValid,
+    ...(hasSteps ? { steps } : {}),
     ...(Array.isArray(serialWorkflow.stepConfigs) || serialWorkflow.schemaVersion >= 2 ? { stepConfigs } : {}),
     ...(loop ? { loop } : {}),
+    ...(serialRunState ? { serialRunState } : {}),
+    ...(hasDeliveryStages ? { deliveryStages } : {}),
+    ...(hasFileStages ? { fileStages } : {}),
   };
 }
 
@@ -231,15 +322,15 @@ function registerMeetingIpc(ipcMain, deps) {
         reindexParticipantsAfterRemoval(meeting.participants, removedIndex)
       );
     }
+    const removedMemberId = meeting.slotSpecs && meeting.slotSpecs[removedIndex]
+      ? meeting.slotSpecs[removedIndex].memberId
+      : null;
     if (Array.isArray(meeting.slotSpecs)) {
       const slotSpecs = meeting.slotSpecs.slice();
       if (removedIndex < slotSpecs.length) slotSpecs.splice(removedIndex, 1);
       meetingManager.setSlotSpecs(meetingId, slotSpecs);
     }
     if (meeting.serialWorkflow && typeof meeting.serialWorkflow === 'object') {
-      const removedMemberId = meeting.slotSpecs && meeting.slotSpecs[removedIndex]
-        ? meeting.slotSpecs[removedIndex].memberId
-        : null;
       meetingManager.updateMeeting(meetingId, {
         serialWorkflow: reindexSerialWorkflowAfterRemoval(meeting.serialWorkflow, removedIndex, removedMemberId),
       });

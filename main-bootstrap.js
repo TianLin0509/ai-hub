@@ -5,6 +5,7 @@
 // desktop multi-instance startup is a product contract. Shared state is protected
 // by state-store's file lock + read/merge/write path, while hook/control resources
 // are allocated per process. Do not add requestSingleInstanceLock here again.
+try { require('./core/require-fast-path').installRequireFastPath(); } catch (error) { process.__hubRequireFastPathError = error && error.message ? error.message : String(error); }
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
 

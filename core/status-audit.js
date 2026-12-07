@@ -62,6 +62,7 @@ function createStatusAudit({ dataDir, classify = classifyTranscript, clock = Dat
     const now = clock();
     const tally = { checks: 0, mismatches: 0, missedWorking: 0, falseWorking: 0 };
     const seen = new Set();
+    const stuck = [];
     for (const item of Array.isArray(items) ? items.slice(0, 200) : []) {
       const id = item && String(item.id || '');
       if (!id || !familyOf(item.kind) || !item.transcriptPath) continue;
@@ -72,7 +73,11 @@ function createStatusAudit({ dataDir, classify = classifyTranscript, clock = Dat
       const kind = verdict(item, result.state);
       const before = pending.get(id);
       if (!kind) { pending.delete(id); continue; }
-      if (!before || before.kind !== kind) { pending.set(id, { kind, confirmed: false }); continue; }
+      if (!before || before.kind !== kind) { pending.set(id, { kind, confirmed: false, scans: 1 }); continue; }
+      before.scans = (before.scans || 1) + 1;
+      // 结构化会话的兜底纠正用：连续多次扫描都是「记录已收尾、界面还在转」，交给调用方处理。
+      if (kind === 'false-working') stuck.push({ id, scans: before.scans, source: item.source || '', shown: item.shown || '',
+        quietMs: result.lastAt ? now - result.lastAt : null, lastAt: result.lastAt || 0 });
       tally.mismatches += 1;
       tally[kind === 'missed-working' ? 'missedWorking' : 'falseWorking'] += 1;
       if (!before.confirmed) {
@@ -92,10 +97,19 @@ function createStatusAudit({ dataDir, classify = classifyTranscript, clock = Dat
       for (const key of Object.keys(tally)) day[key] = (day[key] || 0) + tally[key];
       writeSummary(summary);
     }
-    return tally;
+    return { ...tally, stuck };
   }
 
   return { scan, summaryFile, logFile };
 }
 
-module.exports = { createStatusAudit, verdict };
+// 兜底纠正的门槛：连续 5 次扫描（约 5 分钟）且原生记录静止 5 分钟以上。
+// 正常收尾时界面最多差一两拍，5 分钟足够排除「刚结束还没刷新」。
+const SETTLE_SCANS = 5;
+const SETTLE_QUIET_MS = 5 * 60 * 1000;
+function stuckToSettle(stuck) {
+  return (Array.isArray(stuck) ? stuck : []).filter(item => item.source === 'claude-stream-json'
+    && item.scans >= SETTLE_SCANS && Number(item.quietMs) >= SETTLE_QUIET_MS);
+}
+
+module.exports = { createStatusAudit, verdict, stuckToSettle, SETTLE_SCANS, SETTLE_QUIET_MS };

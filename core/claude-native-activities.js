@@ -26,6 +26,8 @@ class ClaudeNativeActivities {
   // 活动属于前者不属于后者：它要人核对，但不该继续占着发送队列，也不该让卡片
   // 一直亮「工作中」。两者混用过一次，代价是会话被锁死好几个小时。
   live() { return this.pending().filter(r => r.status === 'running'); }
+  // 有没有一条同来源、确实在跑的注入回合（临时活动不算：它的来源还没定）。
+  hasLive(origin) { return this.live().some(r => !r.provisional && originKey(r.origin) === originKey(origin)); }
   // 引擎一次只跑一轮。新的注入回合开始，就证明上一条还没结局的注入回合不会再有
   // 结局了 —— 留着它等于永远等一个不会来的 result。这里只判 unknown（待核对），
   // 绝不编造成功，也不丢弃它已经收下的正文。

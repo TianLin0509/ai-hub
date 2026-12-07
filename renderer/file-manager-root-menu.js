@@ -83,6 +83,12 @@ function createRootMenu(o) {
 
   const canBack = () => historyIndex > 0;
   const canUp = () => { const root = o.getRoot(); return !!root && path.dirname(root) !== root; };
+  function resetHistory(root = '') {
+    history = root ? [root] : [];
+    historyIndex = history.length - 1;
+    historyMoving = false;
+    popover.close();
+  }
   return {
     close: () => popover.close(),
     isOpen: () => popover.isOpen(),
@@ -92,6 +98,7 @@ function createRootMenu(o) {
     canBack,
     canUp,
     rootChanging,
+    resetHistory,
     toggleFavorite,
   };
 }

@@ -8,6 +8,8 @@ const SLOT_GRACE_MS = 2 * 3600000;
 const DONE_WINDOW_MS = 12 * 3600000;
 const MAX_ITEMS = 5;
 const TZ = 8 * 3600000;
+// 2026-12-06 消息降噪 E1 第 9 条：同一会话 24 小时只报一次；带上原因（≤50 字）；已自动恢复的不报。
+const ERROR_REPEAT_MS = 24 * 3600000;
 
 const dayOf = at => new Date(at + TZ).toISOString().slice(0, 10);
 const slotAt = (day, hhmm) => Date.parse(`${day}T${hhmm}:00+08:00`);
@@ -29,12 +31,24 @@ class FrontPatrol {
   constructor(assistant, { now = () => Date.now(), tickMs = TICK_MS } = {}) { this.a = assistant; this.now = now; this.tickMs = tickMs; this.timer = null; }
   config() { return { ...DEFAULTS, ...this.a.store.get(KEY + '.config') }; }
   configure(change) { const c = { ...this.config(), ...change }; this.a.store.set(KEY + '.config', c); return c; }
-  state() { return { errors: {}, sent: {}, cards: [], ...this.a.store.get(KEY + '.state') }; }
+  state() { return { errors: {}, sent: {}, cards: [], toldAt: {}, ...this.a.store.get(KEY + '.state') }; }
+  // 出错原因：侧栏同一份运行问题（标签 + 说明），≤50 字。
+  errorReason(id) {
+    try {
+      const s = this.a.deps.getSession?.(id);
+      if (!s) return '';
+      // 看过的问题也取（灰色提示同一份），读不到返回空串，由调用方写「原因未知」。
+      const issue = require('../session-runtime-issue').sessionRuntimeNotice(s);
+      if (!issue) return '';
+      return clip([issue.label, issue.message].filter(Boolean).join('：'), 50);
+    } catch { return ''; }
+  }
   saveState(s) { this.a.store.set(KEY + '.state', s); }
   start() { if (this.timer) return; this.timer = setInterval(() => { try { this.tick(); } catch (error) { console.warn('[patrol]', error.message); } }, this.tickMs); this.timer.unref?.(); }
   leads() {
     const rows = this.a.frontClient?.tasks({ withLines: true })?.tasks || [];
-    return rows.filter(r => this.a.claims?.isFrontLead?.(r.id));
+    const pick = () => rows.filter(r => this.a.claims?.isFrontLead?.(r.id));
+    return this.a.claims?.batch ? this.a.claims.batch(pick) : pick();
   }
   ignoredCount(s) {
     const activity = Object.values(this.a.frontDoor?.activity() || {}).map(Number).filter(Boolean);
@@ -49,15 +63,24 @@ class FrontPatrol {
     const c = this.config();
     if (!c.patrol || this.a.ownsTimers?.() === false) return { spoke: 0 };
     const now = this.now(), s = this.state(), tasks = this.leads(), errors = {};
+    const toldAt = Object.fromEntries(Object.entries(s.toldAt || {}).filter(([, at]) => now - at < ERROR_REPEAT_MS));
     let spoke = 0;
     for (const t of tasks) {
       if (t.state !== 'error') continue;
       const was = s.errors[t.id] || { seen: 0, told: false }, cur = { seen: was.seen + 1, told: was.told };
-      // 连续两次巡检都是出错才报，避开一闪而过的状态。
-      if (cur.seen >= 2 && !cur.told) { cur.told = true; spoke++; void this.a.frontDoor?.push({ id: `patrol-error:${t.id}:${now}`, title: '巡检', kind: 'patrol', label: '巡检', text: `「${clip(t.title, 30)}」出错停下了，需要看一下。` }); }
+      // 连续两次巡检都是出错才报，避开一闪而过的状态；同一会话 24 小时内报过就不再报（出错→恢复→再出错也算一次）。
+      if (cur.seen >= 2 && !cur.told) {
+        cur.told = true;
+        // 返工 R1：侧栏状态连续两次是出错就照报；读不到原因写「原因未知」，不能记成报过却没发。已自动恢复的在第二次巡检前就不是出错状态，不会走到这里。
+        if (!toldAt[t.id]) {
+          const reason = this.errorReason(t.id);
+          toldAt[t.id] = now; spoke++;
+          void this.a.frontDoor?.push({ id: `patrol-error:${t.id}:${now}`, title: '巡检', kind: 'patrol', label: '巡检', text: `「${clip(t.title, 24)}」出错停下了：${reason || '原因未知'}。` });
+        }
+      }
       errors[t.id] = cur;
     }
-    s.errors = errors;
+    s.errors = errors; s.toldAt = toldAt;
     if (c.briefs) spoke += this.briefTick(c, s, tasks, now);
     this.saveState(s);
     return { spoke };

@@ -25,7 +25,11 @@ function createReadingTab({ ipcRenderer, window, esc, showMessage = () => {}, op
 
   // a：data-ov 的值（rd-*）；b：按钮。返回 true 表示处理了。
   function click(a, b, data) {
-    if (a === 'rd-open') { const id = b.dataset.ovSid; void markRead([id]); close(); void Promise.resolve(openSession(id)).catch(err => showMessage(err.message)); return true; }
+    if (a === 'rd-open') {
+      const id = b.dataset.ovSid;
+      Promise.resolve(openSession(id)).then(() => { close(); void markRead([id]); }, err => showMessage(err?.message || String(err)));
+      return true;
+    }
     if (a === 'rd-read') { void markRead([b.dataset.ovSid]); return true; }
     if (a === 'rd-path') { void ipcRenderer.invoke('open-path', b.dataset.ovPath).then(err => { if (err) showMessage(`打不开：${err}`); }); return true; }
     if (a === 'rd-all') { confirmAll = true; return 'paint'; }

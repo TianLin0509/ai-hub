@@ -107,6 +107,8 @@ function registerWorkspaceIpc(ipcMain, deps) {
   }
 
   function preciseResumeIssue(session) {
+    const hold = session && require('../../core/channel-collab').channelHold(sessionManager, session.id);
+    if (hold) return `${session.title || '会话'} 正在交接，稍后再试（${hold.message}）`;
     if (allowFallbackResume) return null;
     const kind = String(session && session.kind || '').replace(/-resume$/, '');
     if (isLegacyClaudeTranscriptSession(session)) return session.ccSessionId ? null : `${session.title || kind} 尚未绑定 ${isCodeAgentKind(kind) ? 'CodeAgent' : 'Claude'} session ID`;
@@ -387,6 +389,9 @@ function registerWorkspaceIpc(ipcMain, deps) {
     }
     const resumeIssues = snapshots.map(preciseResumeIssue).filter(Boolean);
     if (resumeIssues.length > 0) throw new Error(`${resumeIssues.join('；')}，请稍等会话绑定完成后重试`);
+    const channel = sessionManager.hasChannelController?.() ? sessionManager.getChannelController() : null;
+    const busy = channel ? ids.filter(id => channel.isBusy(id) || channel.getState(id)?.unknownTool) : [];
+    if (busy.length) throw new Error('正在交接通道或等你确认上一步，稍后再迁移');
     ids.forEach(id => workspaceMigrationSessionIds.add(id));
 
     let moved = false;

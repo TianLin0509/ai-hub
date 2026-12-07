@@ -30,7 +30,8 @@ function createCodexAccountRestart({ sessionManager, restartSession, saveSession
     if (!guard()) return {ok:false,notSwitched:true,message:'会话状态已变化，未切换账号'};
     const attempt = randomUUID();
     const sameHistory = file => {
-      try { return !!file && fs.realpathSync(file).toLowerCase() === fs.realpathSync(old.transcriptPath).toLowerCase(); }
+      const normalize=require('../core/codex-transcript-parser').normalizePathForCompare;
+      try { return !!file && normalize(fs.realpathSync.native(file)) === normalize(fs.realpathSync.native(old.transcriptPath)); }
       catch { return false; }
     };
     let timer, listener;

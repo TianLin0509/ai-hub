@@ -1,5 +1,6 @@
 // Windows 上改名替换遇到短暂占用（EPERM/EBUSY）稍等重试，必须在其他模块加载前装上（core/fs-rename-retry.js）。
 require('./core/fs-rename-retry').install();
+const LT = require('./core/latency-trace'); // HUB_LATENCY_TRACE=1 才打点（默认关，零开销）
 const { app, BrowserWindow, BaseWindow, ipcMain, clipboard, dialog, nativeImage, screen, shell, Menu, crashReporter, protocol, net, powerMonitor } = require('electron');
 // 「个人」页计分（2026-11-14 从 AI HUB-H 迁入）：必须在注册任何 IPC 之前装上，之后注册的功能入口才会被记到（main/profile-controller.js）。
 const profileTap = require('./main/profile-controller').installProfileTap(ipcMain);
@@ -115,10 +116,12 @@ const { createGroupChatDispatcher } = require('./main/groupchat/dispatcher.js');
 const {
   collectProtectedSessionIds,
   createSessionAutoSuspendScheduler,
+  readAutoSuspendSettings,
 } = require('./main/session-auto-suspend.js');
 const { createAutoTitleManager } = require('./main/auto-title-manager.js');
 const {
   parseCodexUsage,
+  acceptsScreenModelObservation,
   parseGeminiUsage,
   parseKimiUsage,
   stripAnsi,
@@ -175,6 +178,7 @@ const {
 } = require('./core/codex-transcript-parser.js');
 const { registerArchiveIpc } = require('./main/ipc/archive-handlers.js');
 const { registerSessionReferenceIpc } = require('./main/ipc/session-reference-handlers.js');
+const { registerSessionShareIpc } = require('./main/ipc/session-share-handlers.js');
 const { SessionSearchService } = require('./core/session-search-service.js');
 const transcriptParserService = new TranscriptParserService();
 const codexJsonlUsageService = new CodexJsonlUsageService();
@@ -276,6 +280,25 @@ const HIDDEN_E2E_WINDOW_REQUESTED = process.env.CLAUDE_HUB_E2E === '1'
 const HIDDEN_E2E_DATA_DIR_SAFE = isIsolatedHub()
   && path.resolve(getHubDataDir()).toLowerCase()
     !== path.resolve(path.join(os.homedir(), '.ai-hub-community')).toLowerCase();
+// 测试用的隔离 Hub 一律低于正常优先级（2026-12-02：十来个成员各自起隔离 Hub、同时跑全量闸门，整机 CPU 99%，
+// 不经它。这里在 Hub 自己身上兜底：数据目录不是生产目录、且是测试实例（E2E 标记、测试窗口模式，或数据目录在临时/工作区目录下）
+// 时，主进程自降，之后起的子进程（界面、GPU、终端、CLI）继承；已起的 Chromium 子进程在窗口建好后补降。
+// HUB_TEST_PRIORITY=normal 可关（测速时要正常优先级的那一个实例）。
+{
+  const testRootList = [os.tmpdir(), process.env.TEMP, process.env.TMP, 'D:/Temp'];
+  const testRoots = testRootList
+    .filter(Boolean).map(r => path.resolve(r).toLowerCase() + path.sep);
+  const dataDirLower = path.resolve(getHubDataDir()).toLowerCase() + path.sep;
+  const testInstance = HIDDEN_E2E_DATA_DIR_SAFE && (process.env.CLAUDE_HUB_E2E === '1' || !!String(process.env.CLAUDE_HUB_E2E_WINDOW_MODE || '').trim()
+    || testRoots.some(root => dataDirLower.startsWith(root)));
+  if (testInstance && process.env.HUB_TEST_PRIORITY !== 'normal' && os.constants.priority) {
+    const low = os.constants.priority.PRIORITY_BELOW_NORMAL;
+    try { os.setPriority(0, low); console.log('[priority] 测试实例，降为低于正常优先级（HUB_TEST_PRIORITY=normal 可关）：', getHubDataDir()); } catch {}
+    const lowerChildren = () => { try { for (const m of app.getAppMetrics()) if (m.pid !== process.pid) { try { if (os.getPriority(m.pid) < low) os.setPriority(m.pid, low); } catch {} } } catch {} };
+    app.on('browser-window-created', () => setTimeout(lowerChildren, 3000).unref?.());
+    app.whenReady().then(() => setTimeout(lowerChildren, 5000).unref?.()).catch(() => {});
+  }
+}
 if (HIDDEN_E2E_WINDOW_REQUESTED && !HIDDEN_E2E_DATA_DIR_SAFE) {
   throw new Error('hidden E2E window mode requires a non-production CLAUDE_HUB_DATA_DIR');
 }
@@ -563,6 +586,13 @@ let tokenPlanFallback = null;
 let softCompact = null;
 // 会话自动续跑（core/auto-resume）：下面装配；这里先声明，供更早注册的回调在运行时引用。
 let autoResume = null;
+const bootResumeGate = (() => {
+  const { BootResumeGate, gateDelayFromEnv, DEFAULT_DELAY_MS } = require('./core/boot-resume-gate');
+  return new BootResumeGate({ delayMs: gateDelayFromEnv(process.env, process.env.CLAUDE_HUB_E2E ? 0 : DEFAULT_DELAY_MS),
+    onChange: snap => { try { sendToRenderer('boot-resume-gate:state', snap); } catch {} } });
+})();
+ipcMain.handle('boot-resume-gate:get', () => bootResumeGate.snapshot());
+ipcMain.handle('boot-resume-gate:decide', (_event, { action } = {}) => bootResumeGate.decide(action, 'user'));
 sessionManager.on('codex-lifecycle', event => {
   // 千问把额度墙包成普通回答：先改成本轮失败，再交给群聊、通知与卡片。
   const ev = tokenPlanFallback ? tokenPlanFallback.filterLifecycle(event) : event;
@@ -664,13 +694,89 @@ const claudeAccountBroker = require('./core/claude-account-credentials').createC
 });
 // 账号风控标记（2026-10-31）：观察期内不推荐，自动换号不选；手动使用不受限。
 const accountRiskStore = require('./core/account-risk-flags').createAccountRiskStore({ dataDir: getHubDataDir() });
+const accountPenaltyStore = require('./core/account-failure-penalty').createAccountPenaltyStore({ dataDir: getHubDataDir(),
+  onSuspend: v => notifyAccountSuspended(v) });
+// 会话实际在用的号：Claude 看 claudeProfile；Codex 看 codexProfile（没写就是全局当前号）；Antigravity 看 antigravityProfile（没写就是 Hub 默认号）。
+function sessionAccountRef(sessionId) {
+  const s = sessionManager.getSession(sessionId);
+  if (!s) return null;
+  const kind = String(s.kind || '').replace(/-resume$/, '');
+  if (kind === 'claude') return s.claudeProfile ? { kind, id: s.claudeProfile } : null;
+  if (kind === 'codex') { const id = s.codexProfile || (() => { try { return require('./core/codex-global-account').currentConfig().codexSubscriptionProfile; } catch { return null; } })(); return id ? { kind, id } : null; }
+  if (kind === 'gemini') { const id = s.antigravityProfile || getHubConfig().antigravitySubscriptionProfile || null; return id ? { kind, id } : null; }
+  return null;
+}
+// 启动即退出（如 Codex 免费号跑高档模型，7 秒就退）：会话被删前记下它的号和启动时间，关闭时判。
+const penaltySessions = new Map(); // sessionId → { ref, spawnedAt, ok }
+function rememberPenaltySession(sessionId) {
+  if (!sessionId) return null;
+  let rec = penaltySessions.get(sessionId);
+  const ref = sessionAccountRef(sessionId);
+  if (!ref) return rec || null;
+  if (!rec) {
+    const s = sessionManager.getSession(sessionId);
+    rec = { ref, spawnedAt: Number(s?.createdAt) || Number(s?.spawnedAt) || Date.now(), ok: false };
+    penaltySessions.set(sessionId, rec);
+    if (penaltySessions.size > 500) penaltySessions.delete(penaltySessions.keys().next().value);
+  } else rec.ref = ref;
+  return rec;
+}
+// 派活失败降权：记下每个会话的号与启动时间（会话关闭后实例就删了），供「启动即退出」判定。
+sessionManager.on('session-updated', info => { if (info?.id && !penaltySessions.has(info.id)) rememberPenaltySession(info.id); });
+const STARTUP_FAIL_MS = 60_000;
+function notePenaltyClosed(sessionId, exitInfo) {
+  const rec = penaltySessions.get(sessionId);
+  penaltySessions.delete(sessionId);
+  if (!rec || rec.ok || exitInfo?.requested || exitInfo?.suspended || exitInfo?.noPty) return;
+  // 退出码 0 或未知（CLI 里 /exit、Ctrl+D 主动退出）不算启动失败，只认非 0 退出码。
+  const code = exitInfo?.exitCode;
+  if (code === 0 || code === null || code === undefined) return;
+  if (Date.now() - rec.spawnedAt > STARTUP_FAIL_MS) return;
+  try { accountPenaltyStore.recordFailure({ ...rec.ref, cls: 'startup', message: `会话启动 ${Math.round((Date.now() - rec.spawnedAt) / 1000)} 秒就退出（退出码 ${exitInfo?.exitCode ?? '未知'}）`, sessionId }); }
+  catch (error) { console.warn('[account-penalty]', error.message); }
+}
+function notePenaltyOutcome(sessionId, ok, message, cls) {
+  try {
+    const rec = rememberPenaltySession(sessionId);
+    if (rec && ok) rec.ok = true;
+    const ref = rec?.ref || sessionAccountRef(sessionId);
+    if (!ref) return;
+    if (ok) accountPenaltyStore.recordSuccess(ref);
+    else accountPenaltyStore.recordFailure({ ...ref, message, cls, sessionId });
+  } catch (error) { console.warn('[account-penalty]', error.message); }
+}
+function claudeSwitchRank(id) {
+  // 换号等级 = 共享等级 + 降级，换号器按实际等级从低到高逐档挑（只往后排、不排除）；挂起的号由 claudeAutoSkip 直接跳过。
+  const share = accountRiskStore.shareOf('claude', id)?.rank || 0;
+  let level = 0; try { level = accountPenaltyStore.penaltyOf('claude', id).level || 0; } catch {}
+  return share + level;
+}
+function claudeAutoSkip(id) {
+  if (accountRiskStore.isFlagged('claude', id)) return true;
+  if (accountBlockedOf('claude', id)) return true; // 登录已过期（刷新被拒 / 已退出登录）的号不进撞墙自动换号（2026-11-30）
+  try { return !!accountPenaltyStore.penaltyOf('claude', id).suspended; } catch { return false; }
+}
+function codexFreePlan(id) {
+  try { return String((accountProfileUsage.list().codex || []).find(a => a.profileId === id)?.plan || '').toLowerCase() === 'free'; } catch { return false; }
+}
+function notifyAccountSuspended(v) {
+  const name = { claude: 'Claude', codex: 'Codex', gemini: 'Antigravity' }[v.kind] || v.kind;
+  const text = `${name} 账号 ${v.id} ${v.label}。自动选号已跳过它；点名照用。多半要到账号页重新登录，最近一次报错：${String(v.lastMessage || '').slice(0, 80)}`;
+  console.warn('[account-penalty] 挂起', v.kind, v.id, v.suspendedReason);
+  // 桌面通知点开落到前台会话（与「AI Hub 提醒」同一路径）。
+  try { void desktopNotificationController?.show({ sessionId: assistantService?.store?.get('sessionId') || 'hub-assistant', title: 'AI Hub：账号已暂时挂起', body: text, kind: 'account' }); }
+  catch (error) { console.warn('[account-penalty] notification', error.message); }
+}
 const claudeAccountSwitch = require('./main/claude-account-switch').createClaudeAccountSwitch({
   sessionManager, broker: claudeAccountBroker,
   claimContinue: id => { try { const c = require('./core/auto-resume/claims'); const r = c.claimSession(getHubDataDir(), id, 'account-switch'); return r.ok ? r : { ...r, label: c.ownerLabel(r.by) }; } catch (error) { return { ok: false, by: 'error', label: '另一条续跑通道', error: error.message }; } },
   releaseContinue: (id, token) => { try { return require('./core/auto-resume/claims').releaseSession(getHubDataDir(), id, token); } catch { return false; } },
-  isRiskFlagged: id => accountRiskStore.isFlagged('claude', id),
+  isRiskFlagged: id => claudeAutoSkip(id), // 风控观察 + 派活失败挂起（2026-11-29）
+  // 共享号（2026-11-29）：撞墙自动换号仍可换入，但先试完非共享号；尽量避开的排最后。
+  sharedRank: id => claudeSwitchRank(id), // 共享等级 + 派活失败降级（2026-11-29），挂起的号排最后
   // 会员到期、风控封禁的号手动切换也拦下并写清原因（2026-11-24）。
-  manualBlock: id => accountRiskStore.manualBlock('claude', id),
+  // 2026-11-30：登录已过期（刷新被拒 / 已退出登录）的号也拦下并提示先授权。
+  manualBlock: id => accountBlockedOf('claude', id),
   profiles: () => {
     const tools = require('./core/claude-subscription-profiles');
     const config = getHubConfig();
@@ -679,9 +785,16 @@ const claudeAccountSwitch = require('./main/claude-account-switch').createClaude
   scopeFor: id => require('./core/claude-subscription-profiles').usageScope(getHubConfig(), id),
   sendToPty: (...args) => require('./core/group-chat-watcher').sendToPty(...args),
   drainSubmission: id => require('./core/group-chat-watcher').drainSubmission(id),
-  saveSession: session => sessionStore.saveSessionFile(session.id, session),
+  saveSession: (session, { dormantAccountPatch } = {}) => sessionStore.saveSessionFile(session.id, dormantAccountPatch
+    ? { ...(sessionStore.loadSessionFile(session.id) || session), ...dormantAccountPatch } : session),
   // 换号后在新进程里接着原对话，并换一个新的原生会话编号（2026-10-28）。
-  relaunch: (id, guard) => relaunchClaudeAfterAccountSwitch(id, guard),
+  relaunch: (id, guard, beforeResume) => relaunchClaudeAfterAccountSwitch(id, guard, beforeResume),
+  // 撞额度换号与派工 / 接力用同一套选号（core/hub-assistant/dispatch.pickAccount → claude-account-pick.compare，2026-12-03 与 m8 对齐）。
+  pickAccount: ({ exclude = [], model = '' } = {}) => require('./core/hub-assistant/dispatch').pickAccount({ kind: 'claude', exclude, model }, dispatchAccountInventory()),
+  // 换号重开失败、会话已不在（审查 P1-2）：照 Codex 发一条休眠给界面，卡片落成可唤醒，带上原因。
+  // 换号被取消但会话已转入休眠时，调用方传 { status: 'cancelled', suspendReason: 'account-switch' }（m7 复审 P1）。
+  onRelaunchFailed: (id, session, message, { status = 'attention', suspendReason = 'account-switch-failed' } = {}) => sendToRenderer('session-suspended', { sessionId: id, session: { ...session, status: 'dormant',
+    suspendReason, claudeSwitchStatus: { status, message, at: Date.now() } } }),
   // 前台换号（2026-11-25）：老前台没独立账号目录，第一次换号前先按原对话重开升级；换号进展写进前台对话记录并通知。
   upgradeable: session => session?.purpose === 'hub-assistant' && !!assistantService?.frontNeedsAccountUpgrade?.('claude', session.id)
     && assistantService.store.get('sessionId') === session.id,
@@ -696,14 +809,27 @@ const claudeAccountSwitch = require('./main/claude-account-switch').createClaude
     return network.verifyRoute(profile, { sharedProxy, sharedBaseline });
   },
 });
-function relaunchClaudeAfterAccountSwitch(id, guard) {
-  return sessionOperations.restartSession(id, { claudeForkOnResume: true }, { reason: 'account-switch', guard });
+function dispatchAccountInventory() {
+  if(!require('./core/distribution').featureEnabled('accounts'))return {};
+  return require('./core/team-account-options').teamAccountOptions({usage:accountProfileUsage.list(),
+    backends:{claude:getHubConfig().claudeBackend,codex:getHubConfig().codexBackend},
+    codexProfiles:require('./core/codex-global-account').currentConfig().codexSubscriptionProfiles,
+    antigravityProfiles:getHubConfig().antigravitySubscriptionProfiles,
+    antigravityDefault:getHubConfig().antigravitySubscriptionProfile,
+    claudeDefault:require('./core/codex-global-account').currentConfig().claudeSubscriptionProfile||'',
+    sessions:sessionManager.getAllSessions(),isFlagged:(kind,id)=>accountRiskStore.reasonOf(kind,id),
+    shareOf:(kind,id)=>accountRiskStore.shareOf(kind,id),blockedOf:accountBlockedOf,
+    penaltyOf:(kind,id)=>accountPenaltyStore.penaltyOf(kind,id)});
+}
+function relaunchClaudeAfterAccountSwitch(id, guard, beforeResume) {
+  return sessionOperations.restartSession(id, { claudeForkOnResume: true }, { reason: 'account-switch', guard, beforeResume });
 }
 sessionManager.claudeAccountSwitch = claudeAccountSwitch;
 try {
   claudeQuotaPrecompact = require('./main/claude-quota-precompact').createClaudeQuotaPrecompact({
     sessionManager, broker: claudeAccountBroker,
-    isRiskFlagged: id => accountRiskStore.isFlagged('claude', id),
+    isRiskFlagged: id => claudeAutoSkip(id), // 风控观察 + 派活失败挂起（2026-11-29）
+    sharedRank: id => claudeSwitchRank(id), // 共享等级 + 派活失败降级（2026-11-29），挂起的号排最后
     profiles: () => {
       const tools = require('./core/claude-subscription-profiles');
       const config = getHubConfig();
@@ -721,9 +847,17 @@ ipcMain.handle('session:scan-unfinished-turns', (_event, payload = {}) => requir
 }));
 // 会话状态对账：界面显示的运行状态 vs 原生记录尾部，只记数与样本（core/status-audit.js）。
 let statusAudit = null;
-ipcMain.handle('session:status-audit', (_event, payload = {}) => {
+ipcMain.handle('session:status-audit', async (_event, payload = {}) => {
   if (!statusAudit) statusAudit = require('./core/status-audit.js').createStatusAudit({ dataDir: getHubDataDir() });
-  return statusAudit.scan(payload.items);
+  const tally = await statusAudit.scan(payload.items);
+  // 2026-12-01 兜底：结构化 Claude 会话连续 5 分钟「原生记录已收尾、界面仍工作中」，按记录结掉这一轮，
+  for (const item of require('./core/status-audit.js').stuckToSettle(tally.stuck)) {
+    const native = sessionManager.getNativeClaude?.(item.id);
+    if (!native || typeof native.settleFinishedTurn !== 'function') continue;
+    try { native.settleFinishedTurn({ evidence: 'transcript-finished', quietMs: item.quietMs, transcriptLastAt: item.lastAt }); }
+    catch (error) { console.warn('[status-audit] settle failed:', item.id, error.message); }
+  }
+  return tally;
 });
 ipcMain.handle('session:set-claude-auto-switch',(_event, payload = {}) => claudeAccountSwitch.setAutoSwitch(payload.sessionId, payload.enabled));
 ipcMain.handle('session:claude-account-options', (_event, payload = {}) => claudeAccountSwitch.accountOptions(payload.sessionId));
@@ -738,8 +872,10 @@ const restartCodexAccount = require('./main/codex-account-restart').createCodexA
 const codexCredentialBackoff = new Map();
 const codexAccountSwitch = require('./main/codex-account-switch').createCodexAccountSwitch({
   sessionManager,
-  isRiskFlagged: id => accountRiskStore.isFlagged('codex', id),
+  // 额度满自动换号也跳过：连续登录失败被挂起的号、ChatGPT 免费号（跑不了高档模型，2026-11-29）。
+  isRiskFlagged: id => { if (accountRiskStore.isFlagged('codex', id) || codexFreePlan(id)) return true; try { return !!accountPenaltyStore.penaltyOf('codex', id).suspended; } catch { return false; } },
   manualBlock: id => accountRiskStore.manualBlock('codex', id),
+  rankOf: id => accountPenaltyStore.penaltyOf('codex', id).level || 0, // 派活失败降级（2026-11-29）：先换没降级的号
   profiles:() => {
     const config = require('./core/codex-global-account').currentConfig();
     return config.codexSubscriptionProfiles.map(profile => {
@@ -782,6 +918,51 @@ const codexAccountSwitch = require('./main/codex-account-switch').createCodexAcc
   saveSession:session => sessionStore.saveSessionFile(session.id,session),
 });
 sessionManager.codexAccountSwitch = codexAccountSwitch;
+// Antigravity 出错不停死（2026-12-02 第二轮 A）：429 额度墙自动换号续跑、失效模型回落默认、404/503/断流自动重试 1 次，
+// 仍失败在状态行给「重试 / 换号重试」。见 main/agy-account-recovery.js。
+const agyAccountRecovery = require('./main/agy-account-recovery').createAgyAccountRecovery({
+  sessionManager,
+  profiles: () => {
+    const tools = require('./core/antigravity-subscription-profiles');
+    const config = getHubConfig();
+    return tools.normalizeProfiles(config.antigravitySubscriptionProfiles).map(row => {
+      try {
+        const profile = tools.resolveProfile(config, row.id);
+        if (profile.networkInvalid) return { ...profile, available: false };
+        const auth = tools.publicAuthInfo(profile);
+        return { ...profile, available: profile.id === 'default' || auth.credentialFilePresent };
+      } catch (error) { return { id: row.id, label: row.label, available: false, reason: error.message }; }
+    });
+  },
+  currentProfileId: s => s?.antigravityProfile || getHubConfig().antigravitySubscriptionProfile || 'default',
+  cooldowns: require('./core/agy-error-recovery').createCooldownStore(path.join(getHubDataDir(), 'agy-quota-cooldown.json')),
+  // 风控观察、登录失效、连续失败挂起的号不进自动换号；降级的排后面（与 Claude / Codex 同一套）。
+  skip: id => { if (accountRiskStore.isFlagged('gemini', id) || accountBlockedOf('gemini', id)) return true; try { return !!accountPenaltyStore.penaltyOf('gemini', id).suspended; } catch { return false; } },
+  rankOf: id => { let level = 0; try { level = accountPenaltyStore.penaltyOf('gemini', id).level || 0; } catch {} return (accountRiskStore.shareOf?.('gemini', id)?.rank || 0) + level; },
+  // 把原生会话克隆到新号名下（新 id），原号的记录只读不动。
+  forkAcross: (sourceId, from, to, { allowMissing } = {}) => {
+    const tools = require('./core/antigravity-subscription-profiles');
+    const config = getHubConfig();
+    const src = tools.resolveProfile(config, from.id), dst = tools.resolveProfile(config, to.id);
+    return require('./core/antigravity-fork').forkConversation(sourceId, {
+      sourceRoot: src.configDir, targetRoot: dst.configDir, allowMissing,
+    });
+  },
+  restartSession: (id, overrides, options) => sessionOperations.restartSession(id, overrides, options || {}),
+  sendToPty: (...args) => require('./core/group-chat-watcher').sendToPty(...args),
+  sendToRenderer: (...args) => sendToRenderer(...args),
+});
+ipcMain.handle('agy-recovery:retry', (_event, payload = {}) => agyAccountRecovery.retry(payload.sessionId));
+ipcMain.handle('agy-recovery:switch-retry', (_event, payload = {}) => agyAccountRecovery.switchRetry(payload.sessionId));
+ipcMain.handle('agy-recovery:cancel', (_event, payload = {}) => agyAccountRecovery.cancel(payload.sessionId));
+// 自愈只旁听回合事件，单独挂监听，不往既有的回合处理里插行（那几段有源码契约单测）。
+for (const [name, handle] of Object.entries({
+  'prompt-submitted': ev => agyAccountRecovery.onPrompt(ev || {}),
+  'progress-update': ev => agyAccountRecovery.onProgress(ev || {}),
+  'turn-complete': ev => agyAccountRecovery.onTurnComplete(ev || {}),
+  'turn-aborted': ev => agyAccountRecovery.onTurnAborted(ev || {}),
+  'turn-error': ev => ev?.hubSessionId ? agyAccountRecovery.onTurnError(ev) : null,
+})) transcriptTap.on(name, ev => { try { void Promise.resolve(handle(ev)).catch(error => console.error('[agy-recovery]', name, error.message)); } catch (error) { console.warn('[agy-recovery]', name, error.message); } });
 ipcMain.handle('session:set-codex-auto-switch', (_event,payload={}) => codexAccountSwitch.setAutoSwitch(payload.sessionId,payload.enabled));
 ipcMain.handle('session:codex-account-options', (_event,payload={}) => codexAccountSwitch.accountOptions(payload.sessionId));
 ipcMain.handle('session:set-codex-account', (_event,payload={}) => codexAccountSwitch.requestAccount(payload.sessionId,payload.profileId));
@@ -822,6 +1003,18 @@ sessionManager.on('session-updated', session => {
     sendToRenderer('session-updated', { session });
     return;
   }
+  // 否则上面几条都不匹配（如没有独立运行目录的 Claude 账号），界面一直停在结构化的样子。
+  if (session.channelPrimary && session.runtimeBackend !== 'claude-stream-json') {
+    sessionStore.markDirty(session.id, sessionManager.getSession(session.id));
+    sendToRenderer('session-updated', { session });
+    return;
+  }
+  // Antigravity 终端启动进度（第二轮 B，core/agy-pty-launch.js）：只是状态行显示，不落盘。
+  // 只转终端会话（结构化的残留进度由状态行按 agentRuntime 屏蔽，不为它多推更新）。
+  if (/^gemini(?:-resume)?$/.test(session.kind) && session.agentRuntime === 'pty' && !session.runtimeBackend && Object.hasOwn(session, 'launchProgress')) {
+    sendToRenderer('session-updated', { session });
+    return;
+  }
   if (session.runtimeBackend !== 'claude-stream-json') return;
   sessionUsageService.bind(session);
   if(!isSessionViewer(session))sessionStore.markDirty(session.id, sessionManager.getSession(session.id));
@@ -829,31 +1022,105 @@ sessionManager.on('session-updated', session => {
 });
 sessionManager.on('native-agent-item', event => {
   const {sessionId,source,userMessageId,clientSubmissionId,epoch,providerSessionId}=event;
-  nativeItemNotifications.schedule(sessionId,userMessageId || clientSubmissionId || '',()=>
-    sendToRenderer('native-agent-item',{sessionId,source,userMessageId,clientSubmissionId,epoch,providerSessionId}));
+  if (LT.enabled) LT.trace('main-native-item', { sid: sessionId });
+  nativeItemNotifications.schedule(sessionId,userMessageId || clientSubmissionId || '',()=>{
+    if (LT.enabled) LT.trace('main-native-item-sent', { sid: sessionId });
+    sendToRenderer('native-agent-item',{sessionId,source,userMessageId,clientSubmissionId,epoch,providerSessionId});});
+});
+// 结构化 Claude 读进一条输入（＝终端的 UserPromptSubmit）：自动续跑记「新回合已开始」。结构化会话不再跑发话钩子
+// （core/claude-hook-integration.js promptHookCommand），这是钩子在结构化下唯一的用处（channel-collab-wiring.feedStructuredHook）。
+sessionManager.on('native-claude-prompt', event => {
+  try { autoResume?.onPrompt(event.sessionId, event.at); } catch (error) { console.warn('[auto-resume] 结构化新回合记录失败', error && error.message); }
 });
 sessionManager.on('native-agent-lifecycle', event => {
   nativeItemNotifications.flush(event.sessionId);
   if (event.signalSource !== 'claude-stream-json') return;
   const native = sessionManager.getNativeClaude(event.sessionId);
+  if (native && event.type === 'native-activity-failed') {
+    notifyNativeClaudeLifecycle(event, native);
+    return;
+  }
   const record = native?.records.get(event.clientSubmissionId);
   if (!native || !record) return;
+  // 真实的会话记录路径：巡逻、状态对账、自动续跑按它读尾部（兼容必修 CL06/CL09）
+  let transcriptPath = null;
+  try { transcriptPath = native.historyPath() || null; } catch {}
+  // 本轮最后一次模型调用的 usage（= 当前上下文大小）：前台据此记上下文用量与速度日志。result 帧上的 usage 是整轮累加，不能当上下文大小。
+  let usage = null;
+  if (event.type === 'agent-turn-complete') {
+    const frames = Array.isArray(event.transcriptMessages) ? event.transcriptMessages : [];
+    // 子 Agent 的帧带 parent_tool_use_id，它的用量不是前台自己的上下文（审查 P2）
+    for (let i = frames.length - 1; i >= 0 && !usage; i--) { if (frames[i]?.parent_tool_use_id) continue; const u = frames[i]?.message?.usage; if (u && typeof u === 'object') usage = u; }
+  }
   const payload = { ...event, submittedAt: record.createdAt, startedAt: native.runtime.startedAt,
-    completedAt: native.runtime.completedAt, transcriptPath: null };
+    completedAt: native.runtime.completedAt, transcriptPath, ...(usage ? { usage } : {}) };
   if (event.type === 'submission-accepted') {
     transcriptTap.emit('prompt-submitted', { ...payload, text: record.text });
     sendToRenderer('session:prompt-receipt', { sessionId: event.sessionId,
       clientSubmissionId: event.clientSubmissionId, status: 'confirmed' });
+    const receipt = { sessionId: event.sessionId, clientSubmissionId: event.clientSubmissionId, status: 'confirmed',
+      acknowledgementSource: 'claude-stream-json', turnId: event.turnId || null };
+    try { assistantService?.observePromptReceipt?.(receipt); } catch (error) { console.warn('[assistant] structured receipt', error.message); }
+    try { if (assistantService?.assistantIds?.().includes(event.sessionId)) phoneService?.observeReceipt?.(receipt); } catch (error) { console.warn('[phone] structured receipt', error.message); }
   } else if (event.type === 'agent-turn-started') transcriptTap.emit('turn-started', payload);
   else if (event.type === 'agent-turn-complete') {
     if (event.status === 'completed') transcriptTap.emit('turn-complete', payload);
     else if (event.status === 'interrupted') transcriptTap.emit('turn-aborted', payload);
     else transcriptTap.emit('turn-error', { ...payload, message: native.runtime.reason });
-    // 只有失败的一轮会武装等待，而且要在失败之后重读一次账号额度才作数。
-    void Promise.resolve(claudeQuotaResume.onTurnComplete(event))
-      .catch(error => console.warn('[claude-quota] arm failed:', error && error.message));
   }
+  notifyNativeClaudeLifecycle(event, native, record);
 });
+// 结构化 Claude 的换号（CL01）在这里按引擎自己的回合事件驱动：UserPromptSubmit ↔ submission-accepted，
+// Stop ↔ agent-turn-complete（完成或被停），StopFailure ↔ 失败。
+// 自动续跑与软压缩只走 hook 一条路（channel-collab-wiring.feedStructuredHook，hook 带真实后台任务快照），
+// 这里不再触发，免得每轮结束 softCompact.onStop / autoResume 被调两次（评审 P1-10）。
+function notifyNativeClaudeLifecycle(event, native, record) {
+  const sessionId = event.sessionId;
+  const nativeSessionId = event.providerSessionId || native.sessionId || null;
+  const turnId = event.turnId || null;
+  const at = Date.now();
+  const warn = tag => error => console.warn('[' + tag + ']', (error && (error.code || error.message)) || 'failed');
+  try {
+    if (event.type === 'submission-accepted') {
+      void Promise.resolve(claudeAccountSwitch.onPrompt({ sessionId, nativeSessionId, promptId: event.clientSubmissionId || null,
+        turnId, at, prompt: record.text, afterSend: true })).catch(warn('claude-account-switch'));
+      return;
+    }
+    const nativeActivity = event.type === 'native-activity-failed';
+    if (event.type !== 'agent-turn-complete' && !nativeActivity) return;
+    if (event.status === 'completed' || event.status === 'interrupted') {
+      void Promise.resolve(claudeQuotaResume.onTurnComplete(event)).catch(warn('claude-quota'));
+      claudeAccountSwitch.onCompleted({ sessionId, nativeSessionId, promptId: event.clientSubmissionId || null,
+        turnId, status: event.status, at });
+      return;
+    }
+    if (nativeSessionId !== native.sessionId) return;
+    const result = event.result || record?.result || null;
+    // 引擎的错误原文可能在 result.result、result.errors[] 或 result.message：都取，换号、额度与令牌到期判断才认得出（2026-12-06 复审 #1）。
+    const errorText = [typeof result?.result === 'string' ? result.result : '',
+      Array.isArray(result?.errors) ? result.errors.filter(e => typeof e === 'string' && !/^\s*\[ede_diagnostic\]/.test(e)).join('; ') : '',
+      typeof result?.message === 'string' ? result.message : ''].filter(Boolean).join(' ').slice(0, 600);
+    const error = String(nativeActivity ? errorText : (native.runtime.reason || event.text || ''));
+    // 引擎在 result 里给的错误码（api_error=usage_limit_reached / 429）随失败一起交给换号判断：
+    // 撞周额度的文案「You've hit your weekly limit」本身认不出是额度墙（2026-11-30 真机）。
+    const { quotaErrorDetails, isConfirmedQuotaWall, isSubscriptionUnusable } = require('./core/claude-quota-switch-policy');
+    const errorDetails = quotaErrorDetails(result);
+    const rateLimitInfo = result?.api_error_params?.rate_limit_info;
+    if (rateLimitInfo) {
+      try { claudeNativeUsageLive.onRateLimit(sessionId, rateLimitInfo); }
+      catch (usageError) { warn('claude-usage')(usageError); }
+    }
+    // 订阅失效（付款逾期）不是额度墙：等重置也不会好，不交给额度续跑挂起，只走换号（Codex 复审 #2）。
+    const subscriptionDead = isSubscriptionUnusable(`${error} ${errorText}`);
+    const confirmedQuota = !subscriptionDead && isConfirmedQuotaWall({ error: `${error} ${errorText}`, errorDetails });
+    if (!subscriptionDead && (!nativeActivity || confirmedQuota)) {
+      void Promise.resolve(claudeQuotaResume.onTurnComplete({ ...event,
+        ...(confirmedQuota ? { failureReason: 'usage limit reached' } : {}) })).catch(warn('claude-quota'));
+    }
+    void Promise.resolve(claudeAccountSwitch.onFailure({ sessionId, nativeSessionId, promptId: event.clientSubmissionId || null, turnId,
+      nativeActivity, activityId: event.activityId, error, errorText, errorDetails, at })).catch(warn('claude-account-switch'));
+  } catch (error) { warn('native-lifecycle')(error); }
+}
 
 // Deep-summary service singleton: instantiated from config-driven fallback chain.
 // Providers tried in order; first one with a parseable response wins.
@@ -932,6 +1199,7 @@ transcriptTap.on('turn-complete', (ev) => {
   try { assistantService?.onTurnComplete?.(hubSessionId, { ...(ev || {}), completedAt: normalizeEventTime(completedAt, Date.now()) }); } catch (error) { console.warn('[assistant] usage', error.message); }
   sessionManager.noteAgentTurnFinished(hubSessionId, ev || {});
   codexAccountSwitch.onCompleted(codexAccountTurnEvent(ev || {}));
+  notePenaltyOutcome(hubSessionId, true);
   const completionAt = normalizeEventTime(completedAt, Date.now());
   let session = sessionManager.getSession(hubSessionId);
   // Persist reply recency in main as well as renderer. This closes the gap where
@@ -1084,6 +1352,7 @@ transcriptTap.on('turn-error', (ev) => {
   const failedAt = ev.failedAt != null ? ev.failedAt : ev.completedAt != null ? ev.completedAt : Date.now();
   sessionManager.noteAgentTurnFinished(ev.hubSessionId, { ...ev, failedAt });
   completionNotifier.noteTurnFailed(ev);
+  notePenaltyOutcome(ev.hubSessionId, false, [ev.message || ev.error || ev.text || '', typeof ev.errorDetails === 'string' ? ev.errorDetails : (ev.errorDetails ? JSON.stringify(ev.errorDetails) : '')].filter(Boolean).join(' '));
   void codexAccountSwitch.onFailure(codexAccountTurnEvent(ev)).catch(error => console.error('[codex-account]',error.message));
   const session = sessionManager.getSession(ev.hubSessionId);
   try {
@@ -1599,6 +1868,26 @@ function createWindow() {
         ? { rescueStallMs: Math.max(0, Number(process.env.AI_HUB_STALL_RESCUE_SEC)) * 1000 } : {}),
     });
   } catch (error) { console.warn('[window] crash recovery setup failed:', error && error.message); }
+  // 主进程卡死看门狗（2026-12-07）：卡满 6 秒起记 main-hang-*（不设 2 分钟上限），卡着的时候自动采主线程剖面（见模块注释）。
+  try {
+    global.__mainHangWatchdog ||= require('./core/main-hang-watchdog.js').startMainHangWatchdog({ dataDir: getHubDataDir(),
+      log: windowEventLog || ((event, detail) => console.warn('[window]', event, JSON.stringify(detail))) });
+  } catch (error) { console.warn('[window] main hang watchdog setup failed:', error && error.message); }
+  // 卡顿自动采样（2026-11-30）：前台使用时界面或主进程持续忙，就采一段剖面写进 diagnostics/perf（见模块注释）。
+  try {
+    require('./core/perf-sampler.js').installPerfSampler(mainWindow, { app, dataDir: getHubDataDir(),
+      log: windowEventLog || ((event, detail) => console.warn('[window]', event, JSON.stringify(detail))) });
+  } catch (error) { console.warn('[window] perf sampler setup failed:', error && error.message); }
+  // 会话占用核对要同步查进程启动时间：启动 15 秒后在后台先把常驻 PowerShell 热起来，第一次核对就不用等它冷启动
+  // （core/process-birth-helper.js；原来每次同步新拉一个 powershell，忙时卡主进程 4–5 秒）。
+  setTimeout(() => { try { void require('./core/process-birth-helper').warmAsync(); } catch {} }, 15_000).unref?.();
+  // 打开或唤醒会话前要先等它热起来（冷的那一次忙时几秒）：等待期间告诉界面「正在核对会话占用…」，不让唤醒页看起来没反应。
+  if (!global.__birthProbeStatusBound) try {
+    global.__birthProbeStatusBound = true;
+    const birthEvents = require('./core/process-birth-helper').events;
+    birthEvents.on('warming', () => sendToRenderer('birth-probe-status', { warming: true }));
+    birthEvents.on('warm', e => sendToRenderer('birth-probe-status', { warming: false, ok: e.ok, ms: e.ms }));
+  } catch {}
   require('./main/ipc/preview-immersive-handlers.js').bindPreviewImmersiveWindow(mainWindow);
   // 工具栏要知道窗口是不是最大化：Windows 最大化一个隐藏标题栏的窗口时，
   // 窗口会比屏幕大出一圈边框，顶部那几像素会被切掉。渲染层拿这个状态决定
@@ -1753,7 +2042,13 @@ function createWindow() {
         try { const n = autoResume.bootScan(); if (n) console.log(`[auto-resume] boot: ${n} 个会话待判定续跑`); }
         catch (error) { console.warn('[auto-resume] boot scan failed:', error && error.message); }
       };
-      setTimeout(scan, 10_000);
+      // 这些会话之后亲手打开时照旧给「续跑」按钮由他决定。
+      setTimeout(() => {
+        if (!autoResume || bootResumeGate.isOpen()) { scan(); return; }
+        if (bootResumeGate.isCancelled()) { console.log('[auto-resume] boot: 用户选择不续跑'); return; }
+        try { bootResumeGate.register('auto-resume', autoResume.bootCandidates()); } catch (error) { console.warn('[auto-resume] boot preview failed:', error && error.message); }
+        bootResumeGate.wait().then(ok => { if (ok) scan(); else console.log('[auto-resume] boot: 用户选择不续跑'); });
+      }, 10_000);
     }
     if (!global.__groupChatRecoveryScanned && !hubRestart.bootToken) {
       global.__groupChatRecoveryScanned = true;
@@ -1838,6 +2133,7 @@ function syncSessionRuntimeModel(sessionId, model) {
   if (!sessionId || !model || typeof model.id !== 'string' || !model.id.trim()) return false;
   const session = sessionManager.getSession(sessionId);
   if (!session) return false;
+  if (!acceptsScreenModelObservation(session)) return false;
   // DeepSeek on Claude Code：状态栏报的是接入方式下的真实模型名，Hub 记显示用的 id。
   if (String(session.kind || '').replace(/-resume$/, '') === 'deepseek-claude') {
     const profile = require('./core/deepseek-claude-profile');
@@ -1858,11 +2154,13 @@ function syncSessionRuntimeModel(sessionId, model) {
 
 let groupChatDispatcher = null;
 let sessionAutoSuspendScheduler = null;
+let glassesKeepAlive = null;
 let agentLeagueBridge = null;
 let studyBridge = null;
 const meetingTerminalActivitySentAt = new Map();
 const terminalOutputBatcher = new TerminalOutputBatcher({
   emit: ({ sessionId, data, seq }) => {
+    if (LT.enabled) LT.trace('main-terminal-data', { sid: sessionId, len: data.length, text: LT.plain(data).slice(0, 160) });
     sendToRenderer('terminal-data', { sessionId, data, seq });
   },
 });
@@ -1884,12 +2182,16 @@ sessionManager.onData = (sessionId, data, seq) => {
   terminalOutputBatcher.push(sessionId, data, seq, delay);
 };
 
+let channelAttention = null;
 sessionManager.onSessionClosed = (sessionId, meetingId, exitInfo) => {
+  try { channelAttention?.forget(sessionId); } catch {}
   // 自动续跑：用户亲手关掉的会话不再续；CLI 自己退出（崩溃）的保留快照，等它被重开时再判。
   if (exitInfo?.requested) { try { autoResume?.onClosed(sessionId); } catch {} }
   codexAccountSwitch.forget(sessionId);
   claudeAccountSwitch.forget(sessionId);
+  agyAccountRecovery.forget(sessionId);
   claudeQuotaPrecompact?.forget(sessionId);
+  notePenaltyClosed(sessionId, exitInfo);
   const isWorkspaceMigration = workspaceMigrationSessionIds.has(sessionId);
   completionNotifier.noteSessionClosed({ sessionId });
   terminalOutputBatcher.flush(sessionId);
@@ -1917,7 +2219,10 @@ sessionManager.onSessionClosed = (sessionId, meetingId, exitInfo) => {
 };
 
 sessionManager.onSessionSuspended = (sessionId, meetingId, session, exitInfo) => {
+  if (glassesKeepAlive && sessionId === glassesKeepAlive.id) { try { glassesKeepAlive.noteSuspended(session?.suspendReason || null); } catch {} }
   try { autoResume?.onSuspended(sessionId, session?.suspendReason || null); } catch {}
+  // 派活失败降权：组队成员进程自己退出也算一次「启动即退出」候选；Hub 主动休眠只清记录不记失败（2026-11-29）。
+  if (exitInfo?.unexpectedExit) notePenaltyClosed(sessionId, exitInfo); else penaltySessions.delete(sessionId);
   if (session?.suspendReason !== 'account-switch' || !codexAccountSwitch.isSwitching(sessionId)) codexAccountSwitch.forget(sessionId);
   if (session?.suspendReason !== 'account-switch' || !claudeAccountSwitch.isSwitching(sessionId)) claudeAccountSwitch.forget(sessionId);
   claudeQuotaPrecompact?.forget(sessionId);
@@ -1944,7 +2249,7 @@ sessionManager.onSessionSuspended = (sessionId, meetingId, session, exitInfo) =>
 // routes to Codex; transcriptKind keeps pre-migration Claude sessions resumable.
 function registerSessionForTap(session) {
   sessionUsageService.bind(session);
-  if (['codex-app-server','acp','claude-stream-json'].includes(session?.runtimeBackend)) return;
+  if (['codex-app-server','acp','agy-acp','claude-stream-json'].includes(session?.runtimeBackend)) return;
   if (!session || !session.id) return;
   try {
     transcriptTap.registerSession(session.id, session.transcriptKind || session.kind, {
@@ -2207,7 +2512,22 @@ try {
 let progressCards = null;
 try {
   progressCards = require('./main/progress-card-service.js').createProgressCardService({
-    getSessions: () => sessionManager.getAllSessions(), sendToRenderer, logger: console,
+    getSessions: () => {
+      const live = sessionManager.getAllSessions();
+      const seen = new Set(live.map(s => s && s.id).filter(Boolean));
+      let persisted = [];
+      try { persisted = Array.isArray(lastPersistedSessions) ? lastPersistedSessions : []; } catch { persisted = []; }
+      const dormant = [];
+      for (const meta of persisted) {
+        const id = meta && (meta.hubId || meta.id);
+        if (!id || seen.has(id)) continue;
+        try { if (sessionColdStore && sessionColdStore.isCold(id)) continue; } catch {}
+        seen.add(id);
+        dormant.push({ ...meta, id, status: 'idle', agentRuntime: 'pty', cliRuntime: { state: 'idle' }, nativeRuntime: null });
+      }
+      return dormant.length ? [...live, ...dormant] : live;
+    },
+    sendToRenderer, logger: console,
     // 只供端到端测试压低时限（真等 40 分钟不现实）；不设时用默认值。
     ...(Number(process.env.CLAUDE_HUB_PROGRESS_STALE_MS) > 0 ? { staleMs: Number(process.env.CLAUDE_HUB_PROGRESS_STALE_MS) } : {}),
     ...(Number(process.env.CLAUDE_HUB_PROGRESS_POLL_MS) > 0 ? { pollMs: Number(process.env.CLAUDE_HUB_PROGRESS_POLL_MS) } : {}),
@@ -2228,7 +2548,7 @@ const devChatHistory = require('./core/dev-chat-history').createHistoryService({
   onChanged: (meetingId,orch) => sendToRenderer('dev-workbench:progress',{meetingId,revision:orch.state.revision}),
 });
 function watchDevChatHistory(session, sourcePath) {
-  if (['codex-app-server','acp','claude-stream-json'].includes(session?.runtimeBackend)) return;
+  if (['codex-app-server','acp','agy-acp','claude-stream-json'].includes(session?.runtimeBackend)) return;
   const meeting=session?.meetingId && meetingManager.getMeeting(session.meetingId);
   if(!require('./core/dev-file-workflow').enabled(meeting) && !require('./core/delivery-workflow').enabled(meeting))return;
   const orch=groupchat.getOrchestrator(getHubDataDir(),meeting.id);
@@ -2304,8 +2624,15 @@ transcriptTap.on('progress-update', event => {
   } catch (error) { console.warn('[dev-workbench] progress message could not be saved:', error.message); }
 });
 
+// 助理常驻（2026-11-27）：前台助理不参与任何自动休眠，开关在助理 ⋯ 菜单（core/hub-assistant/always-on.js）。
+sessionManager.suspendGuard = require('./core/hub-assistant/always-on').createSuspendGuard(() => assistantService,
+  { extraIds: () => glassesKeepAlive ? [glassesKeepAlive.id] : [], extraInUse: () => glassesKeepAlive ? glassesKeepAlive.inUse() : true });
 sessionAutoSuspendScheduler = createSessionAutoSuspendScheduler({
   sessionManager,
+  // 2026-11-30：负责人与单独会话 3 小时、成员与子会话 60 分钟；config.json autoSuspend 可改。
+  getSettings: () => readAutoSuspendSettings(getHubConfig()),
+  getSubordinateSessionIds: () => require('./core/session-hierarchy')
+    .subordinateSessionIdsFromServices(global.__teamService, global.__hubCliService),
   getProtectedSessionIds: () => collectProtectedSessionIds({
     agentLeagueBridge,
     groupChatDispatcher,
@@ -2483,6 +2810,7 @@ const resumeSession = createResumeSessionHandler({
 });
 
 const sessionOperations = registerSessionIpc(ipcMain, {
+  onUserTerminalLine: sessionId => { assistantService?.noteUserSpoke?.(sessionId); sendToRenderer('assistant:user-spoke', { sessionId }); },
   ensureLaunchAuth: async (kind, opts) => {
     // Both checks are read-only; run them side by side. A login problem is
     // reported ahead of a config problem, as when they ran one after another.
@@ -2523,19 +2851,75 @@ const sessionOperations = registerSessionIpc(ipcMain, {
 //   group-chat-watcher 的 sendToPty，而那份 _deps 由群聊 dispatcher 的 init 注入。
 let assistantService = null;
 let phoneService = null;
+// 号本身用不了的原因：先看手动标记，再看 Claude 登录过期（刷新被平台拒绝；只读本地刷新记录，不发请求，2026-11-30 W3）。
+function accountBlockedOf(kind, id) {
+  const manual = accountRiskStore.manualBlock(kind, id);
+  if (manual || kind !== 'claude') return manual;
+  try { return require('./core/claude-account-credentials').reloginRequiredReason({ home: require('./core/claude-subscription-profiles').resolveProfile(getHubConfig(), id).home, stateDir: path.join(getHubDataDir(), 'claude-account-refresh') }); } catch { return ''; }
+}
+function claudeReloginMap() {
+  const out = {};
+  try {
+    const tools = require('./core/claude-subscription-profiles'), creds = require('./core/claude-account-credentials'), config = getHubConfig();
+    const stateDir = path.join(getHubDataDir(), 'claude-account-refresh');
+    for (const p of tools.normalizeProfiles(config.claudeSubscriptionProfiles)) {
+      try { const why = creds.reloginRequiredReason({ home: tools.resolveProfile(config, p.id).home, stateDir }); if (why) out['claude:' + p.id] = why; } catch {}
+    }
+  } catch {}
+  return out;
+}
 // Claude 账号推荐与 account_status 共用；只读已有额度读数与会话列表。
 function claudeAccountStatus() {
   const claude = accountProfileUsage.list().claude || [];
+  const ids = claude.map(a => a.profileId);
   return require('./core/claude-account-pick').accountStatus({ accounts: claude, sessions: sessionManager.getAllSessions(),
-    flagged: accountRiskStore.reasonMap('claude', claude.map(a => a.profileId)) });
+    flagged: accountRiskStore.reasonMap('claude', ids), shared: accountRiskStore.shareMap('claude', ids),
+    blocked: new Map(ids.map(id => [id, accountBlockedOf('claude', id)]).filter(([, why]) => why)),
+    penalty: new Map(ids.map(id => [id, accountPenaltyStore.penaltyOf('claude', id)])) });
 }
 const claudeSubscriptionBackend = () => getHubConfig().claudeBackend !== 'api';
+const channelCollab = require('./main/channel-collab-wiring').createChannelCollabWiring({
+  sessionManager, getAutoResume: () => autoResume, getSoftCompact: () => softCompact, isClaudeFamily,
+  isAssistantSubmissionPending: id => promptOperations.isAssistantSubmissionPending(id),
+  detectHostShellTakeover: text => require('./core/host-shell-detector').detectHostShellTakeover(text),
+  projectSlug: cwd => require('./core/claude-transcript-locator').projectSlug(cwd),
+});
+const promptPendingOrChannelHeld = id => channelCollab.promptPendingOrChannelHeld(id);
+const channelAwareCliExited = id => channelCollab.cliExited(id);
+const channelSwitchInProgress = id => channelCollab.channelSwitchInProgress(id);
+const structuredClaudeTranscriptPath = s => channelCollab.structuredClaudeTranscriptPath(s);
+// m10 P1-14：冷接到终端会清掉 nativeRuntime，原结构化会话的 Codex 历史库位置（sqliteHome）改用 codexHistorySqliteHome 带过去，否则终端读不到同一份线程。
+sessionManager.setChannelRelauncher((meta, channel, opts = {}) => {
+  // m18 #624：Antigravity 适配器以 resumeId:null（显式）表示「没有原生历史，起新会话」；只对 gemini 家族这样认，
+  // 其他家 resumeId 暂缺不等于新开（误当新开会丢历史）。
+  if (opts.resumeId === null && Object.prototype.hasOwnProperty.call(opts, 'resumeId')
+    && require('./core/channel/registry').channelFamily(meta?.kind) === 'gemini') opts = { ...opts, newThread: true };
+  const overrides = require('./core/session-channel-host').channelLaunchOverrides(channel, opts);
+  // m10 #622：适配器把历史库位置放在 env.CODEX_SQLITE_HOME 里给过来时也认；env 其余部分不整体透传（含旧账号 CODEX_HOME 与 hook 变量），
+  // 启动环境仍由恢复管线按当前账号重新计算；args 同理由恢复管线按 model / effort / sqliteHome / resume id 重建。
+  const sqliteHome = opts.sqliteHome || opts.env?.CODEX_SQLITE_HOME || meta?.nativeRuntime?.sqliteHome || meta?.codexHistorySqliteHome;
+  if (channel === 'pty' && sqliteHome) overrides.codexHistorySqliteHome = sqliteHome;
+  return resumeSession({ ...meta, launchOverrides: overrides }, { skipLaunchAuth: true, channelSwap: true });
+});
+require('./main/ipc/channel-handlers.js').registerChannelIpc(ipcMain, {
+  getController: () => sessionManager.getChannelController(), sendToRenderer,
+});
+channelAttention = require('./main/channel-attention.js').createChannelAttention({
+  sessionManager,
+  showDesktop: payload => desktopNotificationController?.show(payload),
+  getTeamService: () => global.__teamService || null,
+});
+channelAttention.wire(sessionManager.getChannelController());
+sessionManager.on('channel-input-dropped', payload => sendToRenderer('channel-input-dropped', payload));
 const promptOperations = registerPromptSubmitIpc(ipcMain, {
   sessionManager, transcriptTap, sendToRenderer,
   onPromptReceipt: receipt => { assistantService?.observePromptReceipt?.(receipt); phoneService?.observeReceipt(receipt); },
   onSubmitStuck: event => assistantService?.care?.health.onStuck(event.sessionId),
-  onUserSubmit: sessionId => require('./core/hub-assistant/user-input-marks').mark(sessionId, Date.now(), 'submit'),
+  onUserSubmit: sessionId => { require('./core/hub-assistant/user-input-marks').mark(sessionId, Date.now(), 'submit');
+    // 在前台会话里亲手发话也算「助理面板在用」（2026-12-03 轻量化，按独立审查）。
+    try { if (assistantService?.assistantIds?.().includes(sessionId)) assistantService.noteUsage('panel'); } catch {} },
   onUserDraft: sessionId => require('./core/hub-assistant/user-input-marks').mark(sessionId, Date.now(), 'input'),
+  onUserMessage: sessionId => assistantService?.noteUserSpoke?.(sessionId),
   preparePrompt(request, session) {
     if(session?.purpose==='hub-photo-assistant'){
       if(!assistantService)throw new Error('拍图助理服务尚未就绪，消息未发送');
@@ -2553,6 +2937,13 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     dataDir: getHubDataDir(),
     // 安装包里脚本在 app.asar 内、机器上也不一定装了 Node：用 Hub 自己的程序当 Node 跑前台 MCP 与记忆钩子（同 hub-team 命令）。
     ...(HUB_IS_PACKAGED ? { nodeExecutable: process.execPath, runAsNode: true } : {}),
+    // 助理常驻的内存提示（2026-11-27）：每 30 分钟量一次助理 CLI 进程树的内存（一次进程枚举约 0.8 秒，后台执行）。
+    measureAssistantMemory: async id => {
+      const pid = Number(sessionManager.sessions?.get?.(id)?.pty?.pid);
+      if (!pid) return null;
+      companySessionMemInspector = companySessionMemInspector || require('./core/process-inspector').createProcessInspector({ ttlMs: 20000, logger: { warn() {} } });
+      return require('./core/process-tree-bytes').sessionTreeBytes(await companySessionMemInspector.snapshot(), [{ id, pid }])[0] || null;
+    },
     // 前台 read_progress：用进展卡服务已经识别的卡片路径（2026-11-15 前台一期）。
     progressCardPath: id => { try { return (progressCards?.snapshot?.() || []).find(c => c.sessionId === id)?.cardPath || null; } catch { return null; } },
     historyDatabasePath: (() => {
@@ -2567,8 +2958,17 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     // 负责人看板（2026-11-03）：组队服务在后面才建，按需读取；进展卡快照来自「进展」视图同一份数据。
     getTeams: () => global.__teamService?.listTeams?.() || [],
     registerTeamLead: args => global.__teamService?.registerLead?.({ ...args, quiet: true }) || null,
-    notifyTeamLead: (leadSid, text) => global.__teamService?.notifyLead?.(leadSid, text) || null,
+    // 负责人树前台工具（2026-12-07：create_parent / attach_sessions / detach_session / team_tree）。
+    teamService: () => global.__teamService || null,
+    // 前台 create_parent 经 hub 服务走 tree-new-parent：与命令行同一口径扣每小时名额（复审 r2 #5）。
+    hubCli: () => global.__hubCliService || null,
+    notifyTeamLead: (leadSid, text, opts) => global.__teamService?.notifyLead?.(leadSid, text, opts) || null,
     isTeamLead: sid => !!global.__teamService?.teamOfLead?.(sid),
+    // 已关组员的结果先转交它所在队（含已离队的历史队）的负责人（W3，core/hub-assistant/health-wiring.js leadOfMember）。
+    // 只查负责人用轻量名册（listRosters），不生成整份组队视图（2026-12-07 主进程卡死修复）。
+    teamLeadOf: sid => require('./core/hub-assistant/health-wiring').leadOfMember(
+      (global.__teamService?.listRosters ? global.__teamService.listRosters() : global.__teamService?.listTeams?.()) || [], sid),
+    sessionRecoverable: sid => { try { return !!sessionManager.getSession(sid) || require('./main/team/wake').canWakeTeamSession(sid, lastPersistedSessions, null); } catch { return false; } },
     userInboxPending: () => !!phoneService?.userQueued?.(),
     getProgressCards: (() => {
       const fallback = require('./main/lead-card-fallback').createLeadCardFallback({ getSession: id => sessionManager.getSession(id) || require('./core/session-store').loadSessionFile(id) });
@@ -2586,7 +2986,7 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     sessionKeys: (id, data) => {
       const s = sessionManager.getSession(id);
       if (!s) throw new Error('会话未打开');
-      if (sessionManager.getNativeSession?.(id) || sessionManager.getNativeClaude?.(id)) throw new Error('原生会话不支持终端按键');
+      if (sessionManager.getNativeSession?.(id) || sessionManager.getNativeClaude?.(id)) throw new Error('结构化会话不支持终端按键：需要按键时请用户在状态行点「用终端打开」');
       sessionManager.writeToSession(id, data);
     },
     interruptSession: async id => {
@@ -2594,7 +2994,8 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
       if (!s) throw new Error('会话未打开');
       const native = sessionManager.getNativeSession?.(id) || sessionManager.getNativeCodex?.(id);
       if (native?.interrupt) { await native.interrupt(); return { via: 'native' }; }
-      if (sessionManager.getNativeClaude?.(id)) { sessionManager.writeToSession(id, '\u0003'); return { via: 'claude-native' }; }
+      const nativeClaude = sessionManager.getNativeClaude?.(id);
+      if (nativeClaude?.interrupt) { await nativeClaude.interrupt(); return { via: 'claude-native' }; }
       // 与电脑上的停止键同一规则（renderer/pty-interrupt.js）：Esc；Qwen 草稿里 Esc 无效，用 Ctrl+C。
       sessionManager.writeToSession(id, String(s.kind || '').replace(/-resume$/, '') === 'qwen' ? '\x03' : '\x1b');
       return { via: 'pty' };
@@ -2609,7 +3010,10 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     // 助理 Tab 输入框的快速回答：与手机共用同一套凭据（Token Plan 优先、百炼按量兜底）。
     // 2026-11-13 取消千问快答；前台会话收不下时由 DeepSeek Flash（官方 API，Key 用 Hub 设置里的 deepseekApiKey）兜底。
     fallback: new (require('./core/hub-assistant/fallback-answer').FallbackAnswer)({ apiKey: () => require('./core/hub-config').getConfig().deepseekApiKey }),
-    hasPendingPrompt:sessionId=>promptOperations.isAssistantSubmissionPending(sessionId),
+    hasPendingPrompt:sessionId=>promptPendingOrChannelHeld(sessionId),
+    // 前台推送的在桌判定（2026-12-06 消息降噪 E1 第 7、8 条）：当前激活的会话、主窗口是否在前台、系统空闲多久。
+    deskState:()=>{const win=mainWindow&&!mainWindow.isDestroyed()?mainWindow:null;let idleMs=Infinity;try{idleMs=powerMonitor.getSystemIdleTime()*1000;}catch{}
+      return{focusedSessionId:win?sessionManager.focusedSessionId||null:null,windowFocused:!!win&&!win.isMinimized()&&win.isFocused(),idleMs};},
     isAgentTurnActive:sessionId=>sessionManager.isAgentTurnActive(sessionId),
     getSession: id => sessionManager.getSession(id),
     getAllSessions: () => sessionManager.getAllSessions(),
@@ -2625,7 +3029,8 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
       const saved = savedSessionMeta(id);
       return saved ? { ...saved, id: saved.hubId || id } : null;
     },
-    listKnownSessions: () => lastPersistedSessions.map(meta => ({ ...meta, id: meta.hubId || meta.id })),
+    // filter 作用在原始条目上、复制之前：只要近期会话的调用方（手机、概览）不必每轮复制全部 3000 多条。
+    listKnownSessions: (filter) => { const out = []; for (const meta of lastPersistedSessions) if (meta && (!filter || filter(meta))) out.push({ ...meta, id: meta.hubId || meta.id }); return out; },
     onAssistantNotification: notification => {
       sendToRenderer('assistant:notification', notification); phoneService?.kick?.();
       // 用 Hub 自绘的桌面通知卡片（项目约定不用 Windows 原生通知）；点击回到助理会话。
@@ -2649,8 +3054,14 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
       return meta ? resumeSession({ ...meta, ...(overrides ? { launchOverrides: overrides } : {}), hubId: id }) : null;
     },
     restartSession: (id, overrides, options) => sessionOperations.restartSession(id, overrides, options || {}),
+    // 助理常驻：换号正在重启这个会话时，看护不插手（审查 P1，2026-11-27）。
+    // 真实开工时刻（CLI hook 记的回合状态，比界面 status 早）：看护重启前据此避让（复审 P1）。
+    turnStartedAt: id => { try { return Number(sessionManager.getAgentTurnStartedAt?.(id)) || 0; } catch { return 0; } },
+    sessionOperationBusy: id => { try { return claudeAccountSwitch?.isSwitching?.(id) === true; } catch { return false; } },
+    // 助理常驻（2026-11-27）：CLI 进程没了、终端退回系统命令行（Hub 会话还在），看护据此重启助理。
+    cliExited: id => channelAwareCliExited(id),
     // 前台换号（2026-11-25）：新开前台沿用上一任的号时，跳过已标会员到期/风控/登出的号。
-    accountBlocked: profileId => { try { return !!accountRiskStore.manualBlock('claude', profileId) || accountRiskStore.isFlagged('claude', profileId); } catch { return false; } },
+    accountBlocked: profileId => { try { return !!accountBlockedOf('claude', profileId) || accountRiskStore.isFlagged('claude', profileId); } catch { return false; } },
     // 有两个以上订阅号、走订阅（不是 API）时才把前台建成可换号会话。
     claudeAccountSwitchReady: () => { try { const config = getHubConfig(); return !!sessionManager.claudeAccountSwitch && config.claudeBackend !== 'api'
       && require('./core/claude-subscription-profiles').normalizeProfiles(config.claudeSubscriptionProfiles).length > 1; } catch { return false; } },
@@ -2668,15 +3079,9 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     onDialogEntry: entry => sendToRenderer('assistant:dialog', entry),
     claudeAccountStatus: () => claudeSubscriptionBackend() ? claudeAccountStatus() : null,
     teamOfLead: sid => global.__teamService?.teamOfLead?.(sid) || null,
-    dispatchAccounts: () => {
-      if(!require('./core/distribution').featureEnabled('accounts'))return {};
-      return require('./core/team-account-options').teamAccountOptions({usage:accountProfileUsage.list(),
-        backends:{claude:getHubConfig().claudeBackend,codex:getHubConfig().codexBackend},
-        codexProfiles:require('./core/codex-global-account').currentConfig().codexSubscriptionProfiles,
-        antigravityProfiles:getHubConfig().antigravitySubscriptionProfiles,
-        antigravityDefault:getHubConfig().antigravitySubscriptionProfile,
-        sessions:sessionManager.getAllSessions(),isFlagged:(kind,id)=>accountRiskStore.reasonOf(kind,id)});
-    },
+    siblingAccounts: (sid, kind) => require('./core/account-siblings').siblingAccounts({ leadSid: sid, includeLead: /^gemini/.test(String(kind || '')), kind, getSession: id => sessionManager.getSession(id),
+      memberSessionIds: [...(global.__hubCliService?.childrenOf?.(sid) || []), ...((global.__teamService?.teamOfLead?.(sid)?.members || []).map(m => m.sid))] }),
+    dispatchAccounts: () => dispatchAccountInventory(),
     pickClaudeAccount: () => { if (!claudeSubscriptionBackend()) return null; try { return claudeAccountStatus().recommendedId; } catch (error) { console.warn('[assistant] 挑号失败', error.message); return null; } },
     onAssistantTurnComplete: () => { phoneService?.kick?.(); setTimeout(() => phoneService?.kick?.(), 1200); },
     // ---- m3 会话健康与处置（2026-11-15，core/hub-assistant/health-wiring.js）----
@@ -2693,6 +3098,7 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     },
     closeSession: id => require('./core/company-ai-tasks').closeOwnedSession(sessionManager, id),
     isRiskFlagged: (kind, id) => accountRiskStore.reasonOf(kind, id),
+    manualBlock: (kind, id) => accountRiskStore.manualBlock(kind, id),
     requestAccount: (family, id, profileId) => (family === 'claude' ? claudeAccountSwitch : codexAccountSwitch).requestAccount(id, profileId),
     codexAccountOptions: id => codexAccountSwitch.accountOptions(id),
   });
@@ -2710,7 +3116,13 @@ if (require('./core/distribution').featureEnabled('assistant')) try {
     });
   }
   // HUB_ASSISTANT_PREWARM=0：不预热前台助理（启动测速脚本量「改前」用）。
-  assistantService.startWatching(process.env.HUB_ASSISTANT_PREWARM === '0' ? { prewarmDelayMs: -1 } : undefined);
+  {
+    const watchOptions = {};
+    if (process.env.HUB_ASSISTANT_PREWARM === '0') watchOptions.prewarmDelayMs = -1;
+    // 隔离测试可调心跳间隔（毫秒；0 关掉）。
+    if (/^\d+$/.test(process.env.HUB_ASSISTANT_KEEPALIVE_MS || '')) watchOptions.keepAliveMs = Number(process.env.HUB_ASSISTANT_KEEPALIVE_MS);
+    assistantService.startWatching(watchOptions);
+  }
 } catch (error) { console.error('[assistant] service unavailable:', error.message); }
 // 会话自动续跑 P0（core/auto-resume，2026-11-25）：回合结束时记下挂着的后台任务；Hub 重启或 CLI 重开后，
 // 判定通过就经同一个闭环提交入口发专用续跑语，结果进前台助理页的「自动续跑」卡。
@@ -2743,13 +3155,19 @@ try {
     report: event => assistantService?.autoResumeCards?.record(event),
   });
   require('./core/hub-assistant/user-input-marks').onMark((id, at, kind) => autoResume?.onUserInput(id, at, kind));
+  sessionManager.on('channel-turn-cut', event => {
+    if (!event?.sessionId) return;
+    autoResume?.resumeAfterCut(event).catch(error => console.warn('[auto-resume] 断线续跑失败', event.sessionId, error.message));
+  });
   if (assistantService?.autoResumeCards) assistantService.autoResumeCards.resumer = args => autoResume.resumeByUser(args);
   // 自动续跑 P1 巡逻器（只提醒、不自动发）：每 60 秒扫打开着的会话，疑似停住就进「当前概览 → 续跑」Tab、侧栏打标记。
   const patrol = autoResume.startPatrol({
     // 自动续次数、标红停手、熔断截止时间落盘：Hub 重启后接着算（第二批返工 1 第 4 条）。
     stateFile: path.join(getHubDataDir(), 'auto-resume', 'patrol-state.json'),
-    listSessions: () => [...sessionManager.sessions.values()].map(e => e && e.info).filter(s => s && s.id && s.status !== 'dormant' && s.transcriptPath && !s.hiddenFromSidebar)
-      .map(s => ({ id: s.id, kind: s.kind, title: s.title, transcriptPath: s.transcriptPath, runtimeBackend: s.runtimeBackend || null })),
+    // 结构化 Claude 不一定绑定过 transcriptPath：按原生 id 与工作目录推算它必写的那份记录（存在才算）。
+    listSessions: () => [...sessionManager.sessions.values()].map(e => e && e.info).filter(s => s && s.id && s.status !== 'dormant' && !s.hiddenFromSidebar)
+      .map(s => ({ s, transcriptPath: s.transcriptPath || structuredClaudeTranscriptPath(s) })).filter(x => x.transcriptPath)
+      .map(({ s, transcriptPath }) => ({ id: s.id, kind: s.kind, title: s.title, transcriptPath, runtimeBackend: s.runtimeBackend || null })),
     readEntries: file => require('./core/auto-resume/transcript-state').readTailEntries(file),
     facts: id => {
       const entry = sessionManager.sessions.get(id), info = entry?.info || {};
@@ -2758,7 +3176,9 @@ try {
       try { role = team?.teamOfLead?.(id) ? 'lead' : team?.teamOfMember?.(id) ? 'member' : null; } catch {}
       let needsInput = false;
       try { needsInput = require('./core/session-attention-state').sessionNeedsUserInput(sessionManager.getSession(id)); } catch {}
-      return { role, processAlive: !!(entry && entry.pty && !entry.confirmedExit), turnActive: !!sessionManager.isAgentTurnActive(id), needsInput,
+      const nativeDown = !!info.runtimeBackend && !!info.nativeRuntime && !['connected', 'unstarted'].includes(info.nativeRuntime.connection);
+      return { role, processAlive: !!(entry && entry.pty && !entry.confirmedExit) && !nativeDown,
+        turnActive: !!sessionManager.isAgentTurnActive(id) || channelSwitchInProgress(id), needsInput,
         userInputAt: require('./core/hub-assistant/user-input-marks').lastTypingAt(id) || 0, draftPending: !!promptOperations.hasDraft?.(id),
         intent: autoResume.store.intent(id), autoResumeDisabled: info.autoResumeDisabled === true,
         // 隔离端到端测试的 Hub 是不抢焦点的后台窗口：HUB_E2E_WINDOW_FOCUSED=1 时把窗口当作在前台（只在 CLAUDE_HUB_E2E=1 下生效）。
@@ -2884,7 +3304,8 @@ try {
       onChanged: () => sendToRenderer('company-assistant:changed', {}),
       // 手机对话（2026-10-18，core/company-assistant/phone.js 与 hub-tools.js）：助理用这些看会话、推进会话、卡住时替用户按键。
       getAllSessions: () => sessionManager.getAllSessions(),
-      listKnownSessions: () => lastPersistedSessions.map(meta => ({ ...meta, id: meta.hubId || meta.id })),
+      // filter 作用在原始条目上、复制之前：只要近期会话的调用方（手机、概览）不必每轮复制全部 3000 多条。
+    listKnownSessions: (filter) => { const out = []; for (const meta of lastPersistedSessions) if (meta && (!filter || filter(meta))) out.push({ ...meta, id: meta.hubId || meta.id }); return out; },
       readTerminalScreen: id => {
         const entry = sessionManager.sessions?.get?.(id);
         const text = sessionManager.getSessionBuffer(id);
@@ -2901,7 +3322,9 @@ try {
         if (!sessionManager.getSession(id)) throw new Error('会话未打开');
         const native = sessionManager.getNativeSession?.(id) || sessionManager.getNativeCodex?.(id);
         if (native?.interrupt) { await native.interrupt(); return; }
-        sessionManager.writeToSession(id, sessionManager.getNativeClaude?.(id) ? '\u0003' : '\x1b');
+        const nativeClaude = sessionManager.getNativeClaude?.(id);
+        if (nativeClaude?.interrupt) { await nativeClaude.interrupt(); return; }
+        sessionManager.writeToSession(id, '\x1b');
       },
       // 电脑前有没有人：键盘鼠标多少秒没动（「其他会话卡住」只在人不在电脑前时推到手机）。
       systemIdleSeconds: () => require('electron').powerMonitor.getSystemIdleTime(),
@@ -3029,34 +3452,56 @@ if (require('./core/distribution').featureEnabled('btwAsk')) try {
   registerBtwAskIpc(ipcMain, createBtwAskService({ sessionManager, getHubDataDir, sendToRenderer,
     watcher: groupChatDispatcher.getGroupChatWatcher() }));
 } catch (error) { console.error('[btw-ask] service unavailable:', error.message); }
+const quotaHoldOf = (() => { try { return require('./core/team-quota-hold').createQuotaHold({
+  getSession: id => sessionManager.getSession(id),
+  quotaRecord: id => claudeQuotaResume.snapshot(id),
+  transcriptPath: id => { const s = sessionManager.getSession(id); return s ? (s.transcriptPath || channelCollab.structuredClaudeTranscriptPath(s) || null) : null; },
+  // 首次所见证据对应的账号落盘：Hub 重启后不把旧报错绑到换上的新号（R1 P1-4）。
+  stateFile: path.join(getHubDataDir(), 'quota-hold', 'state.json'),
+  // 当前号用量读数明确有余量（5 小时、7 天都没到 100%）→ 报错属于换号前的旧号；读不到返回 null。
+  accountHasRoom: profile => {
+    const row = (accountProfileUsage.list().claude || []).find(r => r.profileId === profile);
+    const pct = w => (Number.isFinite(w?.pct) ? w.pct : null);
+    const a = pct(row?.usage5h), b = pct(row?.usage7d);
+    return a === null || b === null ? null : a < 100 && b < 100;
+  },
+}); } catch (error) { console.warn('[quota-hold] unavailable:', error.message); return null; } })();
 if (require('./core/distribution').featureEnabled('leadTeam')) try {
   const teamCommand = path.join(getHubDataDir(), 'team', process.platform === 'win32' ? 'hub-team.cmd' : 'hub-team.sh');
   global.__teamService = require('./main/team/service').createTeamService({
     autoApproveLeadsDefault: true,
-    getHubDataDir, sessionManager, sendToRenderer, logger: console,
+    getHubDataDir, sessionManager, sendToRenderer, logger: console, bootGate: bootResumeGate,
     // 前台可信派工链的组队代批；公司版不登记、不运行。
     taskGroups:require('./core/distribution').featureEnabled('accounts')?assistantService?.taskGroups:null,
     onAutoApproved:event=>assistantService?.noteTeamApproval(event),
+    // 孤儿转交给负责人的消息明确送达失败：回流前台告警队列（W5，core/hub-assistant/health-wiring.js）。
+    onLeadMessageFailed: event => assistantService?.care?.onLeadMessageFailed?.(event),
     // 启动中心「负责人」下拉把当前前台排第一（助理绑定的会话，换会话或换后端后自动跟着变）。
     frontSessionId:()=>assistantService?.store?.get('sessionId')||null,
     // get-hub-config（普通新建）的同一配置源，包含最新默认账号。
     getConfig: () => require('./core/codex-global-account').currentConfig(),
     createSession: request => sessionOperations.createSession(request),
     submitPrompt: (sessionId, text) => promptOperations.submitPrompt(null, { sessionId, text, waitForCliReady: true }),
+    // 送达待核对按原生记录对账（负责人 #301）：Claude 终端会话的 transcriptPath，结构化 Claude 按原生 id 推算；其余后端读不到返回 null。
+    nativeTranscriptPath: sid => { const s = sessionManager.getSession(sid); return s ? (s.transcriptPath || channelCollab.structuredClaudeTranscriptPath(s) || null) : null; },
+    quotaHoldOf,
     injectPrompt: createRunningInjector({ sessionManager, transcriptTap, groupChatWatcher: groupChatDispatcher.getGroupChatWatcher() }),
     restartSession: (id, overrides) => sessionOperations.restartSession(id, overrides || null),
     listAccounts: () => {
       if(require('./core/distribution').target==='company')return require('./main/team/codeagent-accounts').listTeamAccounts({dataDir:getHubDataDir(),sessionManager});
       const usage = accountProfileUsage.list(), claude = usage.claude || [];
       const ranking = require('./core/claude-launch-recommend').rankClaudeAccounts({ accounts: claude, sessions: sessionManager.getAllSessions(),
-        flagged: accountRiskStore.reasonMap('claude', claude.map(a => a.profileId)) });
+        flagged: accountRiskStore.reasonMap('claude', claude.map(a => a.profileId)), shared: accountRiskStore.shareMap('claude', claude.map(a => a.profileId)) });
       const pick = claudeAccountStatus();
       return { ...require('./core/team-account-options').teamAccountOptions({ usage, ranking,
         backends:{claude:getHubConfig().claudeBackend,codex:getHubConfig().codexBackend},
         codexProfiles: require('./core/codex-global-account').currentConfig().codexSubscriptionProfiles,
         antigravityProfiles: getHubConfig().antigravitySubscriptionProfiles,
         antigravityDefault: getHubConfig().antigravitySubscriptionProfile,
-        sessions: sessionManager.getAllSessions(), isFlagged: (kind, id) => accountRiskStore.reasonOf(kind, id) }),
+        claudeDefault: require('./core/codex-global-account').currentConfig().claudeSubscriptionProfile || '',
+        sessions: sessionManager.getAllSessions(), isFlagged: (kind, id) => accountRiskStore.reasonOf(kind, id),
+        shareOf: (kind, id) => accountRiskStore.shareOf(kind, id), blockedOf: accountBlockedOf,
+        penaltyOf: (kind, id) => accountPenaltyStore.penaltyOf(kind, id) }),
         order: pick.order, lowQuota: pick.lowQuota, accountStatus: require('./core/claude-account-pick').describeStatus(pick).accounts };
     },
     commandPath: () => teamCommand,
@@ -3095,12 +3540,24 @@ if (require('./core/distribution').featureEnabled('leadTeam')) try {
 // 依赖前台服务（feature assistant），公司版前台关着，这里不写命令、不起服务。
 if (assistantService && require('./core/distribution').featureEnabled('assistant')) try {
   global.__hubCliService = require('./core/hub-cli/service').createHubCliService({ assistant: assistantService, team: global.__teamService || null,
-    dataDir: getHubDataDir(), getConfig: () => require('./core/hub-config').getConfig(),
-    isAgentTurnActive: id => sessionManager.isAgentTurnActive(id) });
-  require('./main/team/command-shim').writeTeamCommand(path.join(getHubDataDir(), 'team', process.platform === 'win32' ? 'hub.cmd' : 'hub.sh'), {
-    nodeExecutable: process.versions.electron ? process.execPath : 'node', runAsNode: !!process.versions.electron,
-    script: path.join(__dirname, 'scripts', 'hub.js'),
-  });
+    dataDir: getHubDataDir(), getConfig: () => require('./core/hub-config').getConfig(), quotaHoldOf,
+    isAgentTurnActive: id => sessionManager.isAgentTurnActive(id),
+    // hub session resolve：结果不明由派它的会话 / 组队负责人代为处置（同 channel:resolve-unknown）。
+    resolveChannel: (id, action, card) => channelCollab.resolveUnknownFor(id, action, card),
+    describeActivity: id => { const A = require('./core/channel/session-activity'); return A.activityText(A.describe(sessionManager, id)); },
+    // W10a 排队回执：结构化明细（是否卡审批、终端最近输出时刻），回执里说人话。
+    describeActivityDetail: id => { const A = require('./core/channel/session-activity'); const d = A.describe(sessionManager, id); return { text: A.activityText(d), waiting: !!d?.waiting, waitingText: d?.waitingText || '', structured: !!d?.structured, lastOutputAt: d?.lastOutputAt || 0, phase: d?.phase || null }; },
+    // hub session close（2026-11-29）：与侧栏「关闭」同一个可恢复关闭入口。
+    closeSession: (id, options) => sessionManager.closeSessionRecoverably(id, options), focusedId: () => sessionManager.focusedSessionId,
+    // 卡片「等待回执」：本会话发出、还在等的回复与没送达的消息，变了才推给界面（2026-12-02）。
+    onWaitsChanged: waits => sendToRenderer('hub-cli:waits', waits) });
+  ipcMain.handle('hub-cli:waits', () => { try { return global.__hubCliService.waits(); } catch { return {}; } });
+  global.__teamService?.setHubNotes(global.__hubCliService.teamNotes);
+  const hubShim = { nodeExecutable: process.versions.electron ? process.execPath : 'node', runAsNode: !!process.versions.electron,
+    script: path.join(__dirname, 'scripts', 'hub.js') };
+  require('./main/team/command-shim').writeTeamCommand(path.join(getHubDataDir(), 'team', process.platform === 'win32' ? 'hub.cmd' : 'hub.sh'), hubShim);
+  // 会话 PATH 里的 hub（session-manager _applyHubCliEnv 把 team/bin 放到 PATH 最前）。
+  require('./main/team/command-shim').writeCommandBin(path.join(getHubDataDir(), 'team', 'bin'), 'hub', hubShim);
   // 组队指路要读的 hub-driver：随包带了就装进各 CLI 的 skill 目录（手放的、改过的不动，core/team-guide.js）。
   try { require('./core/team-guide').installBundled(); } catch (error) { console.warn('[team-guide] 安装 hub-driver 失败：', error.message); }
   // 经 hub 建出的会话与组队成员一样在后台启动、恢复，不继承光标。
@@ -3110,9 +3567,32 @@ if (assistantService && require('./core/distribution').featureEnabled('assistant
   });
   global.__hubCliService.start();
 } catch (error) { console.error('[hub-cli] service unavailable:', error.message); }
+// 没有 hub 命令服务（公司版前台关着）时，组队也要有防繁殖护栏：层数按树、自动建出的负责人招人扣每小时名额（2026-12-07 复审 r2 #5）。
+if (!global.__hubCliService && global.__teamService) try {
+  global.__teamService.setLineageGuard(require('./core/team-lineage-lite').createLiteLineageGuard({ dataDir: getHubDataDir(), team: global.__teamService,
+    getConfig: () => require('./core/hub-config').getConfig() }));
+} catch (error) { console.error('[team] lineage guard unavailable:', error.message); }
+// 「定时」Tab（2026-12-02）：到点唤醒会话、新开会话或后台跑命令 + Hub 自带定时总览；执行复用前台 execute()，按前台助理开关启用。
+if (assistantService && require('./core/distribution').featureEnabled('assistant')) try {
+  global.__timerTasks = require('./main/timer-tasks-main').setupTimerTasks({ ipcMain, assistantService, getHubDataDir,
+    getConfig: () => require('./core/hub-config').getConfig(), getSession: id => sessionManager.getSession(id), getWindow: () => mainWindow });
+} catch (error) { console.error('[timer-tasks] 未启动：', error.message); }
+// W10a 事件驱动（2026-11-30）：回合结束 / 被停 / 出错 / 后台续跑时立即踢一脚组队队列与 hub 队列，--watch 直接取完成事件正文。
+// 注册在 982–1280 行主监听之后，天然排在 sessionManager.noteAgentTurnFinished 之后；只踢不投，定时拍照旧兜底。
+for (const evType of ['turn-complete', 'turn-aborted', 'turn-error', 'turn-pending']) {
+  transcriptTap.on(evType, ev => {
+    try { global.__teamService?.onTurnEvent?.(evType, ev); } catch (error) { console.warn('[team] onTurnEvent', error.message); }
+    try { global.__hubCliService?.onTurnEvent?.(evType, ev); } catch (error) { console.warn('[hub-cli] onTurnEvent', error.message); }
+  });
+}
 // 原生 Claude 额度看门狗。同样依赖 sendToPty 的 _deps，所以排在这之后。
 claudeQuotaResume.start();
 claudeAccountSwitch.start();
+// 后台视图录制保留期（2026-12-03 轻量化）：7 天没写过、本进程也没打开的录制库删掉；启动后 3 分钟与每天一次，在 worker 线程里跑。
+try {
+  require('./core/backstage-retention').scheduleBackstageRetention({ dataDir: getHubDataDir(),
+    openFiles: () => require('./core/codex-backstage-store').CodexBackstageStore.openFiles() });
+} catch (error) { console.warn('[backstage-retention] 未启动：' + error.message); }
 try {
   tokenPlanFallback = require('./main/token-plan-fallback-controller').createTokenPlanFallbackController({
     sessionManager, getConfig: getHubConfig, dataDir: getHubDataDir(),
@@ -3129,7 +3609,7 @@ try {
 try {
   softCompact = require('./main/soft-compact-controller').createSoftCompactController({
     sessionManager,
-    claimContinue: id => { try { const c = require('./core/auto-resume/claims'); const r = c.claimSession(getHubDataDir(), id, 'soft-compact'); return r.ok ? r : { ...r, label: c.ownerLabel(r.by) }; } catch (error) { return { ok: false, by: 'error', label: '另一条续跑通道', error: error.message }; } },
+    claimContinue: (id, token = null) => { try { const c = require('./core/auto-resume/claims'); const r = c.claimSession(getHubDataDir(), id, 'soft-compact', { token }); return r.ok ? r : { ...r, label: c.ownerLabel(r.by) }; } catch (error) { return { ok: false, by: 'error', label: '另一条续跑通道', error: error.message }; } },
     releaseContinue: (id, token) => { try { return require('./core/auto-resume/claims').releaseSession(getHubDataDir(), id, token); } catch { return false; } },
     isBusy: (sessionId, stoppedAt) => require('./main/soft-compact-controller').turnStartedSince(sessionManager, sessionId, stoppedAt) || promptOperations.isAssistantSubmissionPending(sessionId),
     quotaPlan: sessionId => claudeQuotaPrecompact?.planFor(sessionId) || null,
@@ -3198,7 +3678,31 @@ const bootState = bootOwners.editSessions([], () => stateStore.loadAndSelfHeal({
 // loadAndSelfHeal 内部已经把 cleanShutdown 翻成 false（运行中状态），
 //   bootWasCleanShutdown 是它额外暴露的"原始盘上值"，告知是否上次优雅退出。
 const bootWasClean = !!bootState.bootWasCleanShutdown;
-let lastPersistedSessions = Array.isArray(bootState.sessions) ? bootState.sessions : [];
+// 冷热分离（core/session-cold-store.js，2026-12-03 #133）：已休眠且 14 天没动的会话存进 state-cold.json，
+// 不进每次存盘和界面刷新；主进程这里仍保留全量，按 id 查、搜索、恢复、组队叫醒照旧。
+// 回退：config.json runtime.sessionColdStore=false（或环境变量 HUB_SESSION_COLD_STORE=0），下次启动全部回暖。
+const sessionColdStore = (() => {
+  let enabled = process.env.HUB_SESSION_COLD_STORE !== '0';
+  try { if (require('./core/hub-config').readConfigJsonForUpdate()?.runtime?.sessionColdStore === false) enabled = false; } catch {}
+  return require('./core/session-cold-store').createColdStore({ dir: path.dirname(stateStore.STATE_FILE), stateFile: stateStore.STATE_FILE, enabled });
+})();
+let lastPersistedSessions = (() => {
+  const all = Array.isArray(bootState.sessions) ? bootState.sessions : [];
+  try {
+    // 启动时没有在跑的会话；别的 Hub 正打开的不冻（它是那边的活会话）。
+    // 群聊成员名单也传进去：丢了 meetingId 的成员要等后面 restoreMissingMeetingIds 才补回，这里按名单先排除。
+    const out = sessionColdStore.boot(all, {
+      isLive: id => !!bootOwners.owner(id),
+      meetings: bootState.meetings,
+      teams: global.__teamService?.listTeams?.() || undefined,
+    });
+    stateStore.setColdStore(sessionColdStore);
+    return out;
+  } catch (error) {
+    console.warn('[cold-store] 启动分冷热失败，本次按全量运行：', error.message);
+    return all;
+  }
+})();
 // 休眠会话的资料（2026-11-26 重启续跑事故）：先读每会话一份的备份文件（sid 类字段最新），没有就用总表 state.json 里的那条。
 // 每会话文件只覆盖少数会话（11-26 生产 2926 个会话里只有 31 个有文件）；只读文件会把休眠会话误判成「已删除」——
 // 重启卡「全部继续」21 个里 12 个因此没发、hub session send 报「目标会话已不存在」、自动续跑与团队叫醒同样找不到。
@@ -3209,7 +3713,21 @@ function savedSessionMeta(id) {
   try { if (stateStore.wasRemovedSession(id)) return null; } catch {}
   const file = require('./core/session-store').loadSessionFile(id, { strict: true });
   if (file) return file;
-  const row = (Array.isArray(lastPersistedSessions) ? lastPersistedSessions : []).find(s => s && (s.hubId || s.id) === id);
+  let rows = [];
+  try { rows = Array.isArray(lastPersistedSessions) ? lastPersistedSessions : []; } catch { rows = []; }
+  // 总表按 id 建索引（2026-11-30 卡顿 RSI）：助理定时核对要对 3500+ 个会话逐个取资料，原来每个都线性 find，
+  // 一次核对主进程卡约 0.5 s。总表数组只会整体替换（setLastPersistedSessions），条目原地改字段不影响索引；
+  // 数组换了或长度变了就重建。索引挂在函数自身上，函数单独拿出来跑（单测）也成立。
+  let row = null;
+  if (rows.length) {
+    let index = savedSessionMeta._rowIndex;
+    if (!index || index.rows !== rows || index.size !== rows.length) {
+      const map = new Map();
+      for (const s of rows) { const key = s && (s.hubId || s.id); if (key && !map.has(key)) map.set(key, s); }
+      index = savedSessionMeta._rowIndex = { rows, map, size: rows.length };
+    }
+    row = index.map.get(id) || null;
+  }
   return row ? { ...row, hubId: row.hubId || id } : null;
 }
 // 2026-07-29 三方审查（Kimi 发现）：healPersistedCwds 自 2026-05 引入以来只被 import、
@@ -3317,6 +3835,15 @@ registerMeetingTimelineIpc(ipcMain, {
 });
 
 function buildSessionSearchSnapshot() {
+  // 组队服务还没就绪或读取出错时沿用上一份名单：名单一空，几百个成员会话会被移进移出、整批重建。
+  let subordinate = buildSessionSearchSnapshot.lastSubordinate || null;
+  if (global.__teamService && global.__hubCliService) {
+    try {
+      subordinate = require('./core/session-hierarchy')
+        .subordinateSessionIdsFromServices(global.__teamService, global.__hubCliService);
+      buildSessionSearchSnapshot.lastSubordinate = subordinate;
+    } catch (error) { console.warn('[session-search] member list unavailable:', error && error.message); }
+  }
   const sessionsById = new Map();
   for (const session of lastPersistedSessions || []) {
     const id = session && (session.hubId || session.id);
@@ -3325,6 +3852,9 @@ function buildSessionSearchSnapshot() {
   for (const session of sessionManager.getAllSessions()) {
     const id = session && (session.hubId || session.id);
     if (id) sessionsById.set(String(id), { ...sessionsById.get(String(id)), ...session, hubId: String(id) });
+  }
+  if (subordinate && subordinate.size) {
+    for (const [id, session] of sessionsById) if (subordinate.has(id)) sessionsById.set(id, { ...session, searchExcluded: true });
   }
   return {
     sessions: [...sessionsById.values()],
@@ -3337,12 +3867,42 @@ function buildSessionSearchSnapshot() {
 registerArchiveIpc(ipcMain, {
   searchService: sessionSearchService,
   getSearchSnapshot: buildSessionSearchSnapshot,
+  getExcludedHubSessionIds: () => require('./core/session-hierarchy')
+    .subordinateSessionIdsFromServices(global.__teamService, global.__hubCliService),
 });
-registerSessionReferenceIpc(ipcMain, {
+const sessionReferenceIpc = registerSessionReferenceIpc(ipcMain, {
   searchService: sessionSearchService,
   getSearchSnapshot: buildSessionSearchSnapshot,
   getMeeting: meetingId => meetingManager.getMeeting(meetingId),
   onResolved: (filePath, sessionId) => referenceHandoff.noteResolved(filePath, sessionId),
+});
+// 右键「分享给同事」（2026-12-01）：复用引用会话的解析，生成给同事 Agent 的 md + 人话卡片网页。
+registerSessionShareIpc(ipcMain, {
+  resolveReference: sessionReferenceIpc.resolve,
+  // 号池里按额度推荐的顺序给账号环境：先借该号最近活跃会话的运行目录（令牌在那里刷新，登录目录的凭据常已过期），
+  // 不够再退回登录目录。环境构造沿用会话启动口径（账号网络出口 + 运行目录变量），专用出口配置缺失的号直接跳过，绝不退到公共代理。
+  claudeEnvCandidates: () => {
+    const status = claudeAccountStatus();
+    const ids = [...new Set([status.recommendedId, ...(status.order || [])].filter(Boolean))];
+    const config = getHubConfig();
+    const tools = require('./core/claude-subscription-profiles');
+    const share = require('./core/session-share');
+    const { sideEnv } = require('./core/claude-native-btw');
+    const labels = new Map((status.rows || []).map(r => [r.id, r.label]));
+    const out = [];
+    for (const c of share.claudeSessionCandidates(sessionManager.getAllSessions(), { profileOrder: ids })) {
+      try { out.push({ label: labels.get(c.claudeProfile) || c.claudeProfile, env: share.runtimeEnvFor(c, { config }) }); }
+      catch (error) { console.warn('[session-share] skip runtime ' + c.claudeProfile + ':', error && error.message); }
+    }
+    for (const id of ids) {
+      if (out.length >= 3) break;
+      try { out.push({ label: labels.get(id) || id, env: sideEnv({ claudeConfigDir: tools.resolveProfile(config, id).home, claudeProfile: id }, process.env, { config }) }); }
+      catch (error) { console.warn('[session-share] skip account ' + id + ':', error && error.message); }
+    }
+    // 号池有号却一个都没过出口核验：停下，不退到默认环境（Codex 三审）。只有真没号池时才由调用方用默认登录。
+    if (ids.length && !out.length) throw new Error('号池里的账号都没能确认网络出口');
+    return out;
+  },
 });
 // Let the renderer and hook server finish their latency-sensitive boot path
 // before the worker starts walking transcript directories. Querying search
@@ -3414,8 +3974,10 @@ transcriptTap.on('prompt-submitted', () => { lastPromptSubmittedAt = Date.now();
 //   stateStore.markRemovedSession 把 id 推到 state-store 的 removed set，
 //   merge 时显式删除——不依赖"内存里没有 = 删了"，避免多 Hub 启动期间互相把对方
 //   未感知到的条目抹掉。
-let _lastPersistedSessionIds = new Set(lastPersistedSessions.map(s => s.hubId).filter(Boolean));
+// 只记热会话：界面的存盘清单里本来就没有冷会话，不能把它们当「这轮缺席 = 已删除」。
+let _lastPersistedSessionIds = new Set(lastPersistedSessions.map(s => s.hubId).filter(id => id && !sessionColdStore.isCold(id)));
 let _lastPersistedMeetingIds = new Set(bootMeetings.map(m => m && m.id).filter(Boolean));
+try { progressCards?.tick?.(); } catch {}
 
 registerPersistenceIpc(ipcMain, {
   sessionManager,
@@ -3432,7 +3994,8 @@ registerPersistenceIpc(ipcMain, {
   setLastPersistedMeetingIds: (ids) => { _lastPersistedMeetingIds = ids; },
   setLastPersistedMeetings: (meetings) => { lastPersistedMeetings = meetings; },
   setLastPersistedSessionIds: (ids) => { _lastPersistedSessionIds = ids; },
-  setLastPersistedSessions: (sessions) => { lastPersistedSessions = sessions; },
+  setLastPersistedSessions: (sessions) => { lastPersistedSessions = sessionColdStore.withCold(sessions); },
+  sessionColdStore,
   stateStore,
 });
 
@@ -3442,7 +4005,7 @@ const hubRestart = require('./main/ipc/hub-restart-handlers').registerHubRestart
   app, sessionManager, meetingManager, sessionStore, stateStore, getHubDataDir,
   resumeSession, groupChatDispatcher, sendToRenderer, shutdown:beginGracefulHubShutdown, transcriptTap,
   onBackgroundRestore: id => autoResume?.expectBackground(id),  // 返回撤销函数：恢复失败时立刻撤掉
-  relaunchHub: relaunchHubClean,
+  relaunchHub: relaunchHubClean, bootGate: bootResumeGate,
   flushState:clean => stateStore.saveForRestart({version:1,cleanShutdown:clean,
     sessions:lastPersistedSessions,meetings:meetingManager.getAllMeetings(),immersiveByMeeting:_immersiveByMeeting}),
 });
@@ -3666,6 +4229,9 @@ const hookServer = http.createServer((req, res) => {
       res.writeHead(202); res.end('{"ignored":"codex-native-only"}'); return;
     }
     if (isHook && hookTargetSession?.runtimeBackend === 'claude-stream-json') {
+      // 状态以结构化协议为准；但自动续跑的信号（后台任务快照、CLI 重开、等用户、鉴权失败）只有 hook 带，照样记上。
+      try { channelCollab.feedStructuredHook(req.url.slice('/api/hook/'.length), parsed, hookTargetSession, Date.now()); }
+      catch (error) { console.warn('[auto-resume] 结构化 hook 记录失败', error && error.message); }
       res.writeHead(202); res.end('{"ignored":"native-protocol-authority"}'); return;
     }
     if (parsed.sessionId && hookTargetSession) {
@@ -3762,7 +4328,7 @@ const hookServer = http.createServer((req, res) => {
           }
           // 自动续跑：CLI 进程起来了（Hub 重启后的恢复、休眠恢复、换号重开、手动重连都会走到这里）。
           // 有后台任务快照的会话按判定续跑；换号分叉出的新身份记下来源，判定时认作同一段对话。
-          if (event === 'session-start' && !parsed.agentId && verdict.action !== 'ignore' && autoResume) {
+          if (event === 'session-start' && !parsed.agentId && verdict.action !== 'ignore' && autoResume && !channelSwitchInProgress(parsed.sessionId)) {
             try {
               autoResume.onCliStarted(parsed.sessionId, { ccSessionId: incomingClaudeSessionId || null, source: parsed.source || null, at: eventAt,
                 forkedFrom: verdict.action === 'rebind' ? boundClaudeSessionId || null : null });
@@ -3830,7 +4396,10 @@ const hookServer = http.createServer((req, res) => {
         }
         if (!isSubagentContext && event === 'stop' && parsed.transcriptPath) {
           claudeAccountSwitch.onCompleted({ sessionId: parsed.sessionId, nativeSessionId: incomingClaudeSessionId,
-            promptId: parsed.promptId || null, turnId: parsed.turnId || null, at: eventAt });
+            promptId: parsed.promptId || null, turnId: parsed.turnId || null, at: eventAt,
+            // 终端会话回合结束时还挂着的后台任务 / 定时任务：引擎会自己醒，账号巡检据此到期前续令牌（2026-12-06）。
+            backgroundTasks: Array.isArray(parsed.backgroundTasks) ? parsed.backgroundTasks : [],
+            sessionCrons: Array.isArray(parsed.sessionCrons) ? parsed.sessionCrons : [] });
           void transcriptTap.notifyClaudeStop(parsed.sessionId, parsed.transcriptPath, { turnId: parsed.turnId || parsed.promptId || null });
           if (isCodeAgentKind(hookTargetSession.kind)) void observeCodeAgentModel(parsed.sessionId, {}, parsed.transcriptPath, 'stop-hook');
           if (softCompact) void softCompact.onStop(parsed.sessionId, { transcriptPath: parsed.transcriptPath, lastAssistantMessage: parsed.lastAssistantMessage, stoppedAt: eventAt })
@@ -3838,11 +4407,7 @@ const hookServer = http.createServer((req, res) => {
         }
         // 自动续跑快照：回合结束时还挂着的后台任务（没有就清掉）；之后的新回合、授权弹窗、鉴权报错都记到快照上。
         if (!isSubagentContext && autoResume && isClaudeFamily(String(hookTargetSession.kind || '').replace(/-resume$/, ''))) {
-          if (event === 'stop') autoResume.onStop({ sessionId: parsed.sessionId, ccSessionId: incomingClaudeSessionId || boundClaudeSessionId || null,
-            tasks: parsed.backgroundTasks, turnId: parsed.turnId || parsed.promptId || null, at: eventAt });
-          else if (event === 'prompt') autoResume.onPrompt(parsed.sessionId, eventAt);
-          else if (event === 'notification' && /^(permission_prompt|agent_needs_input|elicitation_dialog|elicitation_url_dialog)$/.test(parsed.notificationType || '')) autoResume.onNeedsInput(parsed.sessionId, eventAt);
-          else if (event === 'stop-failure' && /auth|401|403|login|credential|oauth/i.test(`${parsed.error || ''} ${parsed.errorDetails || ''}`)) autoResume.onAuthError(parsed.sessionId, eventAt);
+          channelCollab.feedTurnSignal(event, parsed, incomingClaudeSessionId || boundClaudeSessionId || null, eventAt);
         }
         if (!isSubagentContext && event === 'stop-failure') {
           transcriptTap.notifyClaudeError(parsed.sessionId, {
@@ -4095,8 +4660,36 @@ const claudeAccountRefresh = {
   refresh: () => claudeRefresher().refresh(),
   stop: () => {for(const r of claudeRefreshers.values())r.stop();},
 };
-app.on('browser-window-focus', () => { void claudeAccountRefresh.tick('focus'); });
-app.on('will-quit', () => { claudeAccountRefresh.stop(); });
+// 结构化 Claude 会话的额度实时刷新（2026-11-30，main/usage/claude-native-usage-live.js）：
+// 引擎流里的 rate_limit_event 和每轮结束后的 get_usage，按会话自己的账号记账，
+// 与状态栏同一份缓存、同一条 status-event，右栏随之重读。
+const claudeNativeUsageLive = require('./main/usage/claude-native-usage-live').createClaudeNativeUsageLive({
+  getSession: id => sessionManager.getSession(id),
+  getNative: id => sessionManager.getNativeClaude?.(id),
+  listSessions: () => sessionManager.getAllSessions(),
+  scopeOf: session => session.claudeUsageScope || currentClaudeScope(session.claudeProfile || 'default'),
+  parseEvent: require('./core/claude-native-usage').claudeAccountUsageFromRateLimitEvent,
+  accept: (scope, snapshot, sessionId) => {
+    const filtered = claudeFilter(scope).filter(snapshot.usage5h, snapshot.usage7d);
+    if (!filtered.anyAccepted) return null;
+    cacheAccountUsage({ usage5h: filtered.usage5h, usage7d: filtered.usage7d, ts: snapshot.observedAt }, scope);
+    accountProfileUsage.observed('claude', scope);
+    sendToRenderer('status-event', { sessionId, claudeScope: scope, usage5h: filtered.usage5h,
+      usage7d: filtered.usage7d, observedAt: snapshot.observedAt });
+    return filtered;
+  },
+});
+sessionManager.on('claude-native-rate-limit', event => {
+  try { claudeNativeUsageLive.onRateLimit(event.sessionId, event.info); }
+  catch (error) { console.warn('[claude-usage] rate limit event failed:', error.message); }
+});
+sessionManager.on('native-agent-lifecycle', event => {
+  if (event.type !== 'agent-turn-complete' || event.signalSource !== 'claude-stream-json') return;
+  try { claudeNativeUsageLive.onTurnComplete(event.sessionId, event); }
+  catch (error) { console.warn('[claude-usage] turn-end refresh failed:', error.message); }
+});
+app.on('browser-window-focus', () => { void claudeAccountRefresh.tick('focus'); try { require('./core/hub-assistant/user-input-marks').markPresence(Date.now()); } catch {} });
+app.on('will-quit', () => { claudeAccountRefresh.stop(); claudeNativeUsageLive.stop(); try { claudeAccountSwitch.stop(); } catch {} try { require('./core/agy-acp-pool').disposeDefaultPool({ sync: true }); } catch {} });
 
 function refreshClaudeAccountUsageFromStatuslineCache(scope = currentClaudeScope()) {
   const before = claudeCache(scope);
@@ -4227,7 +4820,9 @@ async function refreshDeepSeekAccountBalanceLive() {
 
 const tokenPlanUsage = createTokenPlanUsageService({
   configDir: isIsolatedHub() ? path.join(getHubDataDir(), 'bailian') : undefined,
-  backgroundIntervalMs: Number(process.env.HUB_TOKEN_PLAN_POLL_MS) || 60_000,
+  // 2026-12-02 卡顿排查：每分钟拉起一个百炼 CLI（Electron 进程），Windows 上创建进程同步卡主进程 0.1–1.7 秒；
+  // 后台改 5 分钟一次，改道判断和手动刷新仍是强制即时读（readUsage / 刷新按钮）。
+  backgroundIntervalMs: Number(process.env.HUB_TOKEN_PLAN_POLL_MS) || 300_000,
 });
 
 async function refreshTokenPlanUsage(force = false) {
@@ -4307,8 +4902,9 @@ ipcMain.handle('full:install-claude', () => {
 });
 ipcMain.handle('claude:launch-ranking', () => require('./core/claude-launch-recommend').rankClaudeAccounts({
   accounts: accountProfileUsage.list().claude, sessions: sessionManager.getAllSessions(),
-  flagged: accountRiskStore.reasonMap('claude', accountProfileUsage.list().claude.map(a => a.profileId)) }));
-require('./main/ipc/account-risk-handlers').registerAccountRiskIpc(ipcMain, { store: accountRiskStore, sendToRenderer });
+  flagged: accountRiskStore.reasonMap('claude', accountProfileUsage.list().claude.map(a => a.profileId)),
+  shared: accountRiskStore.shareMap('claude', accountProfileUsage.list().claude.map(a => a.profileId)) }));
+require('./main/ipc/account-risk-handlers').registerAccountRiskIpc(ipcMain, { store: accountRiskStore, sendToRenderer, penalty: accountPenaltyStore, relogin: claudeReloginMap });
 ipcMain.handle('refresh-account-profile-usage', (_event, options = {}) => accountProfileUsage.refresh(options));
 const codexPassiveQuota=require('./main/usage/codex-passive-quota').createCodexPassiveQuota({
   resolveScope:profileId=>{
@@ -4330,7 +4926,7 @@ const codexPassiveQuota=require('./main/usage/codex-passive-quota').createCodexP
       ...(scope.scopeKey===currentCodexUsageScope().scopeKey?{codex:codexUsageForDisplay(scopedCodexAccountUsage(scope))}:{})});
   },
 });
-// 用完后看板也要跟上；另有 30 分钟一次的非强制兜底读取。挂在 startAgentScanner 的 5 秒扫描上。
+// 用完后看板也要跟上；另有 30 分钟一次的非强制兜底读取。挂在 startAgentScanner 的按需扫描上（回合结束、回到窗口、60 秒兜底）。
 const usageActivityRefresh = (() => {
   const tools = require('./main/usage/usage-activity-refresh');
   const agyTools = require('./core/antigravity-subscription-profiles');
@@ -4351,11 +4947,17 @@ const usageActivityRefresh = (() => {
       for (const key of ['usage5h', 'usage7d']) windows[key] = data[key] ? { ...data[key], observedAt: times[key] || data.observedAt } : null;
       return codexPassiveQuota.observe(scope, windows, { observedAt: Math.max(data.observedAt || 0, times.usage5h || 0, times.usage7d || 0) });
     },
-    agyProfiles: () => antigravityProfilesUsage.profiles().map(p => {
+    agyProfiles: () => require('./core/antigravity-subscription-profiles').batch(() => antigravityProfilesUsage.profiles().map(p => {
       try { return agyTools.resolveProfile(getHubConfig(), p.id); } catch { return null; }
-    }).filter(Boolean),
+    }).filter(Boolean)),
     agyActivityAt: profile => tools.latestConversationAt(path.join(profile.configDir, 'conversations')),
     agyReadingAt: profile => (accountProfileUsage.list().antigravity.find(row => row.profileId === profile.id) || {}).lastSeen || 0,
+    // 一轮只列一次读数（原来每个账号各调一次 list）
+    agyReadings: () => new Map((accountProfileUsage.list().antigravity || []).map(row => [row.profileId, row.lastSeen || 0])),
+    // 正在跑的 Hub 会话用的 Antigravity 账号：这些 20 秒查一次，其余 5 分钟一次
+    agyActiveIds: () => sessionManager.listSessions()
+      .filter(s => s && (s.antigravityProfile || s.runtimeBackend === 'agy-acp') && s.status !== 'dormant' && s.status !== 'exited')
+      .map(s => s.antigravityProfile || 'default'),
     refreshAgy: async profile => {
       const rows = await accountProfileUsage.refresh({ provider: 'antigravity', profileId: profile.id, force: true });
       publishAccounts();
@@ -4445,7 +5047,9 @@ const launchAuth = new (require('./core/launch-auth').LaunchAuth)({accounts:acco
   getConfig:()=>require('./core/codex-global-account').currentConfig(),
   notify:result=>sendToRenderer('launch-auth-status',result),
   // 会员到期、风控封禁、登录过期（暂缓）的号：启动会话直接拦下并写原因，不探测、不提醒授权。
-  blocked:id=>{const m=/^(claude|codex)(?:-(.+))?$/.exec(String(id||''));return m?accountRiskStore.manualBlock(m[1],m[2]||'default'):'';}});
+  // Antigravity 的连接号是 gemini-cli（默认号）或 gemini-<id>（2026-11-29 审查补齐）。
+  blocked:id=>{const text=String(id||'');if(text==='gemini-cli')return accountRiskStore.manualBlock('gemini','default');
+    const m=/^(claude|codex|gemini)(?:-(.+))?$/.exec(text);return m?accountBlockedOf(m[1],m[2]||'default'):'';}});
 sessionManager.on('codex-session-updated',session=>{
   const failure=session.nativeActionError || session.nativeRuntime?.reason || session.cliRuntime?.reason;
   if (failure) void launchAuth.recover(session.kind,{...session,model:session.currentModel?.id},failure);
@@ -4458,6 +5062,7 @@ if (require('./core/distribution').featureEnabled('accounts')) {
   require('./main/ipc/token-usage-handlers').registerTokenUsageIpc(ipcMain, tokenUsage);
   tokenUsage.start();
   app.on('before-quit', () => tokenUsage.dispose());
+  global.__disposeTokenUsageOnForceExit = () => tokenUsage.dispose();
 }
 // The account page: one Hub Chrome holds every web login; CLIs report their own token files.
 hubAccountsService = new (require('./core/hub-accounts').HubAccounts)({
@@ -4511,6 +5116,53 @@ try {
 require('./main/ipc/session-scenes-handlers').registerSessionScenesIpc(ipcMain,{dataDir:getHubDataDir(),shell});
 // 主题资源只在用户点击时联网；加载和切换不影响任何 CLI 会话。
 require('./main/ipc/appearance-handlers').registerAppearanceIpc(ipcMain, { dataDir: getHubDataDir(), sendToRenderer });
+// 一键更新（2026-10-13，公司版）：只有发行目标写了下载源才开启；主仓库没有这个入口。
+// 2026-11-28 队员版也要一键更新（自家服务器 s- 专用目录，见 community/targets/squad/target.json 的 update）：
+// 更新本体不再整段按纯净版剥离。纯净版、公开版的发行标记里没有 update，这段不会运行，也不带任何地址；
+{
+  const distribution = require('./core/distribution');
+  if (distribution.updateConfig) {
+    try {
+      const { createAppUpdateController, registerAppUpdateIpc } = require('./main/app-update-controller');
+      let memberUpgrade = false, editionChannel = null;
+      // 自家阿里云被公司网络放行页拦住时自动放行（2026-10-29 用户选「默认开、无感」）：检查更新与一键反馈共用一个放行器，
+      // 只对更新配置里的自家主机生效，在看不见的窗口里打开自家的放行小页面点一次，不弹窗、不抢焦点。
+      const ownHosts = require('./core/own-hosts');
+      const netUnblock = require('./core/net-unblock');
+      // 测试把更新源换成本机服务（AI_HUB_UPDATE_SOURCES）时，自家主机与反馈地址跟着换，和一键更新同一口径。
+      const ownConfig = (() => { try { return process.env.AI_HUB_UPDATE_SOURCES ? { sources: JSON.parse(process.env.AI_HUB_UPDATE_SOURCES) } : distribution.updateConfig; } catch { return distribution.updateConfig; } })();
+      const ownUnblocker = new netUnblock.GatePasser({ logDir: path.join(getHubDataDir(), 'logs'), logName: 'net-unblock',
+        open: () => netUnblock.openHiddenGateWindow(BrowserWindow, ownHosts.unblockPage(ownConfig)) });
+      // 检查更新和反馈同时被拦时只开一个放行窗口：进行中的那次结果大家共用。
+      let unblocking = null;
+      const unblockOwn = async url => {
+        if (!ownHosts.isOwnUrl(url, ownConfig) || !ownHosts.unblockPage(ownConfig)) return false;
+        if (!unblocking) unblocking = ownUnblocker.attempt(url).finally(() => { unblocking = null; });
+        return unblocking;
+      };
+      const appUpdate = createAppUpdateController({ app, config: memberUpgrade ? editionChannel.updateConfig(distribution.updateConfig, getHubDataDir()) : distribution.updateConfig, dataDir: getHubDataDir(),
+        currentVersion: distribution.editionVersion || app.getVersion(), sendToRenderer, prepareLaunch: prepareHubLaunchClean,
+        // 浏览器下载兜底：系统浏览器打开直链、系统选择文件框、系统「下载」目录；下载失败时把代理状态（resolveProxy 结果）记进更新日志。
+        openExternal: url => shell.openExternal(url),
+        pickFile: async ({ defaultPath } = {}) => {
+          const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+          const r = await dialog.showOpenDialog(parent, { title: '选择下载好的更新包', defaultPath, properties: ['openFile'],
+            filters: [{ name: '更新包或安装包', extensions: ['gz', 'exe'] }, { name: '所有文件', extensions: ['*'] }] });
+          return r.canceled || !r.filePaths || !r.filePaths[0] ? null : r.filePaths[0];
+        },
+        downloadsDir: () => app.getPath('downloads'),
+        resolveProxy: url => require('electron').session.defaultSession.resolveProxy(url),
+        restartWait: () => companyHubAdmin()?.restartWaitView?.() || null });
+      registerAppUpdateIpc(ipcMain, appUpdate, { gate: { apply: opts => { const admin = companyHubAdmin(); return admin && typeof admin.localApply === 'function' ? admin.localApply(opts) : null; } } });
+      appUpdateControllerRef = appUpdate;
+      app.whenReady().then(() => appUpdate.startBackgroundChecks());
+      // 退出时更新（v1.1.2，默认开）：已下好时正常退出 Hub 就顺手完成替换，不重新打开；要管理员授权的不在这里做。
+      app.on('will-quit', () => { try { appUpdate.applyOnQuit(); } catch (error) { console.warn('[app-update] 退出时更新出错：', error && error.message); } appUpdate.dispose(); });
+    } catch (e) {
+      console.warn('[app-update] 一键更新初始化失败：', e && e.message);
+    }
+  }
+}
 require('./main/ipc/capability-handlers').registerCapabilityIpc(ipcMain,
   capabilityService);
 
@@ -4549,7 +5201,7 @@ async function scanCodexJsonlUsageThrottled(sessionsDir = DEFAULT_CODEX_SESSIONS
   // history root. Persistent runtime records survive closing that conversation.
   let mixedHistory = true;
   try {
-    mixedHistory = require('./core/codex-jsonl-history-guard').isManagedCodexHistoryRoot({dataDir:getHubDataDir(),sessionsRoot:sessionsDir});
+    mixedHistory = await require('./core/codex-jsonl-history-guard').isManagedCodexHistoryRootAsync({dataDir:getHubDataDir(),sessionsRoot:sessionsDir});
   } catch { /* Unknown provenance cannot label an account quota. */ }
   if (mixedHistory) {
     const prefix = path.resolve(sessionsDir).toLowerCase() + '|';
@@ -4567,7 +5219,7 @@ async function scanCodexJsonlUsageThrottled(sessionsDir = DEFAULT_CODEX_SESSIONS
   const data = await scanCodexJsonlUsage(sessionsDir, opts);
   // A runtime migration can publish its marker while the worker is reading.
   let stillAttributed = false;
-  try { stillAttributed = !require('./core/codex-jsonl-history-guard').isManagedCodexHistoryRoot({dataDir:getHubDataDir(),sessionsRoot:sessionsDir}); } catch {}
+  try { stillAttributed = !(await require('./core/codex-jsonl-history-guard').isManagedCodexHistoryRootAsync({dataDir:getHubDataDir(),sessionsRoot:sessionsDir})); } catch {}
   if (!stillAttributed) { _codexJsonlCachedByRoot.delete(key); _codexJsonlCached = null; return null; }
   _codexJsonlCachedByRoot.set(key, { ts: now, data });
   _codexJsonlLastScan = now;
@@ -4637,7 +5289,7 @@ async function scanAgentSessions(opts = {}) {
       ? parseGeminiUsage(plain)
       : isKimiCliKind(runtimeKind)
         ? parseKimiUsage(plain)
-        : parseCodexUsage(plain);
+        : parseCodexUsage(plain, { session: s });
     if (bufferKey !== null) _agentBufferRevisions.set(s.id, bufferKey);
     if (isOpenAiCodex && (parsed.usage5h || parsed.usage7d)) {
       const usageSig = JSON.stringify({ usage5h: parsed.usage5h || null, usage7d: parsed.usage7d || null });
@@ -4840,17 +5492,35 @@ function startAgentScanner() {
   void claudeAccountRefresh.tick();
   refreshDeepSeekBalanceIfDue(true);
   refreshKimiUsageIfDue(true);
-  void refreshTokenPlanUsage().catch(() => {});
   const quotaBarOn = require('./core/distribution').featureEnabled('quotaBar');
-  _agentScanInterval = setInterval(() => {
+  const tick = () => {
     void run();
     void claudeAccountRefresh.tick();
     if (quotaBarOn) void usageActivityRefresh.tick().catch(() => {});
     refreshDeepSeekBalanceIfDue(false);
     refreshKimiUsageIfDue(false);
-    // The service publishes errors in its snapshot and bounds read-only polling.
-    void refreshTokenPlanUsage().catch(() => {});
-  }, 5000);
+  };
+  // 回到 Hub 窗口时 3 秒后扫一次；定时只作 60 秒兜底（原来 5 秒一轮，一天约占主进程半小时）。
+  // 点账号行、刷新按钮仍走 registerUsageIpc 的强制路径，立即读。
+  // 回合结束后再补一次（46 秒后）：Antigravity 额度要等账号安静 45 秒才读，读到的才是这轮用完的余量。
+  let kickTimer = null, lastTickAt = 0;
+  const runTick = () => { lastTickAt = Date.now(); tick(); };
+  const kick = () => { if (kickTimer) return; kickTimer = setTimeout(() => { kickTimer = null; runTick(); }, 3000); kickTimer.unref?.(); };
+  const afterTurn = () => { kick(); const t = setTimeout(kick, 46_000); t.unref?.(); };
+  for (const event of ['turn-complete', 'turn-error', 'turn-aborted']) transcriptTap.on(event, afterTurn);
+  app.on('browser-window-focus', kick);
+  // 终端里跑着的 Codex / Gemini / Kimi 会话：上下文百分比、模型、额度从屏幕页脚解析，有这类会话在跑时保持 10 秒一扫；
+  // 没有时只做 60 秒兜底。
+  const ptyAgentLive = () => sessionManager.getAllSessions().some(s => {
+    if (s.status === 'dormant' || ['codex-app-server', 'acp', 'agy-acp'].includes(s.runtimeBackend)) return false;
+    const k = s.transcriptKind || s.kind;
+    return k === 'gemini' || isCodexBaseKind(k) || isKimiCliKind(k);
+  });
+  const fallbackMs = Number(process.env.HUB_USAGE_SCAN_MS) || 60_000;
+  _agentScanInterval = setInterval(() => {
+    const since = Date.now() - lastTickAt;
+    if (since >= fallbackMs || (since >= 10_000 && ptyAgentLive())) runTick();
+  }, 10_000);
 }
 
 app.whenReady().then(async () => {
@@ -5156,6 +5826,8 @@ app.whenReady().then(async () => {
 
 let shutdownDrainState = 'idle';
 let shutdownDrainPromise = null;
+let shutdownAllowsForceEscalation = false;
+let shutdownForcedExit = false;
 let finalShutdownCleanupDone = false;
 let hookServerClosedForShutdown = false;
 
@@ -5205,11 +5877,12 @@ async function runFinalShutdownCleanup() {
     transcriptParserService.close(),
     sessionSearchService.close(),
     codexJsonlUsageService.close(),
+    require('./core/agy-acp-pool').disposeDefaultPool(),
   ]);
   workerResults.forEach((result, index) => {
     if (result.status === 'rejected') {
       errors.push({
-        label: ['transcript-parser', 'session-search', 'codex-usage'][index],
+        label: ['transcript-parser', 'session-search', 'codex-usage', 'agy-acp-pool'][index],
         message: result.reason && result.reason.message ? result.reason.message : String(result.reason),
       });
     }
@@ -5244,7 +5917,7 @@ async function runFinalShutdownCleanup() {
     console.warn('[hub] session-store flush failed:', err.message);
   }
 
-  const clean = errors.length === 0;
+  const clean = errors.length === 0 && !shutdownForcedExit;
   try {
     stateStore.save({ version: 1, cleanShutdown: clean, sessions: lastPersistedSessions, meetings: meetingManager.getAllMeetings(), immersiveByMeeting: _immersiveByMeeting }, { sync: true });
   } catch (error) {
@@ -5261,7 +5934,9 @@ async function runFinalShutdownCleanup() {
   return { clean: errors.length === 0, errors };
 }
 
-function restoreWindowAfterFailedShutdown() {
+function restoreWindowAfterFailedShutdown(reason = '') {
+  // 点「立即重启」后退出被取消（v1.1.2，参照 HUB-H r43）：一键更新回到「已下载好」，替换脚本看到放弃标记就结束，不会过后再开一个 Hub。
+  try { appUpdateControllerRef?.applyCancelled?.(reason); } catch (error) { console.warn('[shutdown] app-update cancel failed:', error && error.message); }
   try {
     if (!mainWindow || mainWindow.isDestroyed()) {
       createWindow();
@@ -5314,11 +5989,18 @@ function recordShutdownTiming(entry) {
 }
 
 function beginGracefulHubShutdown(reason, { beforeQuit } = {}) {
-  if (shutdownDrainPromise) return shutdownDrainPromise;
+  if (shutdownDrainPromise) {
+    // 普通关闭窗口途中再次点右上角关闭：不等宽限期，立刻升级为强行终止卡住的会话；
+    // 重启续跑或一键更新「立即重启」期间不触发强杀升级。
+    if (reason === 'window-close-requested' && shutdownAllowsForceEscalation) sessionManager.escalateShutdown?.();
+    return shutdownDrainPromise;
+  }
 
   shutdownDrainState = 'draining';
+  shutdownForcedExit = false;
   // 重启后一键续跑：趁终端还没停，记下此刻回合还在进行的会话（core/hub-assistant/restart-resume.js）。
   try { autoResume?.close(); } catch {}
+  const glassesKeepAliveClosed = Promise.resolve(glassesKeepAlive?.close?.(10_000)).catch(() => {});
   try { assistantService?.restartResume?.capture(); } catch (error) { console.warn('[shutdown] 在答题的会话没记下：', error && error.message); }
   global.__deliveryEngine?.freeze();
   global.__orchestrationService?.freeze(); global.__teamService?.freeze();
@@ -5330,28 +6012,66 @@ function beginGracefulHubShutdown(reason, { beforeQuit } = {}) {
     try { agentLeagueBridge.beginHandoff(reason); }
     catch (error) { console.warn('[shutdown] agent league handoff preparation failed:', error && error.message); }
   }
+  // 一键更新「立即重启」（phase === 'applying'）走 app.quit() → before-quit，不经 beforeQuit 参数：
+  // 必须排除出强退路径，否则排空超时会作废更新并强退，导致 Hub 直接消失且不升级（m1 审查 P1-1）。
+  const updateApplying = appUpdateControllerRef?.getState?.()?.phase === 'applying';
+  const forceExitOnTimeout = !beforeQuit && !updateApplying && ['window-close-requested', 'before-quit', 'window-all-closed'].includes(reason);
+  shutdownAllowsForceEscalation = forceExitOnTimeout;
   const shutdownTiming = { at: new Date().toISOString(), pid: process.pid, reason, startedAt: Date.now() };
-  shutdownDrainPromise = flushRendererWorkscene()
+  const stopBackgroundServicesForForceExit = () => {
+    for (const fn of global.__hubForceExitCleanups || []) { try { fn(); } catch {} }
+    try { claudeAccountRefresh?.stop?.(); claudeNativeUsageLive?.stop?.(); } catch {}
+    try { accountCenter?.stopPump?.(); accountCenter?.adapter?.dispose?.(); } catch {}
+    try { global.__disposeTokenUsageOnForceExit?.(); } catch {}
+    try { global.__stopVoiceOnForceExit?.(); } catch {}
+    try { hubAccountsService?.stopAuto?.(); } catch {}
+    try { hubPetController?.stop?.(); } catch {}
+    try { appUpdateControllerRef?.dispose?.(); } catch {}
+    try { require('./core/agy-acp-pool').disposeDefaultPool({ sync: true }); } catch {}
+  };
+  shutdownDrainPromise = glassesKeepAliveClosed.then(() => flushRendererWorkscene())
     .then(() => {
       shutdownTiming.flushMs = Date.now() - shutdownTiming.startedAt;
-      return sessionManager.disposeGracefully({ logger: console, warnAfterMs: 5000, drainTimeoutMs: 15_000 });
+      // 普通关闭窗口：先优雅终止会话，4 秒仍有会话未退则自动升级强杀其进程树；重启/更新保持温和排空。
+      return sessionManager.disposeGracefully({
+        logger: console,
+        warnAfterMs: forceExitOnTimeout ? 4000 : 5000,
+        ...(forceExitOnTimeout ? { forceAfterMs: 4000, drainTimeoutMs: 12_000 } : { drainTimeoutMs: 15_000 }),
+      });
     })
     .then(async (result) => {
       shutdownTiming.drainMs = Date.now() - shutdownTiming.startedAt - shutdownTiming.flushMs;
       shutdownTiming.ptyCount = result?.drainedPtyCount ?? null;
+      let forcedExit = false;
       if (!result || result.safeToQuit !== true) {
-        recordShutdownTiming({ ...shutdownTiming, ok: false, pendingSessions: result?.pendingSessionIds?.length ?? null });
-        shutdownDrainState = 'idle';
-        shutdownDrainPromise = null;
-        console.error('[shutdown] PTY drain did not reach a safe state; close was cancelled and may be retried', result);
-        restoreWindowAfterFailedShutdown();
-        global.__deliveryEngine?.startWatching(); global.__orchestrationService?.unfreeze(); global.__teamService?.unfreeze();
-        return result;
+        if (!forceExitOnTimeout) {
+          recordShutdownTiming({ ...shutdownTiming, ok: false, pendingSessions: result?.pendingSessionIds?.length ?? null });
+          shutdownDrainState = 'idle';
+          shutdownDrainPromise = null;
+          shutdownAllowsForceEscalation = false;
+          console.error('[shutdown] PTY drain did not reach a safe state; close was cancelled and may be retried', result);
+          restoreWindowAfterFailedShutdown('有会话还没收尾完');
+          global.__deliveryEngine?.startWatching(); global.__orchestrationService?.unfreeze(); global.__teamService?.unfreeze();
+          try { glassesKeepAlive?.reopen?.(); } catch {}
+          return result;
+        }
+        forcedExit = true;
+        shutdownForcedExit = true;
+        console.error('[shutdown] PTY drain timed out after force termination; flushing state and forcing Hub exit', result);
+        try { sessionManager.forceReleasePendingForShutdown?.(result?.pendingSessionIds); } catch (err) {
+          console.warn('[shutdown] forceReleasePendingForShutdown failed:', err && err.message);
+        }
       }
       closeHookServerForShutdown();
       const cleanupStartedAt = Date.now();
       const cleanup = await runFinalShutdownCleanup();
-      recordShutdownTiming({ ...shutdownTiming, cleanupMs: Date.now() - cleanupStartedAt, totalMs: Date.now() - shutdownTiming.startedAt, ok: cleanup.clean === true });
+      recordShutdownTiming({
+        ...shutdownTiming,
+        cleanupMs: Date.now() - cleanupStartedAt,
+        totalMs: Date.now() - shutdownTiming.startedAt,
+        ok: !forcedExit && cleanup.clean === true,
+        ...(forcedExit ? { forcedExit: true, pendingSessions: result?.pendingSessionIds?.length ?? null, pendingSessionIds: result?.pendingSessionIds || [] } : {}),
+      });
       global.__deliveryEngine?.dispose();
       if (beforeQuit) {
         if (!cleanup.clean) throw new Error('最终保存或后台进程退出失败，已取消重启');
@@ -5359,8 +6079,15 @@ function beginGracefulHubShutdown(reason, { beforeQuit } = {}) {
       }
       process.__hubShutdownCleanupClean = cleanup.clean === true;
       shutdownDrainState = 'drained';
-      console.log(`[shutdown] PTY drain complete: ${result.drainedPtyCount} session(s), ${result.durationMs}ms`);
+      console.log(`[shutdown] PTY drain complete: ${result?.drainedPtyCount ?? 0} session(s), ${result?.durationMs ?? 0}ms${forcedExit ? ' (forced exit)' : ''}`);
       if (!cleanup.clean) console.error('[shutdown] exiting with cleanShutdown=false because cleanup reported errors');
+      if (forcedExit && result?.hasPendingRealPty) {
+        // 真实 node-pty 句柄在强杀后仍未回调 onExit：状态已全部落盘，用 app.exit(0) 避开 V8 析构期 TSFN 竞态并确保窗口关闭。
+        stopBackgroundServicesForForceExit();
+        try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy(); } catch {}
+        app.exit(0);
+        return { ...result, cleanup, forcedExit: true };
+      }
       // 2026-10-18：先让 V8 内存池「刚排过归还任务」，并给后台线程一点时间跑完，
       // 免得销毁 isolate 时再排任务、撞上 Node 平台关闭（0x80000003，见 core/v8-exit-guard.js）。
       const v8Prime = primeV8MemoryPoolForExit();
@@ -5369,14 +6096,27 @@ function beginGracefulHubShutdown(reason, { beforeQuit } = {}) {
       // Re-enter app.quit only after every node-pty onExit callback completed
       // while the Node environment was still alive.
       app.quit();
-      return { ...result, cleanup };
+      return { ...result, cleanup, ...(forcedExit ? { forcedExit: true } : {}) };
     })
-    .catch((error) => {
+    .catch(async (error) => {
+      console.error('[shutdown] PTY drain failed:', error && error.stack || error);
+      if (forceExitOnTimeout) {
+        shutdownForcedExit = true;
+        try { sessionManager.forceReleasePendingForShutdown?.(); } catch {}
+        try { closeHookServerForShutdown(); } catch {}
+        try { await runFinalShutdownCleanup(); } catch {}
+        stopBackgroundServicesForForceExit();
+        shutdownDrainState = 'drained';
+        try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy(); } catch {}
+        app.exit(0);
+        return { safeToQuit: false, forcedExit: true, error: error && error.message ? error.message : String(error) };
+      }
       shutdownDrainState = 'idle';
       shutdownDrainPromise = null;
-      console.error('[shutdown] PTY drain failed; refusing unsafe Electron teardown:', error && error.stack || error);
+      shutdownAllowsForceEscalation = false;
       restoreWindowAfterFailedShutdown();
       global.__deliveryEngine?.startWatching(); global.__orchestrationService?.unfreeze(); global.__teamService?.unfreeze();
+      try { glassesKeepAlive?.reopen?.(); } catch {}
       return { safeToQuit: false, error: error && error.message ? error.message : String(error) };
     });
   return shutdownDrainPromise;

@@ -23,6 +23,11 @@ const BIRTH_TTL_MS = 3000;
 const births = new Map();
 function probeStartedAt(pid) {
   if(process.platform==='win32') {
+    // 2026-12-03：先问常驻的 PowerShell（core/process-birth-helper.js，几到十几毫秒）；它起不来才退回下面每次新拉一个
+    // powershell 的旧办法（空闲 0.3–0.7 秒、忙时 4 秒以上，超 5 秒 ETIMEDOUT，期间整个主进程卡住）。
+    const fast=require('./process-birth-helper').birthSync(pid);
+    if(fast.ok){ if(Number.isFinite(fast.birth)&&fast.birth>0) return fast.birth; throw Error('读不到这个进程的启动时间'); }
+    if(fast.reason==='timeout') throw Error('核对进程启动时间超时（电脑太忙）');
     // 系统服务（svchost 等）的 StartTime 对普通用户是「拒绝访问」，但进程表里的
     // CreationDate 谁都能读。PID 被回收给这类进程时（2026-11-23 实测：重启后会话
     // 登记的 Antigravity 后台 PID 4124 变成了 svchost），只走 Get-Process 会报

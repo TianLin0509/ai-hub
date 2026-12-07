@@ -60,6 +60,23 @@ async function observeCodexAccountStatus(manager,id,expectedSid) {
 }
 
 async function confirmCodexAccountResume({manager,sendToPty,session,guard,timeoutMs=30000}) {
+  if(session.runtimeBackend==='codex-app-server'){
+    const driver=manager.getNativeSession?.(session.id);
+    if(!driver)throw Error('Codex 结构化会话尚未恢复，未发送消息');
+    if(!guard({allowSuspended:true}))throw Error('Codex 会话状态已变化，未发送消息');
+    await driver.start();
+    const client=driver.entry?.client,epoch=driver.runtime.epoch;
+    const current=()=>guard({allowSuspended:true}) && manager.getNativeSession(session.id)===driver
+      && driver.entry?.client===client && driver.runtime.epoch===epoch && !client?.closed;
+    if(!current() || driver.threadId!==session.codexSid)throw Error('Codex 结构化会话身份已变化，未发送消息');
+    const deadline=Date.now()+timeoutMs;
+    const account=await client.request('account/read',{refreshToken:false},Math.max(1,deadline-Date.now()));
+    if(!current())throw Error('Codex 账号确认来自旧连接，未发送消息');
+    if(!account.account || !/^chatgpt/i.test(account.account.type || ''))throw Error('Codex 订阅登录未确认，未发送消息');
+    const thread=await client.request('thread/read',{threadId:session.codexSid,includeTurns:false},Math.max(1,deadline-Date.now()));
+    if(!current() || thread.thread?.id!==session.codexSid)throw Error('Codex 恢复到了另一条会话，未发送消息');
+    return true;
+  }
   const observer=await observeCodexAccountStatus(manager,session.id,session.codexSid);
   try {
     const deadline=Date.now()+timeoutMs;

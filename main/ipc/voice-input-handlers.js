@@ -196,8 +196,10 @@ function registerVoiceInputIpc(ipcMain, { safeStorage, app, createStream = optio
   ipcMain.handle('voice:audio', async (e, { id, data } = {}) => { await owned(e, id).stream.audio(data); return true; });
   ipcMain.handle('voice:stop', async (e, id) => { if (!await owned(e, id).stream.finish()) throw new Error('停止录音失败'); return true; });
   ipcMain.handle('voice:cancel', (e, id) => { if (streams.get(e.sender.id)?.id === id) cancelOwner(e.sender.id); return true; });
-  app.on('before-quit', () => { for (const senderId of streams.keys()) cancelOwner(senderId); getLocal(read())?.stop(); getSpeaker(read())?.stop(); });
-  // 运行环境常驻（不占显存）：启动后稍等再拉起，不拖慢 Hub 启动；第一次说话只需装模型约 5 秒。
+  const stopVoiceServices = () => { for (const senderId of streams.keys()) cancelOwner(senderId); getLocal(read())?.stop(); getSpeaker(read())?.stop(); };
+  app.on('before-quit', stopVoiceServices);
+  global.__stopVoiceOnForceExit = stopVoiceServices;
+  // 说话 / 手机预热 / 转写请求时才启动，首次多等几秒。这里只挂上用户自选的「工作时段常驻显卡」开关（默认关）。
   const warmEnv = setTimeout(() => {
     try {
       const c = read();
@@ -205,7 +207,6 @@ function registerVoiceInputIpc(ipcMain, { safeStorage, app, createStream = optio
       const local = getLocal(c);
       if (!local) return;
       local.keepWarm = () => { try { return inWindow(prefsOf(read()).keepWarm); } catch { return false; } };
-      local.start();
       // 工作时段常驻：每分钟看一次，进入时段就提前装好模型（时段外照常空闲 10 分钟释放）
       const tick = setInterval(() => { if (local.keepWarm() && ['env', 'off'].includes(local.state)) void local.prepare().catch(() => {}); }, 60000);
       tick.unref?.();

@@ -3,7 +3,7 @@
    剩余 < 25% 变红、快刷新的倒计时绿色加粗、风控号隐藏（11-03）；当前号 = 蓝色编号 + 左侧蓝线，推荐号 = 绿色小框。邮箱 / IP / 续费在悬停里。
    收起仍为 40px 细栏。颜色全部取主题变量，浅色 / 深色共用。 */
 .account-quota-panel {
-  flex: 0 0 264px; width: 264px; min-width: 0; height: 100%; min-height: 0;
+  flex: 0 0 var(--cq-panel-width, 264px); width: var(--cq-panel-width, 264px); min-width: 0; height: 100%; min-height: 0;
   display: flex; flex-direction: column; overflow: hidden;
   border-left: 1px solid var(--border-subtle);
   background: var(--surface-canvas, var(--bg-secondary));
@@ -227,3 +227,6 @@ body.preview-immersive-active .account-quota-panel { display: none !important; }
 .cq-menu-sep { height: 1px; margin: 4px 6px; background: color-mix(in srgb, var(--fg-muted) 18%, transparent); }
 .cq-menu-note { display: block; box-sizing: border-box; width: calc(100% - 12px); margin: 4px 6px; padding: 4px 7px; font-size: 12px;
   border: 1px solid var(--border-subtle, var(--border)); border-radius: 5px; background: var(--surface-canvas, var(--bg-secondary)); color: var(--fg-default); }
+/* 派活失败降权（2026-11-29）：编号左上角小标记「↓N」= 当前降 N 级，「停」= 连续登录失败暂时挂起；悬停看原因。 */
+.cq-penalty-mark { position: absolute; left: -6px; top: -6px; color: var(--status-warning); font-size: 9px; font-weight: 700; line-height: 1; }
+.cq-penalty-mark.is-suspended { color: var(--status-error, #d64545); }

@@ -180,7 +180,14 @@ class AccountCenter {
   recentObservation(id){
     const row=this.baseConnections().find(r=>r.id===id);if(!row)return null;
     const seen=this.read(this.scope(row));
-    return seen?{...seen,sameCredential:(seen.credential||'')===this.credentialSignature(row)}:null;
+    if(!seen)return null;
+    const sameCredential=(seen.credential||'')===this.credentialSignature(row);
+    // Claude 的令牌由 Hub 和 CLI 随时刷新，每次都改写 .credentials.json（大小、时间都变）。不能把正常刷新当成换号，
+    // 否则新建/恢复会话前要同步等 `claude auth status` 3–19 秒（2026-12-02 实测 p90 9s；agy 11-23 同类问题）。
+    // 登录文件还在 → 记为「同一登录刚刷新过」，启动不等，核验在后台跑；真失效由运行中的 CLI 经 recover() 报出。
+    let refreshedSameLogin=false;
+    if(!sameCredential&&row.provider==='claude'){try{refreshedSameLogin=this.credentialFiles(row).every(f=>fs.statSync(f).size>0);}catch{}}
+    return {...seen,sameCredential,...(refreshedSameLogin?{refreshedSameLogin:true}:{})};
   }
   // A running CLI reported that its login is gone. Record it where every launch looks, so an
   // older "signed in" cannot be reused; the next successful check replaces it.

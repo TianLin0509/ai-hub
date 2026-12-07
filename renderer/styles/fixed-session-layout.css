@@ -100,3 +100,12 @@
   border-left: 1px solid var(--border-subtle); padding-left: 10px;
 }
 .mr-group-composer #mr-input-tuning > .fi-bridge-toolbar { flex: none; }
+.codex-native-controls .codex-native-request { position: relative; }
+.codex-native-controls .codex-native-request > .native-notice-close { position: absolute; top: 4px; right: 6px; }
+.native-notice-close { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.native-notice-x { min-width: 22px; height: 22px; padding: 0 4px; border: 0; background: transparent; color: inherit; opacity: .55; cursor: pointer; font-size: 15px; line-height: 1; }
+.native-notice-x:hover { opacity: 1; }
+.native-notice-never { border: 0; background: transparent; color: inherit; opacity: .55; cursor: pointer; font-size: 12px; padding: 0 4px; }
+.native-notice-never:hover { opacity: 1; text-decoration: underline; }
+.codex-native-mode { display: flex; align-items: center; gap: 8px; }
+.native-mode-tag { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; opacity: .8; }

@@ -23,6 +23,9 @@ const { readLastTerminalAssistantTextFromClaudeTranscript } = require('../core/t
 const { observeClaudeLocalCommand } = require('../core/claude-identity-switch');
 const { parseCodeAgentContext } = require('../core/codeagent-screen-stats');
 const fs = require('fs');
+const { isReadOnlyTool } = require('../core/channel/tool-readonly');
+// 同一次压缩之间「未达门槛、直接接着做」最多补发几次（#234 必改 1：防每轮补发、无上限）。
+const BELOW_THRESHOLD_MAX = 2;
 
 const MARKER_RE = /\[\[hub:compact(-continue)?\]\]/;
 const CONTINUE_PROMPT = '（Hub 提示：上下文已自动压缩。先读本任务的进展卡，确认当前步骤和下一步，再接着做。）';
@@ -67,6 +70,30 @@ async function readClaudeContextTokens(transcriptPath) {
   return null;
 }
 
+// 某时刻之后主线 assistant 发起过几次工具调用（未达门槛补发「接着做」的进展判据）。读不到返回 null。
+async function countClaudeToolUsesSince(transcriptPath, sinceMs) {
+  const handle = await fs.promises.open(transcriptPath, 'r');
+  let text;
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, TAIL_BYTES);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, size - length);
+    text = buffer.toString('utf8');
+  } finally { await handle.close(); }
+  let count = 0;
+  for (const line of text.split('\n')) {
+    if (!line.includes('"tool_use"')) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    if (rec.type !== 'assistant' || rec.isSidechain || !(Date.parse(rec.timestamp) > sinceMs)) continue;
+    const content = rec.message?.content;
+    // 只读工具（读文件、搜索、列目录、cat 之类）不算进展：补发语让它先读进展卡，读卡不能当成「真在干活」（#234 必改 1）。
+    if (Array.isArray(content)) count += content.filter(part => part && part.type === 'tool_use' && !isReadOnlyTool({ name: part.name, input: part.input })).length;
+  }
+  return count;
+}
+
 function findMarker(text) {
   // 700：个人输出风格要求最后一行是「白话解读」，AI 常把标记写在它前面（2026-10-26 真机 3 次里 1 次）
   const tail = String(text || '').trimEnd().slice(-700);
@@ -89,6 +116,9 @@ function createSoftCompactController(deps = {}) {
     readFinalText = async transcriptPath => (await readLastTerminalAssistantTextFromClaudeTranscript(transcriptPath))?.text || null,
     observeCompact = sessionId => observeClaudeLocalCommand(sessionManager, sessionId, 'compact', ''),
     readContextTokens = readClaudeContextTokens,
+    countToolUsesSince = countClaudeToolUsesSince,
+    // 「压完继续」意图的保留时长：/compact 在结构化队列里排到后台任务结束、或 CLI 空闲时自己压，都可能晚几十分钟。
+    pendingTtlMs = 6 * 60 * 60 * 1000,
     minTokens = Math.round(SOFT_TOKENS * 0.9),
     isBusy = () => false,
     quotaPlan = () => null,
@@ -116,7 +146,13 @@ function createSoftCompactController(deps = {}) {
   // 未达门槛补发「接着做」按压缩事件记（第二批返工 1 第 6 条）：每次压缩结束 epoch +1；同一个 epoch 里只补发一次——
   // 补发后那一轮 AI 照抄旧标记、隔多久再停都不再触发，出现新的压缩事件才重置。
   const compactEpoch = new Map(); // sid → 压缩结束次数
-  const belowSent = new Map();    // sid → 补发时的 epoch
+  // 2026-12-02 改（问题清单 #13，生产 46 次「压缩后没接上」里 35 次是这里跳过）：同一 epoch 里再补发要看进展——
+  // 上次补发之后 AI 调过非只读工具（真在干活）就再补；只回了标记、只读了文件就跳过（防空转）；同一 epoch 最多 BELOW_THRESHOLD_MAX 次，
+  // 之后等下一次压缩（继续意图记在 pendingContinue，压完会接着做）。
+  const belowSent = new Map();    // sid → { epoch, at } 补发时的 epoch 与时刻
+  // 「压完继续」还没兑现的意图：sid → { at }。标记要继续但这次没发「继续」（未达门槛且没进展 / /compact 没等到确认）时记下；
+  // 之后任何来源的压缩结束（Hub 发的 /compact 排队晚到、CLI 空闲自己压）都按它接着做一次；AI 正常收尾（无标记）即清掉。
+  const pendingContinue = new Map();
   // CodeAgent 每个会话：{ failures 连续失败次数, lastEnd 上次尝试结束时间, halted 已停手, meetingNoticed }
   const codeagentState = new Map();
   const caState = id => {
@@ -129,19 +165,22 @@ function createSoftCompactController(deps = {}) {
   };
 
   // 那之后开出了新回合 → { continuedBy }；否则再取，最多等 3 轮。取到 → { ok, release }（明确没写入时调 release 立即还）。
+  // 补发「接着做」后 AI 很快又停在标记上，第二次补发被自己的租约挡住、空等到超时）。
+  const ownLease = new Map(); // sid → token
   async function claimOrWait(sessionId) {
     if (typeof deps.claimContinue !== 'function') return { ok: true, release: () => {} };
-    let lease = deps.claimContinue(sessionId);
+    const claim = () => { const r = deps.claimContinue(sessionId, ownLease.get(sessionId) || null); if (r && r.ok && r.token) ownLease.set(sessionId, r.token); return r; };
+    let lease = claim();
     for (let i = 0; lease && !lease.ok && i < 3; i++) {
       const blockedAt = now(), until = Number(lease.until) || 0;
       logger.log(`[soft-compact] ${short(sessionId)} waiting: ${lease.by || 'other'} is writing`);
       await sleep(Math.min(4 * 60_000, Math.max(1000, (until > blockedAt ? until - blockedAt : 30_000) + 1000)));
       if (isBusy(sessionId, blockedAt)) return { ok: false, continuedBy: lease.label || lease.by || '另一条续跑通道' };
-      lease = deps.claimContinue(sessionId);
+      lease = claim();
     }
     if (lease && !lease.ok) return { ok: false, label: lease.label || lease.by || '另一条续跑通道' };
     const token = lease && lease.token;
-    return { ok: true, release: () => { if (token && typeof deps.releaseContinue === 'function') { try { deps.releaseContinue(sessionId, token); } catch {} } } };
+    return { ok: true, release: () => { ownLease.delete(sessionId); if (token && typeof deps.releaseContinue === 'function') { try { deps.releaseContinue(sessionId, token); } catch {} } } };
   }
 
   function finish(sessionId, entry) {
@@ -154,10 +193,13 @@ function createSoftCompactController(deps = {}) {
     if (!sessionId || compacting.has(sessionId)) return null;
     const session = sessionManager.getSession?.(sessionId);
     if (session && /^codeagent/.test(String(session.kind || '')) && session.agentRuntime === 'pty') return onCodeAgentStop(sessionId, session);
-    if (!session || !/^claude/.test(String(session.kind || '')) || session.agentRuntime !== 'pty') return null;
+    if (!session || !/^claude/.test(String(session.kind || '')) || (session.agentRuntime !== 'pty' && session.runtimeBackend !== 'claude-stream-json')) return null;
     let text = null;
     if (transcriptPath) { try { text = await readFinalText(transcriptPath); } catch {} }
     const mode = findMarker(text) || findMarker(lastAssistantMessage);
+    // 回合正常收尾（没写「压完继续」）：之前没兑现的继续意图作废——它已经自己接上并交卷了。
+    if (mode !== 'continue') pendingContinue.delete(sessionId);
+    else pendingContinue.set(sessionId, { at: Number(stoppedAt) || now() });
     if (!mode) return null;
     // AI 按额度提醒留了「压完继续」的标记，但换号计划已撤销（额度重置、Hub 重启等）：不压缩，
     // 补发一次「接着做」，免得长任务停在原地。每个计划最多一次（quotaSkipped 只回一次 true），不会来回循环。
@@ -169,13 +211,26 @@ function createSoftCompactController(deps = {}) {
       // 同一个压缩事件里不管哪种补发（额度计划撤销 / 未达门槛）都只发一次。
       const epoch = compactEpoch.get(sessionId) || 0;
       if (!resume && mode === 'continue' && belowThreshold) {
-        if (belowSent.has(sessionId) && belowSent.get(sessionId) === epoch) { logger.log(`[soft-compact] ${short(sessionId)} below-threshold continue skipped: already sent since last compaction`); return null; }
+        const last = belowSent.get(sessionId);
+        if (last && last.epoch === epoch && last.count >= BELOW_THRESHOLD_MAX) {
+          logger.log(`[soft-compact] ${short(sessionId)} below-threshold continue skipped: already sent ${last.count} times since last compaction; waiting for next compaction`);
+          return null;
+        }
+        if (last && last.epoch === epoch) {
+          let tools = null;
+          if (transcriptPath) { try { tools = await countToolUsesSince(transcriptPath, last.at); } catch {} }
+          if (!(tools > 0)) {
+            logger.log(`[soft-compact] ${short(sessionId)} below-threshold continue skipped: no tool use since last continue (${tools ?? 'unknown'}); waiting for next compaction`);
+            return null;
+          }
+          logger.log(`[soft-compact] ${short(sessionId)} below-threshold continue again: ${tools} tool use(s) since last continue`);
+        }
         resume = true; prompt = BELOW_THRESHOLD_CONTINUE_PROMPT; why = '上下文还没到压缩门槛，这次不压缩';
       }
       if (!resume) return null;
-      belowSent.set(sessionId, epoch);
+      { const prev = belowSent.get(sessionId); belowSent.set(sessionId, { epoch, at: now(), count: prev && prev.epoch === epoch ? (prev.count || 0) + 1 : 1 }); }
       await new Promise(resolve => setTimeout(resolve, settleMs));
-      if (isBusy(sessionId, stoppedAt)) { logger.log(`[soft-compact] ${short(sessionId)} continue skipped: new turn already running`); return null; }
+      if (isBusy(sessionId, stoppedAt)) { pendingContinue.delete(sessionId); logger.log(`[soft-compact] ${short(sessionId)} continue skipped: new turn already running`); return null; }
       // 统一认领（P2 返工 1 口径）：被挡不算已续，等对方租约到期再看。
       const skipLease = await claimOrWait(sessionId);
       if (skipLease.continuedBy) {
@@ -191,6 +246,7 @@ function createSoftCompactController(deps = {}) {
           requireReady: false, clientSubmissionId: `soft-compact-skip-${now()}`,
         });
         if (receipt && receipt.notSent) { skipLease.release(); throw Object.assign(new Error(receipt.message || receipt.error || '没发出去'), { released: true }); }
+        pendingContinue.delete(sessionId);
         logger.log(`[soft-compact] ${short(sessionId)} continue sent (${prompt === BELOW_THRESHOLD_CONTINUE_PROMPT ? 'below-threshold' : 'quota-skipped'})`);
         notice(sessionId, `${why}，已让 AI 读进展卡接着做。`);
       } catch (error) {
@@ -237,7 +293,9 @@ function createSoftCompactController(deps = {}) {
       });
       if (!receipt || receipt.ok === false) {
         finish(sessionId, entry);
-        notice(sessionId, `自动压缩没有获得确认（${receipt?.message || '未知原因'}），可手动输入 /compact。`, 'warning');
+        // 结构化会话挂着后台任务时 /compact 会排队到任务结束才执行（生产 5440231f：10:53 发、11:43 才压）：
+        // 继续意图留在 pendingContinue，压缩真正结束时照样接着做。
+        notice(sessionId, `自动压缩还没获得确认（${receipt?.message || '未知原因'}）；压缩一旦完成会自动接着做，也可手动输入 /compact。`, 'warning');
         return null;
       }
     } catch (error) {
@@ -351,7 +409,7 @@ function createSoftCompactController(deps = {}) {
   async function onCompactEnd(sessionId) {
     compactEpoch.set(sessionId, (compactEpoch.get(sessionId) || 0) + 1); // 任何来源的压缩结束都算新的压缩事件
     const entry = compacting.get(sessionId);
-    if (!entry) return;
+    if (!entry) return continueLate(sessionId);
     // CodeAgent 由 onCodeAgentStop 的复查收尾，这里只记下「收到压缩结束」。
     if (entry.codeagent) { entry.hookEnded = true; return; }
     finish(sessionId, entry);
@@ -364,6 +422,7 @@ function createSoftCompactController(deps = {}) {
       catch (error) { notice(sessionId, `上下文已压缩，换号失败：${error.message}。保持当前账号。`, 'warning'); }
     }
     if (entry.mode !== 'continue') { notice(sessionId, `上下文已自动压缩（用时 ${seconds} 秒）。`); return; }
+    pendingContinue.delete(sessionId);
     const session = sessionManager.getSession?.(sessionId);
     if (!session) return;
     const lease = await claimOrWait(sessionId);
@@ -385,6 +444,42 @@ function createSoftCompactController(deps = {}) {
     }
   }
 
+  // 压缩结束但不是这一次 Hub 在等的 /compact（Hub 已放弃等待的排队 /compact 晚到、CLI 空闲时自己压）：
+  // AI 最后一轮写了「压完继续」、之后没兑现、压完也没开新回合 → 照常发一次「继续」（同一认领、同一提交入口）。
+  async function continueLate(sessionId) {
+    const pending = pendingContinue.get(sessionId);
+    if (!pending) return null;
+    pendingContinue.delete(sessionId);
+    const endedAt = now();
+    if (endedAt - pending.at > pendingTtlMs) { logger.log(`[soft-compact] ${short(sessionId)} late compact: continue intent expired`); return null; }
+    const session = sessionManager.getSession?.(sessionId);
+    if (!session) return null;
+    await sleep(settleMs);
+    if (isBusy(sessionId, endedAt)) { logger.log(`[soft-compact] ${short(sessionId)} late compact: new turn already running`); return null; }
+    const lease = await claimOrWait(sessionId);
+    if (lease.continuedBy) { notice(sessionId, `上下文已压缩；${lease.continuedBy}已让 AI 接着做。`); return null; }
+    if (!lease.ok) { notice(sessionId, `上下文已压缩；${lease.label}一直占着这个会话，没有自动继续，请手动发「继续」。`, 'warning'); return null; }
+    logger.log(`[soft-compact] ${short(sessionId)} late compact done; marker=continue pending since ${new Date(pending.at).toISOString()}; sending continue`);
+    try {
+      const receipt = await sendToPty(sessionId, CONTINUE_PROMPT, session.kind, {
+        requireReady: false, clientSubmissionId: `soft-compact-continue-late-${pending.at}`,
+      });
+      if (receipt && receipt.notSent) lease.release();
+      if (!receipt || receipt.ok === false || ['unknown', 'content-mismatch', 'rejected'].includes(receipt.status)) {
+        logger.log(`[soft-compact] ${short(sessionId)} late continue unconfirmed: ${receipt?.message || receipt?.status || 'no receipt'}`);
+        notice(sessionId, '上下文已压缩，但自动继续未获确认；请看一下会话，必要时手动发「继续」。', 'warning');
+        return 'unconfirmed';
+      }
+      notice(sessionId, '上下文已压缩，已让 AI 读进展卡接着做。');
+      return 'sent';
+    } catch (error) {
+      if (error && error.notSent) lease.release();
+      logger.log(`[soft-compact] ${short(sessionId)} late continue send failed: ${error.message}`);
+      notice(sessionId, `上下文已压缩，自动继续发送失败：${error.message}。请手动发「继续」。`, 'warning');
+      return 'failed';
+    }
+  }
+
   function start() {
     sessionManager.on('claude-local-command-ack', event => {
       if (event && event.command === 'compact' && event.phase === 'end') void onCompactEnd(event.sessionId);
@@ -395,6 +490,9 @@ function createSoftCompactController(deps = {}) {
     const entry = compacting.get(sessionId);
     if (entry) finish(sessionId, entry);
     lastDone.delete(sessionId);
+    pendingContinue.delete(sessionId);
+    belowSent.delete(sessionId);
+    ownLease.delete(sessionId);
     codeagentState.delete(sessionId);
   }
 
@@ -418,4 +516,4 @@ function diskLogger(file, { maxBytes = 1024 * 1024, base = console } = {}) {
   };
 }
 
-module.exports = { diskLogger, createSoftCompactController, turnStartedSince, findMarker, readClaudeContextTokens, countCompactHints, CONTINUE_PROMPT, SKIP_CONTINUE_PROMPT, BELOW_THRESHOLD_CONTINUE_PROMPT, CODEAGENT_SOFT_PCT };
+module.exports = { diskLogger, createSoftCompactController, turnStartedSince, findMarker, readClaudeContextTokens, countClaudeToolUsesSince, countCompactHints, CONTINUE_PROMPT, SKIP_CONTINUE_PROMPT, BELOW_THRESHOLD_CONTINUE_PROMPT, CODEAGENT_SOFT_PCT };

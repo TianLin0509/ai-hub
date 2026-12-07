@@ -20,6 +20,7 @@ function createKeyboardShortcuts({
   closeSession,
   createWorkspaceSession,
   copyText,
+  isPanelVisible,
 }) {
   const createSession = kind => typeof createWorkspaceSession === 'function'
     ? createWorkspaceSession(kind)
@@ -115,6 +116,63 @@ function createKeyboardShortcuts({
     return forkSession(getActiveSessionId());
   }
 
+  function isEditableTextTarget(target) {
+    if (!target || typeof target !== 'object') return false;
+    if (target.classList?.contains?.('xterm-helper-textarea')) return false;
+    if (typeof target.closest === 'function' && target.closest('.xterm')) return false;
+    const tag = String(target.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (target.isContentEditable === true) return true;
+    if (typeof target.closest === 'function' && target.closest('[contenteditable="true"]')) return true;
+    return false;
+  }
+
+  const NON_SESSION_PANEL_IDS = [
+    'rules-panel',
+    'writing-panel',
+    'study-panel',
+    'progress-panel',
+    'xresearch-panel',
+    'hub-workspace',
+    'capability-page',
+    'memory-page',
+    'timer-page',
+    'team-page',
+    'account-page',
+    'profile-page',
+    'web-session-panel',
+    'web-roundtable-panel',
+  ];
+  const NON_SESSION_SURFACE_SELECTOR = NON_SESSION_PANEL_IDS
+    .map(id => `#${id}`)
+    .concat(['#memo-panel', '.btw-ask-drawer', '.ws-rename', '.terminal-title-input'])
+    .join(', ');
+
+  function isNonSessionPanelOpen(panel) {
+    if (!panel) return false;
+    if (typeof isPanelVisible === 'function') return isPanelVisible(panel);
+    if (!isElementOpen(panel)) return false;
+    if (typeof panel.getBoundingClientRect === 'function') {
+      return panel.offsetParent !== null || panel.getBoundingClientRect().height > 0;
+    }
+    const win = panel.ownerDocument?.defaultView || document?.defaultView;
+    if (typeof win?.getComputedStyle === 'function') {
+      return win.getComputedStyle(panel)?.display !== 'none';
+    }
+    return Boolean(panel.style && panel.style.display && panel.style.display !== 'none');
+  }
+
+  function isNonSessionSurfaceActive(target) {
+    if (target && typeof target.closest === 'function' && target.closest(NON_SESSION_SURFACE_SELECTOR)) return true;
+    if (document && typeof document.getElementById === 'function') {
+      for (const id of NON_SESSION_PANEL_IDS) {
+        const panel = document.getElementById(id);
+        if (panel && isNonSessionPanelOpen(panel)) return true;
+      }
+    }
+    return false;
+  }
+
   function handleKeydown(e) {
     if (!(e.ctrlKey || e.metaKey)) return;
     const commandPaletteOpen = document && typeof document.getElementById === 'function'
@@ -123,7 +181,7 @@ function createKeyboardShortcuts({
     if (commandPaletteOpen && isElementOpen(commandPaletteOpen)
         && (e.key === 'k' || e.key === 'K') && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      closeCommandPalette();
+      closeCommandPalette({ restoreFocus: true });
       return;
     }
     if (isBlockingModalOpen(document, { exceptIds: ['preview-quick-open'] })) return;
@@ -150,10 +208,12 @@ function createKeyboardShortcuts({
     // #3 命令面板：兑现启动页宣传的 Ctrl+K（原为死键）。再次按下切换关闭。
     if (!e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
-      if (_cmdk && _cmdk.overlay.style.display === 'flex') closeCommandPalette();
+      if (_cmdk && _cmdk.overlay.style.display === 'flex') closeCommandPalette({ restoreFocus: true });
       else openCommandPalette();
       return;
     }
+
+    if (target && typeof target.closest === 'function' && target.closest('.ws-rename, .terminal-title-input')) return;
 
     if (!e.shiftKey && e.altKey && e.key === 'Home') {
       e.preventDefault();
@@ -167,16 +227,22 @@ function createKeyboardShortcuts({
       return;
     }
 
-    if (!e.shiftKey && !e.altKey && (e.key === 'w' || e.key === 'W')) {
-      e.preventDefault();
-      const activeSessionId = getActiveSessionId();
-      if (activeSessionId) void closeSessionRequest(activeSessionId);
-      return;
-    }
-
     if (!e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
       e.preventDefault();
       toggleSidebar();
+      return;
+    }
+
+    if (isNonSessionSurfaceActive(target)) return;
+
+    if (!e.shiftKey && !e.altKey && (e.key === 'w' || e.key === 'W')) {
+      const btwDrawer = document && typeof document.querySelector === 'function'
+        ? document.querySelector('.btw-ask-drawer')
+        : null;
+      if (btwDrawer && isNonSessionPanelOpen(btwDrawer)) return;
+      e.preventDefault();
+      const activeSessionId = getActiveSessionId();
+      if (activeSessionId) void closeSessionRequest(activeSessionId);
       return;
     }
 
@@ -217,6 +283,7 @@ function createKeyboardShortcuts({
     }
 
     if (!e.shiftKey && !e.altKey && e.key === 'End') {
+      if (isEditableTextTarget(target)) return;
       const c = terminalCache.get(getActiveSessionId());
       if (isCodexOwnedTranscript(sessions.get(getActiveSessionId()), c?.terminal)) {
         if (!e.defaultPrevented) navigateCodexTranscript(sessions.get(getActiveSessionId()), c.terminal, 'bottom');
@@ -229,6 +296,7 @@ function createKeyboardShortcuts({
     }
 
     if (!e.shiftKey && !e.altKey && e.key === 'Home') {
+      if (isEditableTextTarget(target)) return;
       const c = terminalCache.get(getActiveSessionId());
       if (isCodexOwnedTranscript(sessions.get(getActiveSessionId()), c?.terminal)) {
         if (!e.defaultPrevented) navigateCodexTranscript(sessions.get(getActiveSessionId()), c.terminal, 'top');
@@ -268,6 +336,7 @@ function createKeyboardShortcuts({
   let _cmdk = null;       // { overlay, input, list }
   let _cmdkItems = [];    // 过滤后条目 [{label, sub, run}]
   let _cmdkSel = 0;
+  let _cmdkPrevFocus = null;
 
   function _cmdkEsc(s) {
     return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -310,7 +379,7 @@ function createKeyboardShortcuts({
     const list = document.createElement('div');
     list.className = 'hub-cmdk-list';
     panel.appendChild(input); panel.appendChild(list); overlay.appendChild(panel);
-    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeCommandPalette(); });
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeCommandPalette({ restoreFocus: true }); });
     input.addEventListener('input', () => _cmdkRender(input.value));
     input.addEventListener('keydown', _cmdkKeydown);
     list.addEventListener('mousemove', (e) => {
@@ -381,21 +450,24 @@ function createKeyboardShortcuts({
 
   function _cmdkActivate(idx) {
     const it = _cmdkItems[idx];
-    closeCommandPalette();
+    closeCommandPalette({ restoreFocus: false });
     if (it && typeof it.run === 'function') {
       try { it.run(); } catch (err) { console.warn('[cmdk] action failed:', err && err.message); }
     }
   }
 
   function _cmdkKeydown(e) {
-    if (e.key === 'Escape') { e.preventDefault(); closeCommandPalette(); return; }
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeCommandPalette({ restoreFocus: true }); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); _cmdkSel = Math.min(_cmdkItems.length - 1, _cmdkSel + 1); _cmdkPaint(); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); _cmdkSel = Math.max(0, _cmdkSel - 1); _cmdkPaint(); return; }
     if (e.key === 'Enter') { e.preventDefault(); if (_cmdkItems.length) _cmdkActivate(_cmdkSel); return; }
   }
 
   function openCommandPalette() {
+    const prev = document && document.activeElement;
     const { overlay, input } = _cmdkBuild();
+    if (overlay.style.display !== 'flex') _cmdkPrevFocus = prev || null;
     overlay.classList.toggle('light', /light/i.test(document.body.className));
     overlay.style.display = 'flex';
     input.value = '';
@@ -403,8 +475,13 @@ function createKeyboardShortcuts({
     setTimeout(() => { try { input.focus(); } catch {} }, 0);
   }
 
-  function closeCommandPalette() {
+  function closeCommandPalette(opts = {}) {
     if (_cmdk) _cmdk.overlay.style.display = 'none';
+    const prev = _cmdkPrevFocus;
+    _cmdkPrevFocus = null;
+    if (opts.restoreFocus && prev && prev.isConnected !== false && typeof prev.focus === 'function') {
+      try { prev.focus(); } catch {}
+    }
   }
 
   function init() {

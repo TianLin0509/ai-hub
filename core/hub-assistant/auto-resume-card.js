@@ -3,10 +3,11 @@
 // （「这次重启 N 个会话：已续 a、需核对 b、未续 c」），CLI 重开是单个会话一张。数据来自 core/auto-resume/controller.js 的事件。
 // 卡片是助理对话记录里的一条（card: 'auto-resume'），同一个 id 的后一条替换前一条（与重启续跑卡同一套折叠，见 restart-resume.js）。
 // 两处显示：窗口顶部提示条（renderer/assistant-resume-card.js，可收起）；前台「当前概览」弹窗的「续跑」Tab（renderer/assistant-overview.js，list，收起后仍能找到）。
-// 首次出卡发一条助理通知（手机能看到）；夜里 23:00–08:00 不发通知，只记卡片。
+// 有真续跑或需核对时发一条桌面通知（2026-12-06 消息降噪：「已续 0、需核对 0」的空检不发，永不推手机）；夜里 23:00–08:00 不发通知，只记卡片。
 const CARD = 'auto-resume';
 const ACTION_LABEL = { resumed: '已续', uncertain: '需核对', skipped: '未续', failed: '未续', retrying: '重试中' };
 const LIST_DAYS = 3;
+const filter = require('./resume-row-filter');
 
 // 北京时间的小时（zh-CN 的格式化会带「时」字，取数字部分）。
 const hourOf = at => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', hourCycle: 'h23' })
@@ -34,6 +35,8 @@ class AutoResumeCards {
   // patrol（P1 巡逻器，主进程挂上）：{ list(), dismiss(sid), resume(sid), enabled(), setEnabled(on), mode(), setMode(m), breakers() }。
   constructor(assistant, { now = Date.now } = {}) { this.a = assistant; this.now = now; this.cards = new Map(); this.resumer = null; this.patrol = null; this.busy = new Map(); }
 
+  skips() { try { return filter.readSkips(this.a.store, this.now()); } catch { return {}; } }
+
   all() {
     try { return require('./restart-resume').foldCards(this.a.dialog.recent({ limit: 2000 })).filter(e => e.card === CARD); }
     catch { return []; }
@@ -58,8 +61,11 @@ class AutoResumeCards {
     card.updatedAt = at; card.state = card.state === 'dismissed' ? 'open' : card.state;
     card.text = cardText(card);
     this.cards.set(id, card);
-    if (!existing && !isQuietHour(at) && card.trigger !== 'patrol') {
-      try { this.a.watches.addNotice({ id, title: '自动续跑', kind: CARD, label: '自动续跑', text: card.text }); } catch {}
+    // 同一张卡只发一次通知（通知编号即卡号）；第一次出现真续跑或需核对时才发。
+    const t = tally(card.rows);
+    if (!card.noticed && (t.resumed > 0 || t.uncertain > 0) && !isQuietHour(at) && card.trigger !== 'patrol') {
+      card.noticed = true;
+      try { this.a.watches.addNotice({ id, title: '自动续跑', kind: CARD, label: '自动续跑', text: card.text, pushTo: ['desktop'] }); } catch {}
     }
     return this.a.logDialog(card);
   }
@@ -70,7 +76,7 @@ class AutoResumeCards {
     return this.all().filter(c => (c.updatedAt || c.at || 0) >= since).sort((a, b) => (b.updatedAt || b.at || 0) - (a.updatedAt || a.at || 0));
   }
 
-  async act({ id, action, sessionId, reminderId, enabled, mode } = {}) {
+  async act({ id, action, sessionId, reminderId, enabled, mode, keys } = {}) {
     const p = this.patrol;
     // mode：'off' 关 / 'remind' 只提醒 / 'auto' 自动续故障类（三档开关）。
     const state = () => ({ enabled: p ? !!p.enabled() : true, mode: p ? (p.enabled() ? (p.mode?.() === 'auto' ? 'auto' : 'remind') : 'off') : 'remind', breakers: p?.breakers ? p.breakers() : [] });
@@ -78,12 +84,21 @@ class AutoResumeCards {
     const restart = this.a.restartResume;
     if (action === 'list') {
       let turns = []; try { turns = restart ? restart.list() : []; } catch (error) { console.warn('[assistant] restart-resume list', error.message); }
-      const cards = [...turns, ...this.list()].sort((a, b) => (b.startedAt || b.updatedAt || b.at || 0) - (a.startedAt || a.updatedAt || a.at || 0));
+      const sorted = [...turns, ...this.list()].sort((a, b) => (b.startedAt || b.updatedAt || b.at || 0) - (a.startedAt || a.updatedAt || a.at || 0));
+      // 跳过的、已在跑的行带 hide 标注（core/hub-assistant/resume-row-filter.js），界面折叠、不计数。
+      const cards = filter.annotate(sorted, { skips: this.skips(), viewOf: sid => this.a.sessionViews?.get(sid) || null, metaOf: sid => this.a.sessionMetadata?.(sid) || null });
       return { ok: true, cards, stalled: p ? p.list() : [], ...state() };
+    }
+    if (action === 'skip' || action === 'unskip') {
+      if (!this.a.store) throw new Error('存储未就绪');
+      filter.setSkips(this.a.store, Array.isArray(keys) ? keys : [], action === 'skip', this.now());
+      return { ok: true };
     }
     if (String(id || '').startsWith('restart-resume:') && (action === 'resume' || action === 'resume-all')) {
       if (!restart) throw new Error('重启续跑尚未就绪');
-      const r = await restart.resumeRows({ id, sessionId: action === 'resume' ? sessionId : null });
+      // 全部续跑不发给你跳过的行。
+      const skips = this.skips(), exclude = action === 'resume-all' ? Object.keys(skips).filter(k => k.startsWith(id + '|')).map(k => k.slice(id.length + 1)) : [];
+      const r = await restart.resumeRows({ id, sessionId: action === 'resume' ? sessionId : null, exclude });
       const failed = r.results.find(x => !x.ok);
       return { ok: r.ok, sent: r.sent, results: r.results, row: failed ? { reason: failed.message } : null };
     }

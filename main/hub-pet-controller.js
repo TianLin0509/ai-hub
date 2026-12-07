@@ -359,7 +359,7 @@ function createHubPetController({
   function canNotify() {
     return enabled() && started && alive() && win.isVisible?.() !== false;
   }
-  // 回执三档（2026-11-11）：pet 交给桌宠；off 只把要紧的交给桌宠；popup 一律不交。
+  // 回执三档（2026-11-11）：pet 交给桌宠；off 只把用户自设的到点提醒交给桌宠（2026-12-05 真关闭）；popup 一律不交。
   function petTakes(item) {
     const mode = settings.get().notifyMode;
     return mode === 'pet' || (mode === 'off' && isUrgentNotice(item));

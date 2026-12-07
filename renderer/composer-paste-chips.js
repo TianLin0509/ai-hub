@@ -175,6 +175,9 @@ function placeCaretAfter(chip, window) {
 
 /** 把含标记的原始文本渲染回输入框（恢复草稿用）。纯 DOM 赋值，和原来的 textContent 恢复同级。 */
 function renderRawComposerText(inputEl, raw, { document }) {
+  if (activeChip && (!activeChip.isConnected || (inputEl && typeof inputEl.contains === 'function' && inputEl.contains(activeChip)))) {
+    hide(document);
+  }
   inputEl.textContent = '';
   const value = String(raw || '');
   let last = 0;
@@ -198,6 +201,7 @@ function renderRawComposerText(inputEl, raw, { document }) {
 // 别的输入框里「移进预览滚动」会被旧计时器收起。
 let hideTimer = null;
 let activeChip = null;
+let pointerInPreview = false;
 function cancelHide() { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } }
 function popover(document) {
   let el = document.querySelector('.fi-paste-preview');
@@ -217,13 +221,14 @@ function popover(document) {
   foot.className = 'fi-paste-preview-foot';
   el.append(head, body, foot);
   // 允许把鼠标移进预览里滚动查看；离开预览再收起。
-  el.addEventListener('mouseenter', cancelHide);
-  el.addEventListener('mouseleave', () => scheduleHide(document));
+  el.addEventListener('mouseenter', () => { pointerInPreview = true; cancelHide(); });
+  el.addEventListener('mouseleave', () => { pointerInPreview = false; scheduleHide(document); });
   document.body.appendChild(el);
   return el;
 }
 function hide(document) {
   cancelHide();
+  pointerInPreview = false;
   activeChip = null;
   const el = document.querySelector('.fi-paste-preview');
   if (el) el.hidden = true;
@@ -315,9 +320,17 @@ function attachPasteChipBehaviors(inputEl, { document, window }) {
     if (to && (chip.contains(to) || (to.closest && to.closest('.fi-paste-preview')))) return;
     scheduleHide(document);
   });
-  // 块被删掉、输入框被清空或发送后，别留一个悬空的预览。
+  // 块被删掉、输入框被清空、失焦或按键提交/取消后，别留一个悬空的预览。
   inputEl.addEventListener('input', () => {
     if (activeChip && !activeChip.isConnected) hide(document);
+  });
+  inputEl.addEventListener('blur', (event) => {
+    const to = event && event.relatedTarget;
+    if (pointerInPreview || (to && to.closest && to.closest('.fi-paste-preview'))) return;
+    if (activeChip) scheduleHide(document);
+  });
+  inputEl.addEventListener('keydown', (event) => {
+    if (activeChip && (event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey))) hide(document);
   });
 }
 

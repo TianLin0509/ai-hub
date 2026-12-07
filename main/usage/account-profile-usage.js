@@ -35,7 +35,9 @@ function createAccountProfileUsage(deps) {
       } catch(error) {return publicRow('antigravity',profile,null,{groups:[],error:error.message});}
     });
   }
-  function list() {
+  // 2026-12-02：一次列表里 Antigravity 账号目录只解析一次（见 antigravity-subscription-profiles.batch）。
+  function list() { return require('../../core/antigravity-subscription-profiles').batch(listOnce); }
+  function listOnce() {
     const claude = deps.claudeProfiles().map(profile => {
       try {
         const scope = deps.claudeScope(profile.id);
@@ -157,7 +159,8 @@ function createAccountProfileUsage(deps) {
     return flight;
   }
   function observed(provider,scope){
-    if(provider==='codex')errors.delete(scope);
+    // 新读数到了，旧的刷新失败提示作废（Claude 结构化会话每轮结束的读数也走这里）。
+    if(provider==='codex' || provider==='claude')errors.delete(scope);
   }
   return { list, refresh, observed };
 }

@@ -126,3 +126,17 @@
 :root:is([data-theme='dark'],[data-theme='codex']) :is(.session-project-filter select,.session-model-filter select) { background:var(--surface-sunken); color:var(--fg-default); border:1px solid var(--border-subtle); padding:4px 6px; border-radius:var(--radius-sm); }
 @media(max-width:900px) { .composer-secondary-actions { gap:5px; } :root:is([data-theme='dark'],[data-theme='codex']) .composer-hint { display:none; } }
 @media(prefers-reduced-motion:reduce) { .hub-button { transition:none; } }
+
+/* 2026-12-05 非模态角落提示（showHubNotice）：不遮罩、不抢焦点，始终可关闭。 */
+.hub-notice-stack { position:fixed; right:18px; bottom:18px; z-index:100001; display:flex; flex-direction:column; gap:8px; align-items:flex-end; pointer-events:none; }
+.hub-notice { position:relative; pointer-events:auto; width:min(360px,calc(100vw - 36px)); max-height:40vh; overflow:auto; padding:12px 34px 12px 14px; border:1px solid var(--border-mid,#667085); border-radius:var(--radius-md,9px); background:var(--surface-overlay,#20242c); color:var(--fg-strong,#f2f4f7); box-shadow:var(--shadow-md,0 8px 24px #0004); font:12px/1.7 var(--font-sans,"Microsoft YaHei",sans-serif); }
+.hub-notice-error { border-left:3px solid var(--status-danger,#e5484d); }
+.hub-notice-title { display:block; font-size:13px; font-weight:600; margin-bottom:2px; }
+.hub-notice-text { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg-default,inherit); }
+.hub-notice-details { margin-top:6px; color:var(--fg-muted,inherit); }
+.hub-notice-details summary { cursor:pointer; }
+.hub-notice-details pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.6 var(--font-mono,monospace); margin:4px 0 0; }
+.hub-notice-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+.hub-notice-actions .hub-button { min-height:26px; padding:3px 10px; }
+.hub-notice-close { position:absolute; top:6px; right:6px; width:22px; height:22px; border:0; border-radius:6px; background:transparent; color:var(--fg-muted,inherit); font-size:16px; line-height:1; cursor:pointer; }
+.hub-notice-close:hover { background:var(--surface-hover,#ffffff1a); }

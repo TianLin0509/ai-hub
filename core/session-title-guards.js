@@ -20,10 +20,12 @@ function sessionDisplayTitle(session, kindLabels = KIND_LABELS, meeting = null) 
   const title = normalizeTitle(session?.title);
   if (session?.meetingId) return title;
   if (!title.includes('·') || session?.userRenamed || isGenericAutoSessionTitle(title, kindLabels)) return title;
-  const kinds = resolveKindLabels(kindLabels);
-  const labels = [...new Set([...Object.values(kinds), ...Object.keys(kinds)])].filter(Boolean).map(escapeRegExp).join('|');
-  if (!labels) return title;
-  return title.replace(new RegExp(`^(分支\\s*\\d*\\s*[:：]\\s*)?(?:${labels})\\s*·\\s*(?=\\S)`, 'i'), '$1');
+  const prefixRe = cachedTitleRegex(kindLabels, 'prefix', kinds => {
+    const labels = [...new Set([...Object.values(kinds), ...Object.keys(kinds)])].filter(Boolean).map(escapeRegExp).join('|');
+    return labels ? new RegExp(`^(分支\\s*\\d*\\s*[:：]\\s*)?(?:${labels})\\s*·\\s*(?=\\S)`, 'i') : null;
+  });
+  if (!prefixRe) return title;
+  return title.replace(prefixRe, '$1');
 }
 
 function stripBranchTitlePrefix(title) {
@@ -75,7 +77,26 @@ function resolveKindLabels(kindLabels) {
   return kindLabels && typeof kindLabels === 'object' ? kindLabels : KIND_LABELS;
 }
 
+// 正则按标签表缓存（2026-11-30 卡顿 RSI：侧栏每行每次重画都要判断标题，原来每次现编正则）。
+// 标签表的键或值有任何变化（比如运行时加了新后端）就重编；比对只是几十次字符串相等，远比编正则便宜。
+const titleRegexCache = new WeakMap();
+function cachedTitleRegex(kindLabels, slot, build) {
+  const labels = resolveKindLabels(kindLabels);
+  const keys = Object.keys(labels);
+  let entry = titleRegexCache.get(labels);
+  if (!entry || entry.keys.length !== keys.length || keys.some((k, i) => entry.keys[i] !== k || entry.values[i] !== labels[k])) {
+    entry = { keys, values: keys.map(k => labels[k]) };
+    titleRegexCache.set(labels, entry);
+  }
+  if (!(slot in entry)) entry[slot] = build(labels);
+  return entry[slot];
+}
+
 function buildGenericSessionTitleRe(kindLabels = KIND_LABELS) {
+  return cachedTitleRegex(kindLabels, 'generic', compileGenericSessionTitleRe);
+}
+
+function compileGenericSessionTitleRe(kindLabels) {
   const labels = Object.values(resolveKindLabels(kindLabels))
     .filter(Boolean)
     .map(escapeRegExp)

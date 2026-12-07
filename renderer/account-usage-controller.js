@@ -212,7 +212,8 @@ function createAccountUsageController({
       pruneSamples(globalUsageSamples, now);
     }
     if (payload.usage7d) accountUsage.usage7d = payload.usage7d;
-    render();
+    // 不带额度读数的状态栏事件（只有上下文、耗时）什么都没改，不必重画额度栏（2026-11-30 卡顿 RSI）。
+    if (payload.usage5h || payload.usage7d) render();
   }
 
   function recordSessionContextSample(session, contextUsed) {

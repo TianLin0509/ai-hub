@@ -158,7 +158,7 @@ function pruneClaims(dataDir, { now = Date.now(), keepMs = KEEP_MS } = {}) {
 }
 
 const OWNER_LABEL = { 'auto-resume': '自动续跑', 'hub-restart': '重启续作', 'restart-card': '重启续跑卡', 'user-button': '用户一键续跑',
-  'user-button-ready': '用户一键续跑', 'account-switch': '换号续作', 'soft-compact': '软压缩续跑', 'quota-resume': '额度续跑', patrol: '巡逻自动续',
+  'user-button-ready': '用户一键续跑', 'account-switch': '换号续作', 'soft-compact': '软压缩续跑', 'quota-resume': '额度续跑', patrol: '巡逻自动续', 'cut-resume': '断线续跑',
   busy: '另一条续跑通道', error: '另一条续跑通道' };
 const ownerLabel = owner => OWNER_LABEL[owner] || owner || '另一条通道';
 

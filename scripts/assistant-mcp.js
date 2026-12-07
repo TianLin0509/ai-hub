@@ -27,6 +27,10 @@ const tools=[
   {name:'list_sessions',description:'看板：不带参数时返回三组，一会话一行——负责人（状态｜进展卡「给用户看」第一句｜最后输出距今｜等不等用户拍板，对不上标 ⚠）、用户自己开的（近 24 小时、没被认领）、其余只给个数；≤4 KB。带 group（任务组）、keyword（标题/编号/账号关键词）或 all=true 时改为平铺列表（编号 | 标题 | 状态 | 账号 | 最后活动，≤8 KB）。要细节用 read_progress。',annotations:{readOnlyHint:true,openWorldHint:false},inputSchema:schema({group:string,keyword:string,all:{type:'boolean'},limit:{type:'number'}})},
   {name:'read_progress',description:'读某个会话的进展卡里「给用户看」和「当前状态」两段原文（≤4 KB）；没有进展卡时给最后一次回复的开头几行。用户追问某个会话的细节时先用它。',annotations:{readOnlyHint:true,openWorldHint:false},inputSchema:schema({sessionId:string},['sessionId'])},
   {name:'claim_session',description:'收编：用户说「这个交给你管」时，把他自己开的会话登记成负责人并放进侧栏「项目」，此后按负责人对待（事件直送它、交卷再转告用户）。session 填会话编号或标题关键词（须唯一命中），title 写一句这件活是什么。使用本轮 requestToken。',annotations:{readOnlyHint:false,openWorldHint:false},inputSchema:schema({session:string,title:string,requestToken:string},['session','title','requestToken'])},
+  {name:'team_tree',description:'只读：负责人树（三三制，最多 3 级：顶层负责人 → 中层负责人 → 成员），一会话一行带缩进和五态（工作/等待/决策/卡住/完结）。用户问「各项目谁管谁」「哪些卡住了」时用；root 只看某棵子树（编号或标题关键词）。',annotations:{readOnlyHint:true,openWorldHint:false},inputSchema:schema({root:string})},
+  {name:'create_parent',description:'用户说「新建负责人统筹 A、B」时用：新建一个会话（Hub 默认配置、按额度挑号）当负责人，把 sessions 里的会话挂到它下面，首条任务=goal+角色说明+各会话的接管简报。title 写项目标题，goal 写一句它要统筹完成什么；sessions 写编号或标题关键词数组（须唯一命中）；parent 可选，新负责人自己挂到谁下面。规则：不成环、最多 3 级，违反的那几个会被拒并写原因，如实转告。使用本轮 requestToken。',annotations:{readOnlyHint:false,openWorldHint:false},inputSchema:schema({title:string,goal:string,sessions:{type:'array',items:string},parent:string,kind:{type:'string',enum:require('../core/ai-kinds').ALL_AI_KINDS},requestToken:string},['title','goal','sessions','requestToken'])},
+  {name:'attach_sessions',description:'用户说「把 C 挂到 X 下面」时用：把 sessions 挂到 parent 名下（已在别处的就移过来，带着它的下级一起走）。parent 收到接管简报，被挂的会话收到「你的上级现在是谁」的留言。不成环、最多 3 级；直属超过 4 个只提醒（warnings）。回执的 rejected 与 warnings 如实转告。使用本轮 requestToken。',annotations:{readOnlyHint:false,openWorldHint:false},inputSchema:schema({parent:string,sessions:{type:'array',items:string},requestToken:string},['parent','sessions','requestToken'])},
+  {name:'detach_session',description:'用户说「把 Y 移到顶层 / 别归 X 管了」时用：把会话移到顶层独立（带着它的下级，不休眠它）。使用本轮 requestToken。',annotations:{readOnlyHint:false,openWorldHint:false},inputSchema:schema({session:string,requestToken:string},['session','requestToken'])},
   {name:'history_context',description:'读取本轮冻结资料：先返回摘要（分段编号、大小、内容提示）和哈希回执；要细节带 section（编号或名字），长段再带 page，每次 ≤8 KB。省略 requestToken 默认读当前用户回合。核对 packetHash 与短请求目录一致。query/hours 用于额外动态检索，不替代本轮冻结资料。没有命中不等于不存在。',annotations:{readOnlyHint:true,openWorldHint:false},inputSchema:schema({requestToken:string,query:string,hours:{type:'number'},section:string,page:{type:'number'}})},
   {name:'watch_session',description:'用户明确要求该目标有新回复后提醒时订阅 Hub 内通知；只看新最终答复，重启保留进度。',inputSchema:schema({sessionId:string,requestToken:string},['sessionId','requestToken'])},
   {name:'send_session',description:'将用户本轮明确委托的任务转交精确原会话；关闭的原会话通过共享入口恢复，身份不符不发送。用户同时要求回复后提醒时自动订阅。重复 operationKey 不重复发送。',inputSchema:schema({sessionId:string,text:string,operationKey:string,requestToken:string,group:string,relatedSessionId:string,dispatchType:{type:'string',enum:['追加任务','相关并行']}},['sessionId','text','operationKey','requestToken'])},
@@ -57,7 +61,8 @@ async function handle(request){
     if(!tools.some(t=>t.name===request.params?.name))throw new Error('未知工具');
     const endpoint=JSON.parse(fs.readFileSync(process.env.HUB_ASSISTANT_ENDPOINT_FILE,'utf8'));
     const response=await fetch(endpoint.url,{method:'POST',headers:{Authorization:'Bearer '+endpoint.token,'Content-Type':'application/json','X-Hub-Assistant-Session':process.env.HUB_ASSISTANT_SESSION_ID||''},body:JSON.stringify(request.params),signal:AbortSignal.timeout(120000)});
-    const data=await response.json();return{content:[{type:'text',text:JSON.stringify(data.ok?data.result:{error:data.error})}],isError:!data.ok};
+    const data=await response.json();
+    return{content:[{type:'text',text:JSON.stringify(data.ok?data.result:{error:data.error})}],isError:!data.ok};
   }
   throw new Error('未知方法');
 }

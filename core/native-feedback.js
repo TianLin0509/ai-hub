@@ -1,6 +1,6 @@
 'use strict';
 
-const supported = session => ['codex-app-server', 'claude-stream-json'].includes(session?.runtimeBackend);
+const supported = session => ['codex-app-server', 'claude-stream-json', 'acp', 'agy-acp'].includes(session?.runtimeBackend);
 
 // A display-only observation, never an execution vote. The event carries the
 // identity stamped by Main; old writers/turns cannot refresh the current clock.
@@ -44,6 +44,26 @@ function promptReceipt(session, id, { authoritative = false, local, deliveryStat
   return 'Hub 已接收 · 正在提交';
 }
 
+// 悬停看原回执；排队、未确认、失败等异常仍在同一位置给一个短小标。
+const RECEIPT_BADGES = [
+  ['引擎已收到 · 执行结果未确认', '结果未确认', 'warn'],
+  ['引擎已收到', '✓', 'ok'],
+  ['提交内容未确认', '内容未确认', 'warn'],
+  ['提交结果未确认', '未确认', 'warn'],
+  ['提交失败', '提交失败', 'error'],
+  ['已排队 · 等待发送', '已排队', 'pending'],
+  ['发送前已取消', '已取消', 'muted'],
+  ['提交已中断', '已中断', 'warn'],
+  ['Hub 已接收 · 正在提交', '提交中', 'pending'],
+];
+function receiptBadge(text) {
+  const full = String(text || '').trim();
+  if (!full) return null;
+  const hit = RECEIPT_BADGES.find(([match]) => match === full);
+  return { mark: hit ? hit[1] : full, tone: hit ? hit[2] : 'muted', title: full };
+}
+
 const hasNativeReceipt = turn => turn?.source === 'codex-app-server'
+  || turn?.source === 'acp' || turn?.source === 'agy-acp'
   || turn?.source === 'claude-stream-json' && turn.receiptAccepted === true;
-module.exports = { supported, recordNativeContent, nativeContentAge, promptReceipt, hasNativeReceipt };
+module.exports = { supported, recordNativeContent, nativeContentAge, promptReceipt, receiptBadge, hasNativeReceipt };

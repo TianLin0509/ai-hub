@@ -73,56 +73,59 @@ function normalizeConfidence(value) {
     : CONFIDENCE_INFERRED;
 }
 
+// 标签表只建一次（2026-11-30 卡顿 RSI：侧栏每行都调用，原来每次新建对象）。
+const RUNTIME_LABELS = {
+  [RUNTIME_STARTING]: '启动中',
+  [RUNTIME_RUNNING]: '工作中',
+  [RUNTIME_WAITING]: '等待输入',
+  [RUNTIME_COMPLETED]: '已完成',
+  [RUNTIME_IDLE]: '已就绪',
+  [RUNTIME_FAILED]: '运行异常',
+  [RUNTIME_DORMANT]: '休眠中',
+  [RUNTIME_UNKNOWN]: '状态未知',
+  [RUNTIME_INTERRUPTED]: '已中断',
+};
 function runtimeLabel(state) {
-  return {
-    [RUNTIME_STARTING]: '启动中',
-    [RUNTIME_RUNNING]: '工作中',
-    [RUNTIME_WAITING]: '等待输入',
-    [RUNTIME_COMPLETED]: '已完成',
-    [RUNTIME_IDLE]: '已就绪',
-    [RUNTIME_FAILED]: '运行异常',
-    [RUNTIME_DORMANT]: '休眠中',
-    [RUNTIME_UNKNOWN]: '状态未知',
-    [RUNTIME_INTERRUPTED]: '已中断',
-  }[state] || '状态未知';
+  return RUNTIME_LABELS[state] || '状态未知';
 }
 
+const RUNTIME_CONFIDENCE_LABELS = {
+  [CONFIDENCE_AUTHORITATIVE]: '权威事件',
+  [CONFIDENCE_STRONG]: '强证据',
+  [CONFIDENCE_SEMANTIC]: '语义证据',
+  [CONFIDENCE_FALLBACK]: '兜底推断',
+  [CONFIDENCE_INFERRED]: '历史推断',
+  [CONFIDENCE_NONE]: '待确认',
+};
 function runtimeConfidenceLabel(confidence) {
-  return {
-    [CONFIDENCE_AUTHORITATIVE]: '权威事件',
-    [CONFIDENCE_STRONG]: '强证据',
-    [CONFIDENCE_SEMANTIC]: '语义证据',
-    [CONFIDENCE_FALLBACK]: '兜底推断',
-    [CONFIDENCE_INFERRED]: '历史推断',
-    [CONFIDENCE_NONE]: '待确认',
-  }[confidence] || '待确认';
+  return RUNTIME_CONFIDENCE_LABELS[confidence] || '待确认';
 }
 
+const RUNTIME_SOURCE_LABELS = {
+  'codex-app-server': 'Codex 原生执行状态',
+  'claude-stream-json': 'Claude 原生执行状态',
+  'acp': '原生 Harness 执行状态',
+  'claude-user-prompt-submit': 'Claude UserPromptSubmit',
+  'claude-stop': 'Claude Stop',
+  'claude-transcript-complete': 'Claude transcript stop_reason',
+  'claude-stop-failure': 'Claude StopFailure',
+  'claude-permission-request': 'Claude PermissionRequest',
+  'claude-background-tasks': 'Claude 后台任务',
+  'codex-turn-complete': 'Codex task_complete',
+  'codex-turn-aborted': 'Codex turn_aborted',
+  'gemini-turn-complete': 'Antigravity / Gemini 回合完成',
+  'antigravity-turn-complete': 'Antigravity Stop',
+  'antigravity_hook': 'Antigravity PreInvocation / Stop Hook',
+  'antigravity_user_message': 'Antigravity 用户消息',
+  'kimi-turn-complete': 'Kimi transcript completion',
+  'pty-byte-burst': 'PTY 字节活动',
+  'pty-byte-quiet': 'PTY 静默窗口',
+  'groupchat-watcher-heartbeat': '群聊调度器心跳',
+  'groupchat-watcher-complete': '群聊轮次完成',
+};
 function runtimeSourceLabel(source) {
   const value = String(source || 'unspecified');
-  const exact = {
-    'codex-app-server': 'Codex 原生执行状态',
-    'claude-stream-json': 'Claude 原生执行状态',
-    'acp': '原生 Harness 执行状态',
-    'claude-user-prompt-submit': 'Claude UserPromptSubmit',
-    'claude-stop': 'Claude Stop',
-    'claude-transcript-complete': 'Claude transcript stop_reason',
-    'claude-stop-failure': 'Claude StopFailure',
-    'claude-permission-request': 'Claude PermissionRequest',
-    'claude-background-tasks': 'Claude 后台任务',
-    'codex-turn-complete': 'Codex task_complete',
-    'codex-turn-aborted': 'Codex turn_aborted',
-    'gemini-turn-complete': 'Antigravity / Gemini 回合完成',
-    'antigravity-turn-complete': 'Antigravity Stop',
-    'antigravity_hook': 'Antigravity PreInvocation / Stop Hook',
-    'antigravity_user_message': 'Antigravity 用户消息',
-    'kimi-turn-complete': 'Kimi transcript completion',
-    'pty-byte-burst': 'PTY 字节活动',
-    'pty-byte-quiet': 'PTY 静默窗口',
-    'groupchat-watcher-heartbeat': '群聊调度器心跳',
-    'groupchat-watcher-complete': '群聊轮次完成',
-  };
-  if (exact[value]) return exact[value];
+  if (RUNTIME_SOURCE_LABELS[value]) return RUNTIME_SOURCE_LABELS[value];
   if (value.startsWith('pty-codex-interrupt')) return 'PTY 当前屏幕：Codex esc to interrupt';
   if (value.startsWith('pty-codex-input-ready')) return 'PTY 当前屏幕：Codex 输入框就绪';
   if (value.startsWith('pty-claude-active') || value.startsWith('pty-claude-interrupt')) return 'PTY 当前屏幕：Claude 活动态';

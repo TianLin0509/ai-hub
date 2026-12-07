@@ -21,11 +21,13 @@ function claudeGeneration(record, frames) {
     }
     const id = frame.type === 'assistant' && frame.message?.id;
     if (!id) continue;
-    const call = calls.get(id) || { startedAt: mark, endedAt: at, outputTokens: 0 };
-    call.endedAt = Math.max(call.endedAt, at);
+    // 调用结束算到最终用量（message_delta）到达那一刻，它晚于最后一个内容块。
+    const end = Math.max(at, Number.isFinite(frame.hubCallEndedAt) ? frame.hubCallEndedAt : 0);
+    const call = calls.get(id) || { startedAt: mark, endedAt: end, outputTokens: 0 };
+    call.endedAt = Math.max(call.endedAt, end);
     call.outputTokens = Math.max(call.outputTokens, frame.message.usage?.output_tokens ?? -1);
     calls.set(id, call);
-    mark = Math.max(mark, at);
+    mark = Math.max(mark, end);
   }
   let generation = null;
   for (const call of calls.values()) generation = addGenerationCall(generation, call);
@@ -62,8 +64,11 @@ function claudeTurnMetrics(record, frames) {
     ...(usage || last ? { usage: {
       input_tokens: usage ? inputTokens(usage) : calls.reduce((sum, message) => sum + inputTokens(message.usage), 0),
       output_tokens: usage ? count(usage.output_tokens) : calls.reduce((sum, message) => sum + count(message.usage?.output_tokens), 0),
-      context_tokens: last ? inputTokens(last.usage) : null,
-      ...(count(contextWindow) > 0 ? { context_window: contextWindow } : {}),
+      // 这一轮结束时 Hub 读过 /context 就用它（与圆环同口径）；没读到（历史记录）才用最后一次模型调用的输入，
+      // 窗口只给原始值作兜底，界面优先用会话的 /context 窗口（core/context-meter.js）。
+      context_tokens: record.contextAtEnd ? record.contextAtEnd.totalTokens : last ? inputTokens(last.usage) : null,
+      ...(record.contextAtEnd ? { context_window: record.contextAtEnd.maxTokens } : {}),
+      ...(count(contextWindow) > 0 ? { context_window_raw: contextWindow } : {}),
     } } : {}),
     ...(typeof duration === 'number' && Number.isFinite(duration) && duration >= 0 ? { durationMs: duration } : {}),
     generation: claudeGeneration(record, frames),

@@ -19,7 +19,13 @@
     "serverMonitor": false,
     "advancedGroupChat": false,
     "devGroupScene": false,
-    "appearanceOnline": false
+    "appearanceOnline": false,
+    "safetyAutoApprove": false
+  },
+  "structuredDefaults": {
+    "claude": true,
+    "codex": false,
+    "gemini": true
   },
   "kinds": [
     "claude",
@@ -33,12 +39,27 @@
   ],
   "productName": "AI Hub",
   "shortcutName": "AI Hub",
+  "update": {
+    "product": "AI Hub",
+    "sources": [
+      {
+        "id": "github",
+        "name": "GitHub",
+        "manifest": "https://github.com/TianLin0509/ai-hub/releases/latest/download/latest.json",
+        "files": "https://github.com/TianLin0509/ai-hub/releases/download/v{version}/"
+      }
+    ],
+    "releasePage": "https://github.com/TianLin0509/ai-hub/releases",
+    "signingKey": "MCowBQYDK2VwAyEAfLlQXLBLYTVjB2U2CwjzOd5MhV/i4muH19VXaxVY694="
+  },
   "releaseNotes": [
-    "AI Hub 纯净版：多 AI 会话、群聊与账号管理，使用你自己的 AI 账号。",
-    "带前台助理（中性默认人设与通用规则，可自行修改）与 hub 命令组队；随包附 hub-driver skill。"
+    "卡片模式（Claude、Antigravity 默认开）：会话在卡片里边生成边显示，卡片里直接批准、看改动、随时插话，终端随时接管。",
+    "Antigravity 冷启动约 1–2 秒、撞额度自动换号接着跑；前台常驻与全局概览条；组队成员掉线自动重启、优先分到不同账号。",
+    "新增定时页、右键「分享给同事」；几十种弹窗改成不打扰的小提示；主进程卡顿与内存占用明显下降。",
+    "支持「设置 → 检查更新」一键更新（只从 GitHub 发布页下载，清单带签名）；v1.0.x 需要手动装一次本版。"
   ],
-  "version": "1.0.2",
-  "upstreamVersion": "1.6.1001",
-  "upstreamCommit": "f48fb3e66a8c72206069022262df7dfda9af3486",
+  "version": "1.2.0",
+  "upstreamVersion": "1.6.1199",
+  "upstreamCommit": "bdb18bb074d03dcba2cb38e4f255ee08c0a0a932",
   "upstreamDirty": false
 }

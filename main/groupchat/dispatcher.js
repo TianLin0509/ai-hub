@@ -8,9 +8,15 @@ const DevDiscuss = require('../../core/dev-discuss.js');
 const DevFile = require('../../core/dev-file-workflow');
 const OrchestrationRules = require('../../core/orchestration/rules');
 const GroupAnswers = require('../../core/group-answer-files');
-const { isNativeSession, nativeTurnHasEnded } = require('../../core/codex-native-runtime');
+const CodexRuntime = require('../../core/codex-native-runtime');
+const { nativeTurnHasEnded } = CodexRuntime;
+const RuntimeMode = require('../../core/agent-runtime-mode');
+// 群聊席位「是不是结构化会话」（C01）：事件流型（Codex app-server、ACP 一族含 Antigravity）与 Claude stream-json。
+// 旧记录的推断（有 nativeRuntime、没标后端）照旧认。
+const isNativeSession = session => CodexRuntime.isNativeSession(session) || RuntimeMode.isStructuredBackend(session);
 const { isClaudeFamily } = require('../../core/ai-kinds.js');
 const { nativeUnknownOutcome } = require('../../core/native-groupchat-outcome');
+const ChannelCollab = require('../../core/channel-collab');
 const {
   ATTEMPT_AWAITING_BINDING,
   ATTEMPT_AWAITING_FINAL_TEXT,
@@ -322,8 +328,43 @@ function createGroupChatDispatcher(deps) {
     pasteTrappedMonitors.set(sid, monitor);
   }
 
+  // 排队期间 attempt 仍是 submitting，只多一个 channelQueued 标记给界面显示「排队中」。
+  async function settleChannelQueued(t, sendResult, { orch, meetingId, silent = false, isCancelled = null } = {}) {
+    if (!ChannelCollab.isChannelQueued(sendResult)) return sendResult;
+    const mark = (patch, eventType) => {
+      if (!t.attemptId || !orch) return;
+      try {
+        const attempt = orch.updateAttempt(t.attemptId, patch, eventType);
+        if (attempt && !silent) publishAttempt(meetingId, orch, attempt);
+      } catch (error) { warn('[groupchat] channel queued mark failed:', error && error.message); }
+    };
+    mark({ channelQueued: true, channelQueuedAt: Date.now(), channelQueuedReason: sendResult.message || null }, 'attempt_channel_queued');
+    const final = await ChannelCollab.waitQueuedDelivery(sessionManager, t.sid, sendResult, { isCancelled });
+    mark({ channelQueued: false, channelDeliveredAt: Date.now() }, 'attempt_channel_delivered');
+    if (final && final.cancelled) return { ...final, reason: 'interrupted_before_submit' };
+    return final;
+  }
+
+  async function waitChannelSwitch(sid, startChannel, { graceMs = 3000, timeoutMs = 30000 } = {}) {
+    const controller = sessionManager.getChannelController?.();
+    if (!controller || !startChannel) return null;
+    const began = Date.now();
+    let sawSwitch = false;
+    while (Date.now() - began < timeoutMs) {
+      const st = ChannelCollab.channelStateOf(sessionManager, sid);
+      if (!st) return null;
+      const busy = controller.isBusy?.(sid) || st.phase === 'handing-off';
+      if (busy) sawSwitch = true;
+      if (!busy && (sawSwitch || st.channel !== startChannel)) return st.phase === 'active' && st.channel !== startChannel ? st : null;
+      if (!sawSwitch && Date.now() - began >= graceMs) return null;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    return null;
+  }
+
   function waitNativeClaude(sid, label, opts) {
     const native = sessionManager.getNativeClaude(sid);
+    const startChannel = ChannelCollab.channelStateOf(sessionManager, sid)?.channel || null;
     const watcher = require('../../core/claude-native-watcher').createClaudeNativeWatcher(native, {
       sid, label, submissionId: opts.attemptId, attemptId: opts.attemptId, runId: opts.runId, onPartial: opts.onPartial,
       onProgress: progress => {
@@ -336,7 +377,15 @@ function createGroupChatDispatcher(deps) {
     activeWatchers.set(sid, watcher);
     activeWatchersByAttempt.set(opts.attemptId, watcher);
     const startedAt = Date.now();
-    return watcher.wait().then(result => {
+    return watcher.wait().then(async result => {
+      if (result && result.status === 'errored' && startChannel) {
+        const switched = await waitChannelSwitch(sid, startChannel);
+        if (switched && sessionManager.getNativeClaude?.(sid) !== native) {
+          if (activeWatchers.get(sid) === watcher) activeWatchers.delete(sid);
+          if (activeWatchersByAttempt.get(opts.attemptId) === watcher) activeWatchersByAttempt.delete(opts.attemptId);
+          return waitTurnComplete(sid, label, { ...opts, channelMigratedFrom: startChannel });
+        }
+      }
       result = projectNativeOutcome(result, { ...opts, sid });
       result.thinkSec = Math.round((Date.now() - startedAt) / 100) / 10;
       if (!opts.silent && opts.meetingId && opts.turnNum) {
@@ -1055,9 +1104,10 @@ function createGroupChatDispatcher(deps) {
       try {
         const sendStartedAt = Date.now();
         if (t.attemptId) _orch.updateAttempt(t.attemptId, { status: 'submitting', dispatchAt: sendStartedAt }, 'attempt_submitting');
-        const sendResult = await groupChatWatcher.sendToPty(t.sid, t.prompt, t.kind, {
+        let sendResult = await groupChatWatcher.sendToPty(t.sid, t.prompt, t.kind, {
           clientSubmissionId: t.attemptId, metadata: { attemptId: t.attemptId, runId, meetingId },
         });
+        sendResult = await settleChannelQueued(t, sendResult, { orch: _orch, meetingId, silent: true });
         if (sendResult && sendResult.ok) {
           t.promptSubmitSinceTs = Math.max(0, sendStartedAt - 1000);
           t.promptSubmittedAt = sendStartedAt;
@@ -1335,6 +1385,8 @@ function createGroupChatDispatcher(deps) {
     displayUserInput,
     dispatchPresentation,
     workflowRun,
+    authoritativeRecipients,
+    mentionInput,
     clientMessageId,
     _dispatchSeq,
     shouldDispatch,
@@ -1359,16 +1411,27 @@ function createGroupChatDispatcher(deps) {
       const interruptedSinceStart = () => (meetingInterruptSeq.get(interruptKey) || 0) !== interruptSeqAtStart;
       const members = groupMembersForMeeting(meeting);
       if (members.length === 0) return { status: 'no_subs', turnNum: null };
-      if(recipientSids!==undefined)targetMemberIds=require('../../core/groupchat-recipients').memberIds(meeting,recipientSids);
+      const explicitMentionRoute = !workflowRun && recipientSids !== undefined && !authoritativeRecipients
+        ? parseGroupTargets(mentionInput !== undefined ? String(mentionInput || '') : (userInput || ''), members, [])
+        : null;
+      if (!(explicitMentionRoute && explicitMentionRoute.mentions.length) && recipientSids !== undefined) {
+        targetMemberIds = Array.isArray(recipientSids) && recipientSids.length === 0
+          ? []
+          : require('../../core/groupchat-recipients').memberIds(meeting, recipientSids);
+      }
       const explicitTargetIds = Array.isArray(targetMemberIds)
         ? targetMemberIds.map(x => String(x || '').toLowerCase()).filter(Boolean)
         : [];
-      const routed = explicitTargetIds.length
-        ? {
-            targets: members.filter(m => explicitTargetIds.includes(String(m.memberId || '').toLowerCase())),
-            mentions: explicitTargetIds,
-          }
-        : parseGroupTargets(userInput || '', members, meeting.participants);
+      const routed = explicitMentionRoute && explicitMentionRoute.mentions.length
+        ? explicitMentionRoute
+        : explicitTargetIds.length
+          ? {
+              targets: members.filter(m => explicitTargetIds.includes(String(m.memberId || '').toLowerCase())),
+              mentions: explicitTargetIds,
+            }
+          : recipientSids !== undefined
+            ? { targets: [], mentions: [] }
+            : parseGroupTargets(userInput || '', members, meeting.participants);
       const targetMembers = routed.targets || [];
       if (DevFile.enabled(meeting) || require('../../core/delivery-workflow').enabled(meeting)) {
         const historyOrch=groupchat.getOrchestrator(getHubDataDir(),meetingId);
@@ -1386,6 +1449,9 @@ function createGroupChatDispatcher(deps) {
               return !!(receipt?.handedOffAt && !receipt.sourceCompletedAt);
             }
             if (!attempt || !(attempt.status==='handed_off' || receipts.some(r=>r.attemptId===attempt.attemptId && r.handedOffAt))) return false;
+            // 结构化 Claude：引擎自己报回合状态，没在跑就算收尾（C13）。
+            const nativeClaude=sessionManager.getNativeClaude?.(member.sid);
+            if (nativeClaude) return ['starting','running','waiting'].includes(nativeClaude.runtime?.state);
             const native=(sessionManager.getNativeSession?.(member.sid) || sessionManager.getNativeCodex?.(member.sid));
             if (!native) return true;
             const r=native.runtime || {};
@@ -1600,10 +1666,12 @@ function createGroupChatDispatcher(deps) {
             t.attempt = submitting;
             if (!silent) publishAttempt(meetingId, orch, submitting);
           }
-          const sendResult = await groupChatWatcher.sendToPty(t.sid, t.prompt, t.kind, {
+          let sendResult = await groupChatWatcher.sendToPty(t.sid, t.prompt, t.kind, {
             clientSubmissionId: t.attemptId, metadata: { attemptId: t.attemptId, runId, meetingId, turnNum },
             shouldSubmit:()=>!interruptedSinceStart() && (!shouldDispatch || shouldDispatch()),
           });
+          sendResult = await settleChannelQueued(t, sendResult, { orch, meetingId, silent,
+            isCancelled: () => interruptedSinceStart() || (!!shouldDispatch && !shouldDispatch()) });
           const ok = sendResult && sendResult.ok;
           const sendStatus = sendResult && sendResult.sendStatus;
           if (onSubmission) onSubmission({memberId:t.member.memberId,sid:t.sid,attemptId:t.attemptId,ok:!!ok && sendStatus!=='stuck',sendStatus,reason:sendResult?.reason,at:Date.now()});
@@ -1910,9 +1978,19 @@ function createGroupChatDispatcher(deps) {
   }
 
   async function recoverPendingAttempts(options = {}) {
-    const meetings = options.meetingId
+    let meetings = options.meetingId
       ? [meetingManager.getMeeting(options.meetingId)].filter(Boolean)
       : ((meetingManager.getAllMeetings && meetingManager.getAllMeetings()) || []);
+    // 开机全量恢复：先在后台线程里看状态文件，只加载真有东西要恢复的群聊（core/group-chat-recovery-probe.js）。
+    // 以前把所有群聊状态（生产 181MB）同步解析进主线程并常驻内存，开机卡 3.4 秒。预筛不可用时照旧全量。
+    if (!options.meetingId && options.prefilter !== false && typeof groupchat.groupChatStatePath === 'function') {
+      const dataDir = getHubDataDir();
+      const candidates = meetings.filter(m => m && m.groupChat);
+      const loaded = m => !!groupchat.hasOrchestrator?.(dataDir, m.id);
+      const need = await require('../../core/group-chat-recovery-probe').meetingsNeedingRecovery(
+        candidates.filter(m => !loaded(m)).map(m => ({ id: m.id, file: groupchat.groupChatStatePath(dataDir, m.id) })));
+      if (need) meetings = candidates.filter(m => loaded(m) || need.has(m.id));
+    }
     const summary = { checked: 0, recovered: 0, pending: 0, finalizedRuns: 0, errors: [] };
     for (const meeting of meetings) {
       if (!meeting || !meeting.groupChat) continue;
@@ -1944,7 +2022,7 @@ function createGroupChatDispatcher(deps) {
         }
         try {
           const floor = Math.max(Number(receipt.startedAt) || 0, Number(receipt.acceptedAt) || 0, Number(receipt.dispatchAt) || 0);
-          if (require('../../core/codex-native-runtime').isNativeSession(liveSession)) {
+          if (CodexRuntime.isNativeSession(liveSession) || RuntimeMode.isAgyAcp(liveSession)) {
             const nativeSession = (sessionManager.getNativeSession?.(receipt.sid) || sessionManager.getNativeCodex?.(receipt.sid));
             if (nativeSession) await nativeSession.start();
             const outcome = nativeSession && await nativeSession.readOutcome(receipt.providerTurnId);

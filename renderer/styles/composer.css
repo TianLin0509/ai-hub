@@ -342,6 +342,48 @@
 .composer-thinking.is-static { cursor: default; }
 .composer-thinking.is-static:hover { color: var(--fg-muted); }
 
+/* Antigravity 权限档芯片与弹层（renderer/composer-agy-permission.js） */
+.composer-agy-permission { background: rgba(var(--rgb-neutral), .06); }
+:root body .terminal-panel .composer .composer-agy-permission:focus-visible,
+:root body .composer .composer-agy-permission:focus-visible { border-color: var(--brand); outline: none; box-shadow: inset 0 0 0 1px var(--brand); }
+:root body .terminal-panel .composer .composer-agy-permission[aria-expanded='true'],
+:root body .composer .composer-agy-permission[aria-expanded='true'] { color: var(--brand-text); border-color: var(--brand); }
+:root body .terminal-panel .composer .composer-agy-permission[data-non-default='1'],
+:root body .composer .composer-agy-permission[data-non-default='1'] { color: var(--brand-text); background: var(--brand-tint); border-color: var(--brand-tint-border); }
+.composer-agy-permission:disabled { opacity: .48; cursor: not-allowed; }
+.composer-agy-permission-popover {
+  position: fixed; z-index: 10002; width: 296px; max-width: calc(100vw - 16px);
+  padding: 6px; border: 1px solid var(--border-mid); border-radius: 8px;
+  background: var(--surface-overlay); box-shadow: 0 6px 24px rgba(0, 0, 0, .14);
+  font: 12.5px var(--font-sans); color: var(--fg-default);
+}
+.composer-agy-permission-popover .cap-head { padding: 4px 8px 6px; color: var(--fg-muted); font-size: 11.5px; }
+.composer-agy-permission-popover .cap-item {
+  display: flex; gap: 8px; width: 100%; text-align: left; border: 0; border-radius: 6px;
+  background: transparent; color: inherit; padding: 6px 8px; cursor: pointer; font: inherit;
+}
+.composer-agy-permission-popover .cap-item:hover:not(:disabled) { background: var(--surface-hover); }
+.composer-agy-permission-popover .cap-item:disabled { opacity: .52; cursor: wait; }
+.composer-agy-permission-popover .cap-item.on .cap-label { color: var(--brand-text); font-weight: 600; }
+.composer-agy-permission-popover .cap-check { width: 12px; flex: none; color: var(--brand-text); }
+.composer-agy-permission-popover .cap-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.composer-agy-permission-popover .cap-desc { color: var(--fg-muted); font-size: 11px; line-height: 1.4; }
+.composer-agy-permission-popover .cap-error {
+  margin: 4px 8px 2px; padding: 5px 8px; border-radius: 6px;
+  background: rgba(var(--rgb-danger), .10); color: var(--status-danger); font-size: 11.5px; line-height: 1.45;
+}
+.composer-agy-permission-popover .cap-note {
+  margin: 6px 8px 2px; padding-top: 6px; border-top: 1px solid var(--border-subtle);
+  color: var(--fg-muted); font-size: 11px; line-height: 1.5;
+}
+/* 群聊成员视图里的 Antigravity 权限档紧凑槽位 */
+.gms-agy-permission-slot { position: absolute; left: 10px; bottom: 8px; z-index: 35; display: inline-flex; }
+.gms-agy-permission-slot[hidden] { display: none; }
+.gms-agy-permission-slot .composer-agy-permission {
+  height: 24px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: 6px;
+  background: var(--surface-overlay, var(--surface-card)); box-shadow: var(--shadow-sm);
+}
+
 /* 拉取 / 分支从旧输入栏原样搬进底栏，行为不变，只是不再独占一行。 */
 .composer-rail .fi-bridge-toolbar { min-height: 24px; gap: 6px; }
 .composer-rail .fi-bridge-pull,
@@ -573,3 +615,38 @@
 .card-quote-float[hidden] { display: none; }
 .card-quote-float:hover { filter: brightness(1.08); }
 .context-menu .context-menu-item[hidden] { display: none; }
+
+/* W-A 斜杠命令补全：输入「/」时贴在输入框上方 */
+.slash-complete { position: fixed; z-index: 10001; max-height: min(340px, 50vh); overflow-y: auto; padding: 4px;
+  border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--surface-raised); box-shadow: 0 8px 24px rgba(0, 0, 0, .12); }
+.slash-complete-item { display: grid; grid-template-columns: minmax(110px, max-content) 1fr auto; gap: 12px; align-items: baseline;
+  padding: 5px 10px; border-radius: 7px; cursor: pointer; font-size: 12.5px; color: var(--fg-default); }
+.slash-complete-item b { font-family: var(--font-mono, Consolas, monospace); font-weight: 600; }
+.slash-complete-item span { color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slash-complete-item i { font-style: normal; font-size: 11px; padding: 0 6px; border-radius: 999px; background: rgba(var(--rgb-neutral), .14); color: var(--fg-muted); }
+.slash-complete-item i.slash-where-terminal { background: var(--status-warning-tint); color: var(--status-warning); }
+.slash-complete-item.active, .slash-complete-item:hover { background: var(--brand-tint); }
+/* W-A 权限档等选择框：沿用模型选择框外观，选项是整行、无按钮边框 */
+.slash-choice-menu .model-picker-item { display: block; width: 100%; text-align: left; border: 0; background: transparent;
+  padding: 7px 11px; border-radius: 7px; font: 12.5px/1.5 var(--font-sans, inherit); color: var(--fg-default); cursor: pointer; }
+.slash-choice-menu .model-picker-item:hover, .slash-choice-menu .model-picker-item.active { background: var(--brand-tint); }
+.slash-choice-menu .model-picker-note { padding: 6px 11px; font-size: 11.5px; color: var(--fg-muted); }
+
+/* 唤醒即可读、可打字（2026-12-02）：唤醒期间输入栏上方一条状态行，写当前步骤与已用秒数；失败时给「重试」。 */
+.floating-input-bar > .wake-status-strip {
+  position: absolute; left: 12px; right: 12px; bottom: calc(100% + 6px); z-index: 61;
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  border: 1px solid var(--border-subtle, var(--border)); border-radius: 6px;
+  background: var(--surface-raised, var(--bg-secondary)); color: var(--text-secondary, inherit);
+  font-size: 12.5px; line-height: 18px; pointer-events: auto;
+}
+.wake-status-strip .wake-status-dot {
+  width: 10px; height: 10px; flex: none; border-radius: 50%;
+  border: 2px solid rgba(52, 120, 246, .25); border-top-color: #3478f6;
+  animation: wake-status-spin .9s linear infinite;
+}
+.wake-status-strip .wake-status-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wake-status-strip.failed { color: var(--accent-red, #c0392b); }
+.wake-status-strip.failed .wake-status-dot { animation: none; border-color: var(--accent-red, #c0392b); }
+.wake-status-strip .wake-status-retry { flex: none; padding: 2px 10px; border: 1px solid #3478f6; border-radius: 4px; background: #fff; color: #3478f6; cursor: pointer; font-size: 12.5px; }
+@keyframes wake-status-spin { to { transform: rotate(360deg); } }

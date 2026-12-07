@@ -168,7 +168,12 @@ function registerLoopIpc(ipcMain, deps) {
         ? loopEngine.validateSerial(args.meetingId)
         : { ok: true };
       if (!validation.ok) return { ok: false, reason: validation.reason };
-      loopEngine.runSerial(args.meetingId, args.userInput || '', null)
+      loopEngine.runSerial(args.meetingId, args.userInput || '', null, {
+        ...(args.rawUserInput !== undefined ? { rawGoal: args.rawUserInput } : {}),
+        ...(Array.isArray(args.quoteChips) ? { quoteChips: args.quoteChips } : {}),
+        ...(args.legacyGoal ? { legacyGoal: String(args.legacyGoal) } : {}),
+        ...(args.composerBlocks && typeof args.composerBlocks === 'object' ? { composerBlocks: args.composerBlocks } : {}),
+      })
         .catch(err => logger.error('[serial:start] background run failed:', err));
       return { ok: true };
     } catch (err) {

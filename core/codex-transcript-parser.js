@@ -28,8 +28,9 @@ const semanticCache = new Map();
 
 function normalizePathForCompare(p) {
   if (!p) return '';
-  try { return path.resolve(p).replace(/\\/g, '/').toLowerCase(); }
-  catch { return String(p).replace(/\\/g, '/').toLowerCase(); }
+  const plain=String(p).replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\/,'');
+  try { return path.resolve(plain).replace(/\\/g, '/').toLowerCase(); }
+  catch { return plain.replace(/\\/g, '/').toLowerCase(); }
 }
 
 function codexDateDir(sessionsRoot, atMs) {

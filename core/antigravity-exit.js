@@ -9,7 +9,41 @@ const bridge = require('./antigravity-exit-bridge');
 // 每条出口一个本机回环明文 http 代理入口：{ <出口 id>: { proxy, expectedIp } }。纯净版不内置任何出口，自建后在这里登记。
 const PLAIN = {};
 const CACHE_MS = 10 * 60000;
+const REFRESH_AHEAD_MS = 8 * 60000;
 const checks = new Map();
+const refreshing = new Map();
+const invalidateListeners = new Set();
+const validatedListeners = new Set();
+
+function networkKey(network) { return network.proxy + '|' + network.expectedIp; }
+function onInvalidate(fn) {
+  if (typeof fn !== 'function') return () => {};
+  invalidateListeners.add(fn);
+  return () => invalidateListeners.delete(fn);
+}
+function onValidated(fn) {
+  if (typeof fn !== 'function') return () => {};
+  validatedListeners.add(fn);
+  return () => validatedListeners.delete(fn);
+}
+function notifyInvalidated(network, error) {
+  for (const fn of invalidateListeners) {
+    try { fn(network, error); } catch {}
+  }
+}
+function notifyValidated(network, ip) {
+  for (const fn of validatedListeners) {
+    try { fn(network, ip); } catch {}
+  }
+}
+function clearCache(network = null) {
+  if (!network) { checks.clear(); refreshing.clear(); return; }
+  if (network.proxy && network.expectedIp) {
+    const key = networkKey(network);
+    checks.delete(key);
+    refreshing.delete(key);
+  }
+}
 
 function validExit(id) { return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id); }
 function plainFor(exit, route) {
@@ -64,33 +98,69 @@ function exitIp(proxy, { timeoutMs = 15000, request = http.request } = {}) {
   });
 }
 
-// Before a session or a sign-in leaves through the exit: the IP it reports must be the bound one.
-async function checkedNetwork(network, { force = false, ipImpl = exitIp, now = Date.now, inChild = false } = {}) {
-  if (!network?.proxy || !network?.expectedIp) throw new Error('这个 Antigravity 账号没有专线配置');
-  const key = network.proxy + '|' + network.expectedIp, hit = checks.get(key);
-  if (!force && hit && now() - hit.at < CACHE_MS) return { ip: hit.ip, cached: true };
-  if (ipImpl === exitIp) await readyBridge(network, { inChild });
-  const ip = await ipImpl(network.proxy);
-  if (ip !== network.expectedIp) { checks.delete(key); throw new Error(`专线出口 IP 不符（应为 ${network.expectedIp}，实际 ${ip}），已阻止使用`); }
-  checks.set(key, { at: now(), ip });
-  return { ip, cached: false };
+// 后台静默续检（不阻塞新建会话）：同一条专线同一时刻只跑 1 次；
+// 一旦失败或 IP 不符，立即清缓存并通知订阅方（如预热池作废旧进程），下次新建强制硬校验。
+function refreshInBackground(network, options = {}) {
+  const { logger = console } = options;
+  const key = networkKey(network);
+  if (refreshing.has(key)) return refreshing.get(key);
+  const task = checkedNetwork(network, { ...options, force: true })
+    .catch(error => {
+      checks.delete(key);
+      logger?.warn?.(`[antigravity-exit] 后台专线续检失败，已清除缓存（下次将强校验）：${network.proxy} (${network.expectedIp}) — ${error?.message || error}`);
+      return null;
+    })
+    .finally(() => {
+      if (refreshing.get(key) === task) refreshing.delete(key);
+    });
+  refreshing.set(key, task);
+  return task;
 }
 
-// Session launch is synchronous (_createSession): same check in a hidden child process, as Codex does.
-// A pass within the last 10 minutes in this process is reused without spawning anything.
-function checkedNetworkSync(network, { run = require('child_process').execFileSync, env = process.env, now = Date.now } = {}) {
-  if (!network?.proxy || !network?.expectedIp) return null;
-  const key = network.proxy + '|' + network.expectedIp, hit = checks.get(key);
-  if (hit && now() - hit.at < CACHE_MS) return hit.ip;
+// Before a session or a sign-in leaves through the exit: the IP it reports must be the bound one.
+// Between 8 and 10 minutes (REFRESH_AHEAD_MS <= age < CACHE_MS), allow immediately and silently
+// re-verify in the background so active sessions stay warm without weakening the 10-minute hard gate.
+async function checkedNetwork(network, options = {}) {
+  const { force = false, ipImpl = exitIp, now = Date.now, inChild = false } = options;
+  if (!network?.proxy || !network?.expectedIp) throw new Error('这个 Antigravity 账号没有专线配置');
+  const key = networkKey(network), hit = checks.get(key);
+  if (!force && hit) {
+    const age = now() - hit.at;
+    if (age < REFRESH_AHEAD_MS) return { ip: hit.ip, cached: true };
+    if (age < CACHE_MS) {
+      void refreshInBackground(network, options);
+      return { ip: hit.ip, cached: true, refreshing: true };
+    }
+  }
+  try {
+    let ip;
+    if (ipImpl === exitIp && !inChild) {
+      ip = await checkInChild(network, options);
+    } else {
+      if (ipImpl === exitIp) await readyBridge(network, { inChild });
+      ip = await ipImpl(network.proxy);
+    }
+    if (ip !== network.expectedIp) throw new Error(`专线出口 IP 不符（应为 ${network.expectedIp}，实际 ${ip}），已阻止使用`);
+    checks.set(key, { at: now(), ip });
+    notifyValidated(network, ip);
+    return { ip, cached: false };
+  } catch (error) {
+    checks.delete(key);
+    notifyInvalidated(network, error);
+    throw error;
+  }
+}
+
+async function checkInChild(network, { run = require('child_process').execFile, env = process.env } = {}) {
   const entry = bridge.entryForProxy(network.proxy);
   if (entry) bridge.ensureSoon(entry);
-  let result;
-  try {
-    result = JSON.parse(run(process.execPath, [__filename, '--check', network.proxy, network.expectedIp],
-      { env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 25000, encoding: 'utf8', maxBuffer: 65536 }));
-  } catch (error) { throw new Error('Antigravity 专线未就绪：' + (error.message || '检查超时') + '；未启动'); }
-  if (!result.ok) throw new Error('Antigravity 专线未就绪：' + result.error + '；未启动');
-  checks.set(key, { at: now(), ip: result.ip });
+  const stdout = await new Promise((resolve, reject) => {
+    run(process.execPath, [__filename, '--check', network.proxy, network.expectedIp],
+      { env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 25000, encoding: 'utf8', maxBuffer: 65536 },
+      (error, output) => error ? reject(error) : resolve(output));
+  });
+  const result = JSON.parse(stdout);
+  if (!result.ok) throw new Error('Antigravity 专线未就绪：' + result.error);
   return result.ip;
 }
 
@@ -162,7 +232,7 @@ function createAntigravityExitService({ keeper = require('./vps-keeper-client').
   }
   return { state, check };
 }
-module.exports = { PLAIN, validExit, plainFor, exitIp, checkedNetwork, checkedNetworkSync, prepareExit, bindRow, authorized, createAntigravityExitService };
+module.exports = { PLAIN, CACHE_MS, REFRESH_AHEAD_MS, validExit, plainFor, exitIp, checkedNetwork, refreshInBackground, onInvalidate, onValidated, clearCache, prepareExit, bindRow, authorized, createAntigravityExitService };
 if (require.main === module && process.argv[2] === '--check') {
   checkedNetwork({ proxy: process.argv[3], expectedIp: process.argv[4] }, { force: true, inChild: true })
     .then(r => process.stdout.write(JSON.stringify({ ok: true, ip: r.ip })), e => process.stdout.write(JSON.stringify({ ok: false, error: e.message })));

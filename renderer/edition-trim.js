@@ -74,6 +74,7 @@
   if (!featureEnabled('desktopOrganizer')) hide.push('#btn-desktop-organizer');
   if (!featureEnabled('multiInstance')) hide.push('#btn-new-hub');
   if (!featureEnabled('progressPage')) hide.push('#btn-progress');
+  if (!featureEnabled('assistant')) hide.push('#btn-timer');
   if (!featureEnabled('accountInfra')) hide.push('.acb-sec', '.acb-import', '.acb-mail');
   if (!featureEnabled('serverMonitor')) hide.push('.config-operations-title', '.config-operations-card');
   if (!featureEnabled('wirelessSessions')) hide.push('#btn-sidebar-wireless');

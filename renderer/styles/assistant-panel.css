@@ -68,7 +68,7 @@ body.assistant-page-open .account-quota-panel{display:none!important}
 .assistant-page-open #btn-expand-sidebar{visibility:hidden}
 /* 简洁顶栏（style-31 返工）：助理页只留品牌、版本和导航开关；会话工具（关注回复、工作档案、助理记忆、手机连接、新开助理、后端切换、
    问一下、分屏、沉浸、更多等）和面包屑都收起，只留导航开关、品牌版本与窗口按钮，后台用左栏「后台」按钮。离开助理页 body 去掉这个类，顶栏原样回来。 */
-body.assistant-page-open #app-toolbar>:not(#btn-toggle-navigation):not(#hub-identity):not(#toolbar-window-controls){visibility:hidden;pointer-events:none}
+body.assistant-page-open #app-toolbar>:not(#btn-toggle-navigation):not(#hub-identity):not(#toolbar-window-controls):not(#ov-strip){visibility:hidden;pointer-events:none}
 body.assistant-stage .session-workspace{margin-left:var(--ap-stage-ml,0px);margin-right:var(--ap-stage-mr,0px)}
 /* 中间：雾白底上的白纸大卡（圆角 24、柔和投影、上下留白），输入框发送键用茄紫。 */
 body.assistant-stage .session-workspace{background:#f3f2f7}

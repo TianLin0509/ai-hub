@@ -1,0 +1,128 @@
+/* W-C 结构化信息展示（m26，2026-11-30）：卡片用量行追加项、行末小图标按钮、详细信息浮层、压缩提示。 */
+
+.turn-foot-meta { align-items: center; }
+.turn-foot-meta .turn-info-cache,
+.turn-foot-meta .turn-info-think,
+.turn-foot-meta .turn-info-cost { cursor: help; }
+.turn-foot-meta .turn-info-cache { color: var(--status-success, #2f9e5b); }
+
+/* 行末 7 个小图标按钮：靠右，悬停显示名称（title），点开浮层。 */
+.turn-info-btns { display: inline-flex; gap: 1px; margin-left: auto; }
+.turn-info-btn {
+  width: 20px; height: 20px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 4px; background: transparent; color: var(--fg-muted, #6b7280); cursor: pointer;
+}
+.turn-info-btn svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.turn-info-btn:hover, .turn-info-btn[aria-expanded="true"] { background: var(--surface-sunken, #eef1f5); color: var(--brand, #3478f6); }
+.turn-info-btn:focus-visible { outline: 2px solid var(--brand, #3478f6); outline-offset: 1px; }
+
+/*
+   等回执胶囊打头、上下文紧跟（这两项不参与折行），其余按优先级排：token/缓存 → 思考 → 费用 → 速度 → 工具 N 条 → 时间。
+   放不下的项整项折到看不见的第二行（不截成「1…」这种半截字），所以窄时总是从末尾少几项，等回执与上下文始终在。 */
+.turn-foot-meta { position: relative; }
+.turn-foot-meta.has-status { flex-wrap: nowrap; min-width: 0; }
+.turn-foot-meta.has-status > .turn-wait,
+.turn-foot-meta.has-status > .foot-ctx { flex: none; }
+.foot-ctx + .foot-items > .foot-item:first-child::before,
+.turn-wait + .foot-items > .foot-item:first-child::before { content: '·'; margin: 0 6px 0 0; opacity: .55; }
+.foot-items { display: flex; flex-wrap: wrap; align-items: center; flex: 1 1 auto; min-width: 0; height: 18px; line-height: 18px; overflow: hidden; white-space: nowrap; }
+.foot-items > .foot-item { flex: none; }
+.foot-items > .foot-item + .foot-item::before { content: '·'; margin: 0 6px; opacity: .55; }
+.foot-items .good { color: var(--status-success); }
+.foot-items .bad { color: var(--status-danger); }
+/* 底部那枚等回执的名单往上弹，不被窗口底边裁掉。 */
+.turn-foot-meta .turn-wait-pop { top: auto; bottom: calc(100% + 4px); }
+.turn-foot-tools { border: 0; background: transparent; padding: 0; font: inherit; line-height: inherit; color: inherit; cursor: pointer; }
+.turn-foot-tools:hover { color: var(--brand, #3478f6); }
+.turn-foot-tools:focus-visible { outline: 2px solid var(--brand, #3478f6); outline-offset: -2px; border-radius: 3px; }
+/* 小图标（Claude 7 个、Antigravity 4 个）平时不显示、不占这一行：悬停卡片、键盘聚焦或浮层开着时出现在这一行右下方
+   （卡片之间的空白里），这一行的字一个不动——不挤掉「工具 N 条」，也不压住「看进展」。
+   用透明度而不是 visibility 藏：Tab 仍能聚焦到它们，聚焦即显示；没悬停时鼠标点不到（指针事件关掉）。 */
+/* 卡片间距只有 11px、图标高 20px：带图标的这一行在自己框内底下留 22px，图标落在这块空白里，不伸进下一张卡、不压住它的卡头按钮（审查 P2）。
+   用内边距不用外边距：实测外边距留不出这块位置，图标仍伸出卡片。 */
+.turn-foot-meta:has(> .turn-info-btns) { padding-bottom: 22px; }
+.turn-foot-meta .turn-info-btns {
+  position: absolute; right: 0; bottom: 0; margin: 0; z-index: 2;
+  opacity: 0; pointer-events: none; transition: opacity .12s ease;
+}
+.turn-card:hover .turn-foot-meta .turn-info-btns,
+.turn-foot-meta .turn-info-btns:focus-within,
+.turn-foot-meta .turn-info-btns:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+
+/* 卡片内：压缩提示一行 */
+.turn-info-compact {
+  margin: 4px 4px 6px; padding: 3px 10px; border-left: 3px solid var(--brand, #3478f6); border-radius: 0 6px 6px 0;
+  background: var(--surface-sunken, #f3f5f8); color: var(--fg-muted, #6b7280); font-size: 11.5px;
+}
+.turn-info-compact-head { color: var(--fg-default, #374151); }
+.turn-info-compact-summary > summary { cursor: pointer; color: var(--brand, #3478f6); margin-top: 2px; width: max-content; }
+.turn-info-compact-text {
+  margin-top: 4px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6;
+  color: var(--fg-default, #374151); user-select: text;
+}
+
+/* 浮层：挂在 body 上，一屏内（超出在浮层内部滚动），× 或 Esc 关闭 */
+.turn-info-pop {
+  position: fixed; z-index: 9000; width: 380px; max-width: calc(100vw - 16px); max-height: calc(100vh - 24px);
+  display: flex; flex-direction: column; box-sizing: border-box;
+  background: var(--surface-overlay, #fff); color: var(--text-primary, #1f2937);
+  border: 1px solid var(--border-subtle, #e3e7ee); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .14);
+  font: 12.5px/1.5 var(--font-sans, "Microsoft YaHei", sans-serif);
+}
+.turn-info-pop-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px 6px 12px; border-bottom: 1px solid var(--border-subtle, #eef1f5); }
+.turn-info-close { border: 0; background: transparent; font-size: 16px; line-height: 1; color: var(--fg-muted, #6b7280); cursor: pointer; padding: 2px 6px; border-radius: 4px; }
+.turn-info-close:hover { background: var(--surface-sunken, #eef1f5); }
+.turn-info-pop-body { padding: 8px 12px 10px; overflow: auto; }
+.turn-info-head { font-weight: 600; margin-bottom: 6px; }
+.turn-info-sub { margin: 10px 0 4px; font-size: 11.5px; color: var(--fg-muted, #6b7280); font-weight: 600; }
+.turn-info-note { margin-top: 6px; font-size: 11px; color: var(--fg-muted, #6b7280); }
+.turn-info-empty { padding: 14px 4px; color: var(--fg-muted, #6b7280); text-align: center; }
+.turn-info-pop .bad { color: var(--status-danger, #d14343); }
+
+.turn-info-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--surface-sunken, #eef1f5); margin: 4px 0 8px; }
+.turn-info-bar > i { display: block; height: 100%; }
+.turn-info-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.turn-info-table td { padding: 2px 4px; border-bottom: 1px solid var(--border-subtle, #f0f2f6); }
+.turn-info-table td:not(:first-child) { text-align: right; white-space: nowrap; color: var(--fg-muted, #6b7280); }
+.turn-info-table.kv td:last-child { text-align: left; color: inherit; }
+.turn-info-table .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
+
+/* 上下文分类配色（按 id；未知归到 used 灰蓝） */
+.ctx-used { background: #8aa4c8; }
+.ctx-buffer { background: #e6c87a; }
+.ctx-free { background: #e3e7ee; }
+.turn-info-bar > i[data-cat="system_prompt"], .turn-info-table .sw[data-cat="system_prompt"] { background: #3478f6; }
+.turn-info-bar > i[data-cat="system_tools"], .turn-info-table .sw[data-cat="system_tools"] { background: #6b8de0; }
+.turn-info-bar > i:is([data-cat="mcp_instructions"], [data-cat="mcp_tools"]), .turn-info-table .sw:is([data-cat="mcp_instructions"], [data-cat="mcp_tools"]) { background: #2f9e5b; }
+.turn-info-bar > i[data-cat="memory_files"], .turn-info-table .sw[data-cat="memory_files"] { background: #d97706; }
+.turn-info-bar > i[data-cat="skills"], .turn-info-table .sw[data-cat="skills"] { background: #c2a23a; }
+.turn-info-bar > i[data-cat="custom_agents"], .turn-info-table .sw[data-cat="custom_agents"] { background: #0e9aa7; }
+.turn-info-bar > i[data-cat="messages"], .turn-info-table .sw[data-cat="messages"] { background: #8b5cf6; }
+.turn-info-bar > i[data-cat="free_space"], .turn-info-table .sw[data-cat="free_space"] { background: #e3e7ee; }
+.tm-model { background: #3478f6; }
+.tm-tool { background: #2f9e5b; }
+.tm-other { background: #c9ced8; }
+
+.turn-info-list { list-style: none; margin: 0; padding: 0; }
+.turn-info-list li { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; padding: 2px 0; border-bottom: 1px solid var(--border-subtle, #f3f4f7); overflow-wrap: anywhere; }
+.turn-info-list li em { flex: none; font-style: normal; font-size: 11px; color: var(--fg-muted, #6b7280); white-space: nowrap; }
+.turn-info-list.approvals li { flex-wrap: wrap; justify-content: flex-start; }
+.turn-info-list.approvals li em { margin-left: auto; }
+.turn-info-list.approvals li .turn-info-note { flex-basis: 100%; margin-top: 0; }
+.turn-info-list.approvals li.deny b { color: var(--status-danger, #d14343); }
+.turn-info-list.approvals li.allow b { color: var(--status-success, #2f9e5b); }
+.turn-info-list.urls li { justify-content: flex-start; }
+.turn-info-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.turn-info-chips span { padding: 0 6px; border-radius: 4px; background: var(--surface-sunken, #f3f5f8); font-size: 11px; }
+.turn-info-more { margin-top: 6px; }
+.turn-info-more > summary { cursor: pointer; font-size: 11.5px; color: var(--fg-muted, #6b7280); font-weight: 600; }
+.turn-info-file { margin: 3px 0; }
+.turn-info-file > summary { cursor: pointer; font-family: var(--font-mono, Consolas, monospace); font-size: 11.5px; }
+.turn-info-file > summary i { font-style: normal; color: var(--status-success, #2f9e5b); }
+.turn-info-file > summary u { text-decoration: none; color: var(--status-danger, #d14343); }
+.turn-info-path { font-size: 11px; margin: 4px 0; overflow-wrap: anywhere; }
+.turn-info-jump { color: var(--brand, #3478f6); text-decoration: none; }
+.turn-info-jump:hover { text-decoration: underline; }
+
+/* D. 实况条里的待办进度（「待办 3/5 · 当前：xxx」，悬停看全部待办） */
+.turn-live-todo { flex: none; margin-right: 6px; padding: 0 6px; border-radius: 999px; background: var(--surface-sunken, #eef1f5); color: var(--fg-muted, #6b7280); font-size: 11px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }

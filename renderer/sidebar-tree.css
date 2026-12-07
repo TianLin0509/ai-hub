@@ -1,0 +1,53 @@
+/* —— 三三制多级负责人树（2026-12-07，规格第 5 节）；由 sidebar-tree-ops.js 自己挂上 —— */
+/* 五态状态点：图标外圈统一成五种配色（工作蓝、等待灰、决策橙、卡住红、完结绿），替换原来的绿环 / 黄框 / 红框；悬停文字仍是原细分原因。 */
+:root #session-list .session-item .sl-kind.ai-logo[data-state5]:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5]:not(.sl-group-logos .sl-kind) { border-radius: 50%; outline-offset: 1px; box-shadow: none; }
+:root #session-list .session-item .sl-kind.ai-logo[data-state5='work']:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5='work']:not(.sl-group-logos .sl-kind) { outline: 2px solid #3478f6; outline-offset: 1px; box-shadow: 0 0 0 3px rgba(52, 120, 246, .16), 0 0 6px rgba(52, 120, 246, .45); }
+:root #session-list .session-item .sl-kind.ai-logo[data-state5='wait']:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5='wait']:not(.sl-group-logos .sl-kind) { outline: 1.5px solid #a6abb5; outline-offset: 1px; box-shadow: none; }
+:root #session-list .session-item .sl-kind.ai-logo[data-state5='decision']:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5='decision']:not(.sl-group-logos .sl-kind) { outline: 2px solid #f08a24; outline-offset: 1px; box-shadow: none; }
+:root #session-list .session-item .sl-kind.ai-logo[data-state5='stuck']:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5='stuck']:not(.sl-group-logos .sl-kind) { outline: 2px solid #e5484d; outline-offset: 1px; box-shadow: none; filter: none; opacity: 1; }
+:root #session-list .session-item .sl-kind.ai-logo[data-state5='done']:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5='done']:not(.sl-group-logos .sl-kind) { outline: 1.5px solid rgba(47, 163, 107, .75); outline-offset: 1px; box-shadow: none; }
+/* 唤醒中仍用虚线；休眠的会话图标照旧变淡，但外圈颜色保留（不再整体去色）。 */
+:root #session-list .session-item .sl-kind.ai-logo[data-state5][data-state='start']:not(.sl-group-logos .sl-kind),
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5][data-state='start']:not(.sl-group-logos .sl-kind) { outline-style: dashed; box-shadow: none; }
+:root #session-list .session-item .sl-kind.ai-logo[data-state5][data-state='dorm'],
+:root[data-display-mode] body #session-list .session-item .sl-kind.ai-logo[data-state5][data-state='dorm'] { filter: none; opacity: .55; }
+
+/* 折叠角标「卡住 N · 决策 N」：卡住沿用红色小块，决策用橙色。 */
+#session-list .tree-rollup { display: inline-flex; gap: 3px; }
+#session-list .pj-chip.decision { background: #fdeedd; color: #c06a12; }
+/* 中层负责人：文件夹再缩进一级，行高不变。 */
+#session-list .project-folder.tree-mid > .sidebar-group-children { margin-left: 10px; }
+
+/* 多选与拖拽 */
+#session-list .session-item.tree-picked,
+#session-list .session-item.tree-picked:hover { background: #e3ecfc; box-shadow: inset 2px 0 0 #3478f6; }
+#session-list.tree-dragging, #session-list.tree-dragging * { user-select: none; cursor: grabbing; }
+#session-list .session-item.tree-drop-target { background: #eaf1fe; outline: 2px solid #3478f6; outline-offset: -2px; }
+#session-list.tree-drop-top { box-shadow: inset 0 0 0 2px rgba(52, 120, 246, .55); border-radius: 6px; }
+.tree-drag-ghost { position: fixed; z-index: 100002; pointer-events: none; padding: 3px 8px; border-radius: 6px; background: #1f2329; color: #fff;
+  font: 12px/1.6 var(--font-sans, 'Microsoft YaHei', sans-serif); box-shadow: 0 4px 14px rgba(0, 0, 0, .18); white-space: nowrap; }
+.tree-drag-ghost[data-hint]:not([data-hint=""])::after { content: " · " attr(data-hint); color: #9cc0ff; }
+
+/* 右键后就地出现的小面板（挂到…下面 / 新建负责人）：非模态、不遮罩，Esc 或点别处关闭。 */
+.tree-pop { position: fixed; z-index: 100000; display: block; min-width: 220px; max-width: 300px; max-height: 60vh; overflow: auto; padding: 4px;
+  background: var(--surface-overlay, #fff); border: 1px solid var(--border-subtle, #e6e8ec); border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, .12);
+  font: 12px/1.6 var(--font-sans, 'Microsoft YaHei', sans-serif); color: var(--fg-default, #1f2329); }
+.tree-pop .tree-pop-sub { padding: 4px 10px 2px; color: var(--fg-muted, #8a8f99); font-size: 11px; }
+.tree-pop .tree-pop-empty { padding: 6px 10px; color: var(--fg-muted, #8a8f99); }
+.tree-pop .context-menu-item { display: block; width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-new-parent { padding: 8px 10px 10px; width: 280px; }
+.tree-new-parent .tree-pop-sub { padding: 0 0 2px; }
+.tree-new-parent .tree-pop-names { color: var(--fg-muted, #8a8f99); font-size: 11px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tree-new-parent label { display: block; margin: 4px 0; font-size: 11.5px; color: var(--fg-muted, #5b6573); }
+.tree-new-parent input { display: block; width: 100%; box-sizing: border-box; margin-top: 2px; padding: 5px 8px; border: 1px solid var(--border-subtle, #c9d6f2); border-radius: 6px; font: inherit; color: inherit; background: var(--surface-canvas, #fff); }
+.tree-new-parent .tree-pop-error { margin: 4px 0 0; color: #b42318; font-size: 11.5px; }
+.tree-new-parent .tree-pop-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.tree-new-parent .tree-pop-actions button { padding: 4px 10px; border: 1px solid var(--border-subtle, #e6e8ec); border-radius: 6px; background: var(--surface-canvas, #fff); font: inherit; cursor: pointer; color: inherit; }
+.tree-new-parent .tree-pop-actions button.primary { background: #3478f6; border-color: #3478f6; color: #fff; }
+.tree-new-parent .tree-pop-actions button:disabled { opacity: .7; cursor: wait; }

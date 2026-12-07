@@ -1,4 +1,5 @@
 'use strict';
+// 2026-12-06 消息降噪：改为只留看板（latest()），不写通知、不进对话流、不推手机。
 // 只分三种：完成、等你拍板、卡住。「有没有看过」「是不是在等他」用界面侧栏发布的同一份状态，这里不另判。
 const { isOrdinarySession } = require('./restart-resume');
 const { isNoUpdateReply } = require('../team-silent-reply');
@@ -7,8 +8,8 @@ const { isNoUpdateReply } = require('../team-silent-reply');
 const CHECK_DELAYS = [4000, 20000];
 const LABELS = { done: '完成', decide: '等你拍板', stuck: '卡住' };
 // 第一行结论自己说了要他定、或说卡住了的，按它说的算（侧栏的「等你响应」只认答复结尾的提问形式）。
-const DECIDE = /等你|要你定|请你定|你来定|需要你|拍板/;
-const STUCK = /卡住|受阻|中断|失败|没法继续|无法继续/;
+// 2026-12-06 消息降噪 E1：否定、已决、引号里的说法不算（「零中断」「无失败」「没有要你拍板的事」），规则在 notice-policy.js。
+const { decideSignal, isStuckLine } = require('./notice-policy');
 
 // 答复的第一行结论：去掉「📌」、标题井号和加粗符号。
 function conclusion(text, max = 120) {
@@ -25,7 +26,7 @@ function latestOnly(rows) {
 }
 
 class ProgressFeed {
-  constructor(assistant, { delays = CHECK_DELAYS } = {}) { this.a = assistant; this.delays = delays; this.pending = new Map(); }
+  constructor(assistant, { delays = CHECK_DELAYS } = {}) { this.a = assistant; this.delays = delays; this.pending = new Map(); this.latestBySession = new Map(); }
   // 组队成员向负责人汇报，负责人的答复会出现；已被关注的会话另有原文提醒，不重复出。
   eligible(sessionId, meta) {
     if (!isOrdinarySession(meta)) return false;
@@ -55,10 +56,15 @@ class ProgressFeed {
     if (!view.hasUnread) return null; // 他正看着这个会话，或已经点开看过
     const line = conclusion(item.entry.text);
     if (!line) return null;
-    const state = view.state === 'wait' || DECIDE.test(line) ? 'decide' : view.state === 'error' || STUCK.test(line) ? 'stuck' : 'done';
-    return this.a.watches.addNotice({ id: 'progress:' + sessionId + ':' + item.entry.id, title: item.title, kind: 'session-progress', label: '会话进展',
-      text: `**${LABELS[state]}**　${line}`, progress: { sessionId, state, line } });
+    const state = view.state === 'wait' || decideSignal(line) ? 'decide' : view.state === 'error' || isStuckLine(line) ? 'stuck' : 'done';
+    // 2026-12-06 消息降噪 E1 第 1 条：不再写通知（7 天 574 条、点开率 6%），只留给看板；侧栏状态与「当前概览」照常显示。
+    const row = { id: 'progress:' + sessionId + ':' + item.entry.id, sessionId, title: item.title, state, label: LABELS[state], line, at: Date.now() };
+    this.latestBySession.set(sessionId, row);
+    if (this.latestBySession.size > 300) this.latestBySession.delete(this.latestBySession.keys().next().value);
+    return row;
   }
+  // 看板用：各普通会话最近一条进展（第一行结论 + 完成 / 等你拍板 / 卡住）。
+  latest() { return Object.fromEntries(this.latestBySession); }
   close() { for (const item of this.pending.values()) clearTimeout(item.timer); this.pending.clear(); }
 }
 module.exports = { ProgressFeed, conclusion, latestOnly, LABELS };

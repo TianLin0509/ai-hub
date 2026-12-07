@@ -11,12 +11,16 @@ function createAssistantHandoff({ document, ipcRenderer, openAssistantPage, clos
     form.addEventListener('submit', async event => {
       event.preventDefault(); const text = input.value.trim(); if (!text || button.disabled) return;
       button.disabled = true;
+      // 助理久不用会休眠（2026-12-03 轻量化），交出去时可能要先冷启动：点下立刻变「交给中…」，超过 2 秒显示已用秒数。
+      const label = button.textContent, t0 = Date.now();
+      button.textContent = '交给中…';
+      const ticker = setInterval(() => { const sec = Math.round((Date.now() - t0) / 1000); if (sec >= 2) button.textContent = '助理启动中 ' + sec + ' 秒'; }, 1000);
       try {
         const result = await ipcRenderer.invoke('assistant:ask', { text, to: 'auto' });
         if (result && result.ok === false) throw new Error(result.error || '助理暂未连接');
         input.value = ''; closeLaunchCenter?.(); await openAssistantPage();
       } catch (error) { showMessage?.('没有交给助理：' + error.message); }
-      finally { button.disabled = false; }
+      finally { clearInterval(ticker); button.textContent = label; button.disabled = false; }
     });
     return form;
   }

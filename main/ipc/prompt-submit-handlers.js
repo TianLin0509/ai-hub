@@ -1,4 +1,5 @@
 'use strict';
+const LT = require('../../core/latency-trace'); // HUB_LATENCY_TRACE=1 才打点
 // main/ipc/prompt-submit-handlers.js
 // 普通会话「下方输入框 → PTY」的闭环发送（2026-09-03）。
 //
@@ -50,6 +51,32 @@ function supportsMessageReceipt(kind, text) {
 
 const LATE_LOCAL_ACK_MAX_MS = 10 * 60 * 1000;
 
+// 结构化（原生）Claude 输入框里的 `/effort <档>`（2026-12-03 负责人 #206：发完思考档仍显示「低」）：命令照旧走原路径
+// （交接 fence、断线重连、待发箱、运行中排队都不变），引擎回报「Set effort level to <档>」后，把 Hub 元数据（界面按钮）
+// 和重连用的 --effort 跟上——与思考档按钮落到同一结果。只同步 Hub 重启时能沿用的档位；auto、ultracode 照旧只交给引擎
+// （session-manager 的 CLAUDE_EFFORT_LEVELS 不认它们，记进元数据重启后会变成 max，审查 12-03）。
+function syncNativeEffortFromCommand({ session, text, result, sessionManager, sendToRenderer, logger = console }) {
+  if (!session || !/^claude(?:-resume)?$/.test(session.kind || '')) return null;
+  const native = sessionManager.getNativeClaude?.(session.id);
+  if (!native) return null;
+  const m = /^\/effort\s+(low|medium|high|xhigh|max)\s*$/i.exec(String(text || '').trim());
+  if (!m || result?.ok === false) return null;
+  const level = m[1].toLowerCase();
+  if (!new RegExp('set effort level to ' + level + '(?![a-z])', 'i').test(String(result?.commandOutput || ''))) return null;
+  try {
+    native.noteEffort?.(level);
+    const updated = sessionManager.updateSessionMeta(session.id, { effort: level });
+    if (updated) sendToRenderer('session-updated', { session: updated });
+    return level;
+  } catch (error) { logger.warn('[prompt-submit] /effort meta sync failed:', error && error.message); return null; }
+}
+
+// 模型选择器、自动改名、卡片重发、群聊广播不带 memoryIndex；团队消息、会话转达、Hub 注入与续跑没有界面事件。按来源判定，不看文本。
+function isUserMessageSent(event, request, result) {
+  return !!event && request?.memoryIndex === true && !!request.sessionId
+    && !!result && result.ok !== false && !result.notSent && !result.blocked;
+}
+
 function registerPromptSubmitIpc(ipcMain, deps) {
   const {
     sessionManager,
@@ -58,15 +85,51 @@ function registerPromptSubmitIpc(ipcMain, deps) {
     logger = console,
   } = deps;
 
+  // 评审 N7：发送前的原生恢复（断线重连 + 核对）对受管会话交给控制器串行做，不和交接 / 兜底并发；
+  // 控制器忙或写入方不是结构化时抛 channel-busy，下面的 catch 进待发箱。
+  const prepareNative = (sessionId, native) => {
+    const controller = sessionManager.isChannelManaged?.(sessionId) ? sessionManager.getChannelController?.() : null;
+    const prepare = () => native.prepareForNewPrompt?.();
+    return typeof controller?.prepareStructuredSend === 'function' ? controller.prepareStructuredSend(sessionId, prepare) : prepare();
+  };
+
+  // P0-2：ACP 系（Antigravity / 千问等）上一条结果不明时，后端拒发一切新消息。用户亲手发新话、连接正常、
+  // 当前确实没有在跑的回合：把旧回执记成「已核对」（只解锁，绝不重发旧消息），新话照常发出。其他来源不碰。
+  const releaseAcpUnknownForUser = (sessionId, native) => {
+    const backend = sessionManager.getSession?.(sessionId)?.runtimeBackend;
+    if (!require('../../core/agent-runtime-mode').isAcpFamily(backend)) return false;
+    const r = native.runtime;
+    if (native.active || r?.connection !== 'connected' || r?.submission?.status !== 'unknown' || !r.submission.id
+        || typeof native.reviewUnknownSubmission !== 'function') return false;
+    native.reviewUnknownSubmission(r.submission.id, r.epoch);
+    logger.log?.(`[prompt-submit] ${sessionId.slice(0, 8)} user sent a new prompt; released prior unknown submission (not resent)`);
+    return true;
+  };
+
+  // 修订 4 第 3 条：原生会话的审批、配置、重连也校验写权——交接进行中或写权已交给终端时拒绝，不碰旧句柄。
+  const channelGate = sessionId => {
+    try { return sessionManager.getChannelController?.().inputGate(sessionId, 'structured') || { ok: true }; }
+    catch { return { ok: true }; }
+  };
+  const handleGated = (name, handler) => ipcMain.handle(name, (event, request = {}) => {
+    // 只读观看的会话不能经 IPC 批准、停止、改设置（界面按钮已禁用，这里在主进程再拦一道；只读的核对查看放行）。
+    if (!/inspect/.test(name) && require('../../core/session-observer-policy').isSessionViewer(sessionManager.getSession?.(request?.sessionId))) {
+      return { ok: false, error: '只读观看，不能操作这个会话', viewerBlocked: true };
+    }
+    const gate = channelGate(request?.sessionId);
+    if (!gate.ok) return { ok: false, error: gate.reason, channelBlocked: true };
+    return handler(event, request);
+  });
+
   let nativeDraftStore;
   for (const operation of ['read', 'save']) {
     ipcMain.handle('native-draft:' + operation, (_event, request = {}) => {
       const session = sessionManager.getSession(request.sessionId);
-      // 草稿按 Hub 会话 id 持久化：原生会话与 PTY 的 Claude/Codex 会话共用同一份，
-      // 原生时代存下的草稿在改走 PTY 后照样读得回来。
-      if (!['claude-stream-json', 'codex-app-server', 'acp'].includes(session?.runtimeBackend)
-          && !require('../../core/agent-runtime-mode').isPtyAgentSession(session)) {
-        return { ok: false, error: '当前会话不支持草稿持久化' };
+      // 草稿按 Hub 会话 id 持久化：所有带输入框的会话共用同一份草稿库（结构化 / PTY / 其他 CLI），
+      // 点开休眠会话时读草稿被拒，输入框挂红字「当前会话不支持草稿持久化」且唤醒后也不消失）。
+      // 只有纯终端（PowerShell 等，没有输入框）不走草稿库。
+      if (session?.kind === 'powershell') {
+        return { ok: false, error: '终端会话没有输入框草稿' };
       }
       try {
         nativeDraftStore ||= new (require('../../core/native-draft-store').NativeDraftStore)();
@@ -80,7 +143,7 @@ function registerPromptSubmitIpc(ipcMain, deps) {
     });
   }
 
-  ipcMain.handle('claude-native:set-model', async (_event, request = {}) => {
+  handleGated('claude-native:set-model', async (_event, request = {}) => {
     const native = sessionManager.getNativeClaude?.(request.sessionId);
     if (!native || !require('../../core/model-options').isClaudeModelSelection(request.modelId)) {
       return { ok: false, error: '无法为当前 Claude 会话选择该模型' };
@@ -96,7 +159,7 @@ function registerPromptSubmitIpc(ipcMain, deps) {
   });
 
   // The thinking chip: the engine confirms the level, then Hub metadata follows.
-  ipcMain.handle('claude-native:set-effort', async (_event, request = {}) => {
+  handleGated('claude-native:set-effort', async (_event, request = {}) => {
     const native = sessionManager.getNativeClaude?.(request.sessionId);
     if (!native) return { ok: false, error: 'Claude 原生连接不存在' };
     try {
@@ -110,7 +173,7 @@ function registerPromptSubmitIpc(ipcMain, deps) {
 
   // Plan-mode banner: the same "切回默认模式" Codex offers, over Claude's own
   // permission-mode control frame.
-  ipcMain.handle('claude-native:set-permission-mode', async (_event, request = {}) => {
+  handleGated('claude-native:set-permission-mode', async (_event, request = {}) => {
     const native = sessionManager.getNativeClaude?.(request.sessionId);
     if (!native) return { ok: false, error: 'Claude 原生连接不存在' };
     try { return { ok: true, result: await native.setPermissionMode(request.mode) }; }
@@ -118,24 +181,30 @@ function registerPromptSubmitIpc(ipcMain, deps) {
   });
 
   for (const action of ['respond', 'interrupt']) {
-    ipcMain.handle('claude-native:' + action, async (_event, request = {}) => {
+    handleGated('claude-native:' + action, async (_event, request = {}) => {
       const native = sessionManager.getNativeClaude?.(request.sessionId);
       if (!native) return { ok: false, error: 'Claude 原生连接不存在' };
       try {
+        if (action === 'interrupt') require('../../core/hub-assistant/user-input-marks').markTerminal(request.sessionId, '\x1b'); // 停止意图（#234 必改 2）
         const result = action === 'respond' ? await native.respond(request.requestId, request.decision,
           { epoch: request.epoch, submissionId: request.submissionId })
-          : await native.interrupt();
+          : await native.interrupt({ userStop: true }); // 用户点停止：排着的本人原话撤回并放回输入框
         return { ok: true, result };
       } catch (error) { return { ok: false, error: error.message }; }
     });
   }
 
   for (const action of ['reconnect', 'inspect-recovery', 'reconcile', 'reconcile-history']) {
-    ipcMain.handle('claude-native:' + action, async (_event, request = {}) => {
+    handleGated('claude-native:' + action, async (_event, request = {}) => {
       const native = sessionManager.getNativeClaude?.(request.sessionId);
       if (!native) return { ok: false, error: 'Claude 原生连接不存在' };
       try {
-        if (action === 'reconnect') await native.reconnect();
+        if (action === 'reconnect') {
+          const gate = sessionManager.beginChannelRestart?.(request.sessionId, 'reconnect') || { ok: true };
+          if (!gate.ok) return { ok: false, error: gate.message, channelBusy: true };
+          // m18：reconnect 占的重启锁必须释放，否则 restarting 永不清，自动兜底/手动切换永久被拒。
+          try { await native.reconnect(); } finally { sessionManager.endChannelRestart?.(request.sessionId); }
+        }
         if (action === 'reconcile') await native.reconcile(request.identity || {});
         // 输入框上那个「核对上次任务」按钮：和连上后的自动核对同一条路，
         // 只读原生历史、只登记不重发。群聊席位的人工关卡就靠这一条解开。
@@ -187,6 +256,40 @@ function registerPromptSubmitIpc(ipcMain, deps) {
   // sessionManager 没有 close/exit 事件（只 emit output / session-updated /
   //   agent-turn-started / managed-launch），所以不挂监听，改成每次发送时顺手扫一遍：
   //   getSession 返回 null 的就是已经没了的会话。会话数是几十量级，代价可忽略。
+  // 直接进待发箱，断线后的恢复只由控制器做。
+  function channelHold(id, native) {
+    if (!sessionManager.isChannelManaged?.(id)) return null;
+    const controller = sessionManager.getChannelController();
+    const state = controller.getState(id);
+    if (!state) return null;
+    const disconnected = ['disconnected', 'closed', 'failed'].includes(native?.runtime?.connection);
+    if (controller.isBusy(id) || state.phase !== 'active' || (state.channel === 'structured' && disconnected)) return controller;
+    // W-B：Codex 热附着时两边同活，卡片发话直接走 app-server；只有某一边回合在跑才排到这一轮结束。
+    if (state.channel === 'pty-attached' && controller.attachedTurnActive?.(id)) return controller;
+    return null;
+  }
+  // 终审 P1-2：交接失败（phase=failed）时不假排队（没有任何恢复会来发它），明确拒收；排队保留附件，
+  // 非界面来源等真正送出再回执（与 sendWithMemory 同一时限）。
+  function holdSubmit(held, sessionId, text, request, clientSubmissionId) {
+    if (held.getState(sessionId)?.phase === 'failed') {
+      return { ok: false, notSent: true, error: 'channel-failed', message: '通道交接失败，这条没有发出；请点「强制用终端打开」后再发' };
+    }
+    const source = request.channelSource || 'auto';
+    if (held.getState(sessionId)?.channel === 'pty-attached' && held.getState(sessionId)?.phase === 'active' && held.queueWhileAttachedTurn) {
+      const queued = held.queueWhileAttachedTurn(sessionId, text, source, { clientSubmissionId,
+        ...(Array.isArray(request.attachments) && request.attachments.length ? { attachments: request.attachments } : {}),
+        ...(request.viewOrigin ? { viewOrigin: request.viewOrigin } : {}) });
+      // agy #1914 P1-5：非界面来源（组队 / 群聊 / 续跑）等它真正发出再回执，与恢复排队同一时限。
+      if (source !== 'user') {
+        const collab = require('../../core/channel-collab');
+        if (collab.isChannelQueued(queued)) return collab.waitQueuedDelivery(sessionManager, sessionId, queued, { timeoutMs: 45_000 });
+      }
+      return queued;
+    }
+    return held.queueForRecovery(sessionId, text, source, { clientSubmissionId,
+      ...(Array.isArray(request.attachments) && request.attachments.length ? { attachments: request.attachments } : {}),
+      ...(source !== 'user' ? { awaitChannelMs: 45_000 } : {}) }, '通道正在恢复');
+  }
   function pruneClosedSessions() {
     for (const sid of lastPromptBySid.keys()) {
       if (!sessionManager.getSession(sid)) {
@@ -205,12 +308,33 @@ function registerPromptSubmitIpc(ipcMain, deps) {
 
   // 梦境索引只随用户亲手输入的消息附带（renderer 显式传 memoryIndex:true）；
   //   群聊派发、会议、扩展研究、定时任务等自动 prompt 一律原样发送。
+  const CHANNEL_QUEUE_WAIT_MS = 45_000;
   function sendWithMemory(request, sessionId, text, kind, options) {
     const memory = sessionManager.memoryService;
-    const send = body => groupChatWatcher.sendToPty(sessionId, body, kind, options);
+    // 界面亲手输入记 user，其余进程内调用方（自动续跑、助理工具）记 auto。
+    const channelSource = ['user', 'group', 'auto'].includes(request.channelSource) ? request.channelSource : 'auto';
+    // 非界面来源：交接期间排进待发箱的，等它真正发出再回执（交接总时限 20 秒，留足余量）。
+    const awaitChannelMs = channelSource === 'user' ? 0 : CHANNEL_QUEUE_WAIT_MS;
+    // W-B：在哪发走哪——界面告诉控制器这句是从卡片还是从真实终端视图发的。
+    const viewOrigin = ['card', 'terminal'].includes(request.viewOrigin) ? request.viewOrigin : null;
+    const send = body => groupChatWatcher.sendToPty(sessionId, body, kind, { ...options, channelSource, ...(viewOrigin ? { viewOrigin } : {}), ...(awaitChannelMs ? { awaitChannelMs } : {}) });
     if (request.memoryIndex !== true || !memory) return send(text);
     return memory.withIndex(sessionId, text, kind, options, send);
   }
+
+  // 结构化 Claude 的送达回执（2026-11-30）：引擎回显或历史核对到这条输入 = 已确认，与终端路径 receipt.status==='confirmed' 同义。
+  // 正忙时先排队记 queued；真正写进引擎并回显后，main 的 submission-accepted 事件再补发「已确认」（onPromptReceipt）。
+  const withStructuredReceipt = (sessionId, clientSubmissionId, _native, result) => {
+    if (!result || typeof result !== 'object' || !clientSubmissionId || result.receipt) return result;
+    // 只认这一次返回值自己的状态（审查 P1-1）：同一编号换了正文会被引擎拒收，不能从旧记录读出「已送达」。
+    if (result.ok === false || result.notSent || result.contentMismatch) return result;
+    if (result.submissionId && result.submissionId !== clientSubmissionId) return result;
+    const status = ['accepted', 'completed', 'failed', 'interrupted'].includes(result.status) ? 'confirmed'
+      : (result.status === 'queued' || result.sendStatus === 'queued') ? 'queued' : null;
+    if (!status) return result;
+    return { ...result, receipt: { sessionId, clientSubmissionId, status,
+      acknowledgementSource: status === 'confirmed' ? 'claude-stream-json' : null, turnId: result.userMessageId || null } };
+  };
 
   const sendPrompt = async (_event, request = {}) => {
     const sessionId = typeof request.sessionId === 'string' ? request.sessionId : '';
@@ -235,18 +359,26 @@ function registerPromptSubmitIpc(ipcMain, deps) {
     if (sessionManager.getNativeClaude?.(sessionId)) {
       return enqueue(sessionId, async () => {
         const native = sessionManager.getNativeClaude(sessionId);
+        const held = channelHold(sessionId, native);
+        if (held) return holdSubmit(held, sessionId, text, request, request.clientSubmissionId);
         try {
-          await native.prepareForNewPrompt?.();
+          await prepareNative(sessionId, native);
           if (sessionManager.getNativeClaude(sessionId) !== native) throw new Error('会话已变化，未发送');
         }
-        catch (error) { return {ok:false,notSent:true,error:'native-recovery-failed',message:error.message}; }
+        catch (error) {
+          const queued = sessionManager.isChannelManaged?.(sessionId)
+            ? sessionManager.getChannelController().queueForRecovery(sessionId, text, request.channelSource || 'auto',
+              { clientSubmissionId: request.clientSubmissionId }, error.message) : null;
+          if (queued) return queued;
+          return {ok:false,notSent:true,error:'native-recovery-failed',message:error.message};
+        }
         try {
-          return await sendWithMemory(request, sessionId, text, kind, {
+          return withStructuredReceipt(sessionId, request.clientSubmissionId, native, await sendWithMemory(request, sessionId, text, kind, {
             clientSubmissionId: request.clientSubmissionId, attachments: request.attachments,
             // 原生 Claude 分支同样贯通写入前复核（返工单 2 第 2 条）。
             ...(typeof request.shouldWrite === 'function' ? { shouldWrite: request.shouldWrite } : {}),
             ...(typeof request.beforeWrite === 'function' ? { beforeWrite: request.beforeWrite } : {}),
-          });
+          }));
         } catch (error) {
           // A write that reached the engine but lost its confirmation is not a
           // failed send: it may be running, and Main publishes the late receipt.
@@ -271,11 +403,22 @@ function registerPromptSubmitIpc(ipcMain, deps) {
     lastPromptBySid.set(sessionId, text);
     return enqueue(sessionId, async () => {
       const native = sessionManager.getNativeCodex?.(sessionId);
+      // 终审 P1-2：Antigravity（agy-acp）不是 getNativeCodex 能取到的，也要先过 channelHold。
+      const holdNative = native || sessionManager.getNativeSession?.(sessionId) || null;
+      const held = holdNative ? channelHold(sessionId, holdNative) : null;
+      if (held) return holdSubmit(held, sessionId, text, request, clientSubmissionId);
       try {
-        await native?.prepareForNewPrompt?.();
+        if (native) await prepareNative(sessionId, native);
+        else if (holdNative && request.channelSource === 'user') releaseAcpUnknownForUser(sessionId, holdNative);
         if (native && sessionManager.getNativeCodex(sessionId) !== native) throw new Error('会话已变化，未发送');
       }
-      catch (error) { return { ok:false, notSent:true, error:error.code || 'native-recovery-failed', message:error.message }; }
+      catch (error) {
+        const queued = native && sessionManager.isChannelManaged?.(sessionId)
+          ? sessionManager.getChannelController().queueForRecovery(sessionId, text, request.channelSource || 'auto',
+            { clientSubmissionId }, error.message) : null;
+        if (queued) return queued;
+        return { ok:false, notSent:true, error:error.code || 'native-recovery-failed', message:error.message };
+      }
       const receipt = clientSubmissionId && supportsMessageReceipt(kind, text)
         ? receipts.begin(sessionId, clientSubmissionId, text, Date.now(), {nativeOnly:!!(sessionManager.getNativeSession?.(sessionId) || sessionManager.getNativeCodex?.(sessionId))}) : null;
       // PTY Claude 的 /clear、/compact：以各自的确认事件收尾，而不是等一个永远不会来的开工信号。
@@ -323,17 +466,23 @@ function registerPromptSubmitIpc(ipcMain, deps) {
           ...(typeof result.commandOutput === 'string' ? { commandOutput: result.commandOutput } : {}),
           ...(result.message ? {message:result.message} : {}),
           ...(result.error ? {error:result.error} : {}),
+          // 返回而非抛出的明确原因码（如冷启动就退回宿主 Shell 的 cli-exited）：组队据此当场重启（W5）。
+          ...(result.code ? {code:result.code} : {}),
           // 明确没执行（例如 Codex 收尾中拒绝斜杠命令）：渲染层据此退回原文、不亮「补发」。
           ...(result.notSent ? {notSent:true} : {}),
           // 千问 / GLM 超时报 {ok:false,unconfirmed:true}：结果未知，不能被渲染层当成失败。
           ...(result.unconfirmed ? {unconfirmed:true} : {}),
           ...(result.threadId ? {threadId:result.threadId,turnId:result.turnId} : {}),
+          ...(result.queued ? {queued:true,outboxId:result.outboxId,holdReason:result.holdReason} : {}),
+          ...(result.needsTerminal ? {needsTerminal:true,command:result.command} : {}),
           ...(receipt ? { receipt: receipts.snapshot(receipt) } : {}),
         };
       } catch (error) {
         if (receipt) receipts.finish(receipt, { ok: false });
         logger.warn('[prompt-submit] send threw:', error && error.message);
-        return { ok: false, error: 'send-threw', message: error && error.message, kind, ...(error?.notSent ? {notSent:true} : {}) };
+        // 保留 code（如发前退壳 cli-exited，组队据此当场重启自愈，W5）与送达不明标记，不让调用方误判。
+        return { ok: false, error: 'send-threw', message: error && error.message, kind, ...(error?.notSent ? {notSent:true} : {}),
+          ...(error?.code ? { code: error.code } : {}), ...(error?.written ? { written: true } : {}), ...(error?.unconfirmed ? { unconfirmed: true } : {}) };
       } finally {
         if (awaitLateLocalAck) armLateLocalCommandAck(clearObserver, sessionId, clientSubmissionId, localCommand);
         else clearObserver?.dispose();
@@ -362,9 +511,15 @@ function registerPromptSubmitIpc(ipcMain, deps) {
 
   const assistantSubmissions = new Set();
   const submitPrompt = async (event, request = {}) => {
-    if (event) { try { deps.onUserSubmit?.(request.sessionId); } catch {} }
+    if (LT.enabled) LT.trace('ipc-send-prompt', { sid: request.sessionId, csid: request.clientSubmissionId });
+    if (event) { try { deps.onUserSubmit?.(request.sessionId); } catch {} request = { ...request, channelSource: 'user' }; }
     const session = sessionManager.getSession(request.sessionId);
-    const native = session && (['codex-app-server', 'claude-stream-json', 'acp'].includes(session.runtimeBackend)
+    // W-A：破坏性 / 换线程斜杠命令（/logout /exit /resume、Codex 与 ACP 的 /new /fork /clear 等）在送控制器、进待发箱之前统一拦下，
+    // 冷接 / 热接到终端后也一样（core/slash-command-route.js blockedForSession）。明确没发出，渲染层把原文留在输入框并显示说明。
+    const blockedSlash = require('../../core/slash-command-route').blockedForSession(session, request.text,
+      { source: request.channelSource || (event ? 'user' : 'auto') });
+    if (blockedSlash) return { ok: false, notSent: true, blocked: true, error: 'slash-blocked', message: blockedSlash };
+    const native = session && (require('../../core/agent-runtime-mode').isStructuredBackend(session.runtimeBackend)
       || sessionManager.getNativeSession?.(request.sessionId) || sessionManager.getNativeCodex?.(request.sessionId)
       || sessionManager.getNativeClaude?.(request.sessionId));
     const aiSession = native || (session && isPasteSensitive(session.transcriptKind || session.kind));
@@ -392,38 +547,104 @@ function registerPromptSubmitIpc(ipcMain, deps) {
     };
     notify();
     let result;
-    try { result = await sendPrompt(event, { ...request, clientSubmissionId: id }); }
+    const ptyEffort = ptyEffortCommand(session, request.text);
+    try {
+      if (ptyEffort) {
+        // 与普通发送同一条按会话串行的队列，不和正在分块写入的消息交织；补发取到的是这条命令本身（审查 12-03）。
+        lastPromptBySid.set(request.sessionId, request.text);
+        const r = await enqueue(request.sessionId, () => setPtyClaudeEffortFor(request.sessionId, ptyEffort));
+        result = { ok: r.ok, kind: session.kind, mode: 'local-command', enterAttempts: r.notSent ? 0 : 1,
+          sendStatus: r.ok ? 'ok' : r.notSent ? 'rejected' : 'stuck',
+          acknowledgementSource: r.ok ? 'claude-effort-transcript' : null, ...(r.message ? { message: r.message } : {}),
+          ...(r.notSent ? { notSent: true } : {}), ...(r.unconfirmed ? { unconfirmed: true } : {}),
+          ...(r.ok ? { commandOutput: '思考档已切到 ' + ptyEffort + '（仅本会话）' } : {}) };
+      } else {
+        result = await sendPrompt(event, { ...request, clientSubmissionId: id });
+        // 结构化 Claude 里打 `/effort <档>`（2026-12-03 负责人 #206：发完思考档仍显示「低」）：命令照旧走原路径
+        // （交接 fence、断线重连、待发箱、运行中排队都不变），引擎回报「Set effort level to <档>」之后，
+        // 再把 Hub 元数据（界面按钮）和重连用的 --effort 跟上——与思考档按钮落到同一结果（审查 12-03）。
+        syncNativeEffortFromCommand({ session, text: request.text, result, sessionManager, sendToRenderer, logger });
+      }
+    }
     catch (error) { result = { ok: false, error: 'command-failed', message: error.message }; }
     try { store.finish(request.sessionId, id, result); }
     catch (error) { result = { ...result, ok: false, message: '命令已提交，但结果保存失败；请核对后再操作：' + error.message }; }
     notify();
     return result;
   };
-  ipcMain.handle('session:send-prompt', submitPrompt);
+  ipcMain.handle('session:send-prompt', async (event, request = {}) => {
+    const result = await submitPrompt(event, request);
+    if (isUserMessageSent(event, request, result)) { try { deps.onUserMessage?.(request.sessionId); } catch {} }
+    return result;
+  });
+  // 输入框 `!命令`（结构化会话的 bash 模式）：在会话工作目录本地跑，不经模型；结果由界面挂到下一条消息（core/bang-shell.js）。
+  ipcMain.handle('session:run-shell', async (_event, request = {}) => {
+    const session = sessionManager.getSession(request.sessionId);
+    if (!session) return { ok: false, error: '会话不存在' };
+    const command = String(request.command || '').trim();
+    if (!command) return { ok: false, error: '命令为空' };
+    const result = await require('../../core/bang-shell').runShell({ command, cwd: session.cwd });
+    return { ok: true, ...result };
+  });
 
   // PTY Claude 的推理档：经同一提交闭环发 /effort，以 transcript 确认后才落到会话元数据。
-  ipcMain.handle('claude-pty:set-effort', async (_event, request = {}) => {
-    const sessionId = typeof request.sessionId === 'string' ? request.sessionId : '';
+  // 按钮（claude-pty:set-effort）与输入框里直接打 `/effort <档>`（2026-12-03 负责人 #107：PTY 下 /effort max 2/2 报未提交）共用。
+  async function setPtyClaudeEffortFor(sessionId, effort) {
     const session = sessionId ? sessionManager.getSession(sessionId) : null;
     if (!session || !/^claude(?:-resume)?$/.test(session.kind || '')
         || !require('../../core/agent-runtime-mode').isPtyAgentSession(session)) {
-      return { ok: false, message: '只有终端运行的 Claude 会话走这条切换' };
+      return { ok: false, notSent: true, message: '只有终端运行的 Claude 会话走这条切换' };
     }
-    if (session.status === 'running') return { ok: false, message: '当前回答仍在运行，请结束后再切换推理档' };
+    if (session.status === 'running') return { ok: false, notSent: true, message: '当前回答仍在运行，请结束后再切换推理档' };
     const configDir = session.claudeConfigDir || require('path').join(require('os').homedir(), '.claude');
     // 还没发过消息时 hook 尚未上报路径：按 --session-id 与 cwd 推算 Claude 必写的那份记录。
     const transcriptPath = session.transcriptPath || (session.ccSessionId && session.cwd
       ? require('path').join(configDir, 'projects', require('../../core/claude-transcript-locator').projectSlug(session.cwd), session.ccSessionId + '.jsonl')
       : null);
+    let written = false;
     const result = await require('../../core/claude-pty-effort').setPtyClaudeEffort({
-      session: { ...session, transcriptPath }, effort: request.effort, configDir,
-      send: (text, observer) => require('../../core/group-chat-watcher').sendToPty(sessionId, text, session.kind,
-        { requireReady: false, localCommandObserver: observer }),
+      session: { ...session, transcriptPath }, effort, configDir,
+      send: (text, observer) => { written = true; return require('../../core/group-chat-watcher').sendToPty(sessionId, text, session.kind,
+        { requireReady: false, localCommandObserver: observer }); },
     });
-    if (!result.ok) return result;
+    // 写入前就拒绝（档位无效、记录未绑定）是明确没发出；写入后没确认是结果未知，不能说成没发（审查 12-03）。
+    if (!result.ok) return { ...result, ...(written ? { unconfirmed: true } : { notSent: true }) };
     const updated = sessionManager.updateSessionMeta(sessionId, { effort: result.effort });
     if (updated) sendToRenderer('session-updated', { session: updated });
     return { ok: true, result: { effort: result.effort } };
+  }
+  ipcMain.handle('claude-pty:set-effort', async (_event, request = {}) => {
+    const sessionId = typeof request.sessionId === 'string' ? request.sessionId : '';
+    return setPtyClaudeEffortFor(sessionId, request.effort);
+  });
+  // 输入框里的 `/effort <档>`：终端 Claude 不为本地命令起一轮，等「开工信号」只会白等 9 秒、多按一次回车再报未提交。
+  function ptyEffortCommand(session, text) {
+    if (!session || !/^claude(?:-resume)?$/.test(session.kind || '')) return null;
+    if (!require('../../core/agent-runtime-mode').isPtyAgentSession(session)) return null;
+    if (sessionManager.getNativeClaude?.(session.id)) return null;
+    const m = /^\/effort\s+(low|medium|high|xhigh|max)\s*$/i.exec(String(text || '').trim());
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  // 输入框「@ 引用文件」补全：列会话工作目录里的文件（core/at-file-index.js），只读；休眠未唤醒会话从持久化记录兜底读取工作目录。
+  ipcMain.handle('session:list-files', async (_event, request = {}) => {
+    const sid = String(request.sessionId || '');
+    let session = sid ? sessionManager.getSession(sid) : null;
+    if (!session?.cwd && sid) {
+      try {
+        const candidates = [
+          deps.readSession?.(sid),
+          require('../../core/session-store').loadSessionFile(sid),
+          ...(require('../../core/state-store').load()?.sessions || []).filter(s => s && (s.hubId || s.id) === sid),
+        ];
+        session = candidates.find(s => s && s.cwd) || null;
+      } catch {}
+    }
+    if (!session?.cwd) return { ok: false, files: [] };
+    try {
+      const files = await require('../../core/at-file-index').searchFiles(session.cwd, String(request.query || '').slice(0, 200), { limit: 30 });
+      return { ok: true, cwd: session.cwd, files };
+    } catch (error) { return { ok: false, error: error.message, files: [] }; }
   });
 
   // 「⚠ 未提交 · 补发」按钮。复用群聊那条手动补发路径：它会先用 prompt 首行指纹
@@ -495,4 +716,4 @@ function registerPromptSubmitIpc(ipcMain, deps) {
   };
 }
 
-module.exports = { registerPromptSubmitIpc };
+module.exports = { registerPromptSubmitIpc, syncNativeEffortFromCommand, isUserMessageSent };

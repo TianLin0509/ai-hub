@@ -1783,8 +1783,12 @@ function getOrchestrator(hubDataDir, meetingId) {
   return _cache.get(key);
 }
 
+// 已在内存里的编排器：开机恢复预筛时，已加载的照常检查，不再看盘。
+function hasOrchestrator(hubDataDir, meetingId) { return _cache.has(`${hubDataDir}::${meetingId}`); }
+
 module.exports = {
   getOrchestrator,
+  hasOrchestrator,
   groupChatStatePath,
   cleanup,
   rawMessageAnchor,

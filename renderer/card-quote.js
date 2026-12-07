@@ -240,6 +240,13 @@ function createSelectionQuoteButton({ document, window, findCard, onQuote, readS
     });
     document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
     document.addEventListener('scroll', () => { if (button && !button.hidden) hide(); }, true);
+    document.addEventListener('selectionchange', () => {
+      if (!button || button.hidden) return;
+      const sel = window.getSelection && window.getSelection();
+      if (!sel || sel.rangeCount < 1 || sel.isCollapsed || (pending && pending.card && pending.card.isConnected === false)) {
+        hide();
+      }
+    });
     return true;
   }
 

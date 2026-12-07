@@ -256,6 +256,11 @@ function createAccountCenterPanel({ document, ipcRenderer, escapeHtml: esc, conf
   }
   function renderStatus() {
     const el = page.querySelector('.ac-status'), text = error || notice;
+    const activeInput = el && el.contains(document.activeElement) ? document.activeElement : null;
+    const activeAttr = activeInput
+      ? ['data-codex-mailbox', 'data-agy-paste-code'].find(attr => activeInput.hasAttribute?.(attr)) || null
+      : null;
+    const selRange = activeAttr ? [activeInput.selectionStart, activeInput.selectionEnd] : null;
     el.textContent = text; el.hidden = !text; el.classList.toggle('error', !!error);
     if (deviceLogin) {
       el.hidden = false;
@@ -266,6 +271,15 @@ function createAccountCenterPanel({ document, ipcRenderer, escapeHtml: esc, conf
       el.hidden = false;
       const left = Math.max(0, Math.round((agyPaste.expiresAt - Date.now()) / 1000));
       el.insertAdjacentHTML('beforeend', `<div data-agy-paste><p>授权链接（出口 ${esc(agyPaste.ip || '')}）：<input class="ac-account-input" data-agy-paste-url readonly style="width:min(560px,60%)" value="${esc(agyPaste.url)}"> <button class="ac-btn" data-ac="agy-paste-copy">复制链接</button></p><p>到装了「AI Hub 专线」扩展的那个 Chrome 资料里打开，选这个账号、点「继续」，把页面上的授权码粘到下面。${left ? '还剩约 ' + left + ' 秒。' : '这一轮已过期，请重新点「授权」。'}</p><label>授权码 <input class="ac-account-input" data-agy-paste-code style="width:min(420px,50%)" autocomplete="off" spellcheck="false" maxlength="2048" value="${esc(agyPaste.code || '')}" placeholder="粘贴授权码"></label> <button class="ac-btn" data-ac="agy-paste-submit" ${busy ? 'disabled' : ''}>提交</button> <button class="ac-text-btn" data-ac="agy-paste-close">关闭</button></div>`);
+    }
+    if (activeAttr) {
+      const nextInput = el.querySelector(`[${activeAttr}]`);
+      if (nextInput) {
+        nextInput.focus({ preventScroll: true });
+        if (selRange && selRange[0] != null) {
+          try { nextInput.setSelectionRange(selRange[0], selRange[1]); } catch {}
+        }
+      }
     }
     if (keeperFallback) {
       el.hidden = false;

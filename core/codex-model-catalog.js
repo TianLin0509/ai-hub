@@ -121,6 +121,32 @@ function buildCodexModelOptions(models) {
     }));
 }
 
+// A terminal label is not necessarily an API slug ("GPT-6.1 Terra" contains
+// spaces). Match the whole known catalog label/id, then only recognized tuning
+// suffixes. Never accept a shorter prefix of an unknown model name.
+function resolveCodexDisplayModel(text, { configDir, fsModule = fs, models = null } = {}) {
+  const label = String(text || '').trim().replace(/\s+/g, ' ');
+  if (!label) return null;
+  const cached = models || readModelsCache(configDir, fsModule);
+  const fallback = require('./model-options').modelOptionsFor('codex')
+    .map(option => ({ slug: option.id, display_name: option.label }));
+  const catalog = mergeCatalogModels(cached, fallback);
+  const suffix = /^(?:[\s·•|(),]+(?:low|medium|high|xhigh|max|ultra|minimal|none|auto|fast|standard|flex|priority|reasoning|summaries|speed))*[\s·•|(),]*$/i;
+  let longest = 0, matches = [];
+  for (const model of catalog) {
+    const id = codexModelSlug(model);
+    if (!isCodexConversationModelId(id)) continue;
+    for (const value of [id, model.displayName, model.display_name]) {
+      const alias = String(value || '').trim().replace(/\s+/g, ' ');
+      if (!alias || !label.toLowerCase().startsWith(alias.toLowerCase()) || !suffix.test(label.slice(alias.length))) continue;
+      if (alias.length > longest) { longest = alias.length; matches = []; }
+      if (alias.length === longest) matches.push({ id, displayName: label.slice(0, alias.length) });
+    }
+  }
+  if (new Set(matches.map(match => match.id)).size !== 1) return null;
+  return matches[0];
+}
+
 function positiveInteger(value) {
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
@@ -233,4 +259,5 @@ module.exports = {
   mergeCatalogModels,
   readModelsCache,
   readModelsCacheSnapshot,
+  resolveCodexDisplayModel,
 };

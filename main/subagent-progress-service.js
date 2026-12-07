@@ -17,7 +17,10 @@ function createSubagentProgressService({ getSession, sendToRenderer = () => {}, 
 
   function transcriptOf(session) {
     if (session.transcriptPath) return session.transcriptPath;
-    if (!isCodeAgentKind(session.kind)) return null;
+    if (!isCodeAgentKind(session.kind)) {
+      const { resolveSessionTranscriptPath } = require('./progress-card-service');
+      return resolveSessionTranscriptPath(session, { fsImpl }) || null;
+    }
     if (located.sessionId === session.id && (located.file || now() - located.at < LOCATE_RETRY_MS)) return located.file;
     let file = null;
     try {

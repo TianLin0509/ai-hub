@@ -9,6 +9,9 @@ function registerArchiveIpc(ipcMain, deps = {}) {
     ? deps.getSearchSnapshot
     : () => ({ sessions: [], meetings: [] });
   const logger = deps.logger || console;
+  const getExcludedHubSessionIds = typeof deps.getExcludedHubSessionIds === 'function'
+    ? deps.getExcludedHubSessionIds
+    : null;
 
   ipcMain.handle('list-past-sessions', async (_e, { limit = 50, provider = null } = {}) => {
     try {
@@ -26,7 +29,13 @@ function registerArchiveIpc(ipcMain, deps = {}) {
       if (searchService && typeof searchService.search === 'function') {
         // 传取快照的函数而不是快照本身：快照含全部会话元数据（生产 2400+ 个约 5MB），只在搜索进程
         // 需要顺带刷新时才取（2026-11-19）。
-        return await searchService.search(request, getSearchSnapshot);
+        let effective = request;
+        if (getExcludedHubSessionIds) {
+          let excluded = null;
+          try { excluded = getExcludedHubSessionIds(); } catch (error) { logger.warn('[session-search] member list unavailable:', error.message); }
+          if (excluded && excluded.size) effective = { ...request, excludeHubSessionIds: [...excluded] };
+        }
+        return await searchService.search(effective, getSearchSnapshot);
       }
       const { query, limit = 50 } = request;
       return await sessionArchive.searchAcross(query, { limit });

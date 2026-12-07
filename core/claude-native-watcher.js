@@ -67,7 +67,8 @@ function createClaudeNativeWatcher(driver, { sid, label, submissionId, attemptId
   function onItem(event) {
     const record = driver.records.get(submissionId);
     if (!record || event.userMessageId !== record.userMessageId || !onPartial) return;
-    const answer = driver.transcript().find(item => item.id === record.userMessageId + ':assistant');
+    // 只投影这一轮所在的组（结果与全量投影相同），不为了找一条答复把全部历史读回来（2026-12-03 主进程内存）。
+    const answer = (typeof driver.turnsFor === 'function' ? driver.turnsFor(record.userMessageId) : driver.transcript()).find(item => item.id === record.userMessageId + ':assistant');
     try {
       onPartial({ sid, label, attemptId, runId, submissionId, status: 'streaming',
         displayMessages: require('./claude-native-transcript').claudeDisplayMessages(record),

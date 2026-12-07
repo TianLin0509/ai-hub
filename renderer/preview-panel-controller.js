@@ -1231,7 +1231,7 @@ function createPreviewPanelController({
     previewBodyEl.scrollTop = 0;
     const isUrl = /^https?:\/\//i.test(tab.path);
     const ext = previewExtension(tab.path);
-    const scroll = options.scroll || tab.scroll;
+    const scroll = Object.hasOwn(options, 'scroll') ? options.scroll : tab.scroll;
     const loadChangeVersion = Number(tab.changeVersion) || 0;
     const asyncLoadOptions = {
       onLoad: () => settleAsyncTabLoad(tab, loadChangeVersion, token),
@@ -1404,12 +1404,27 @@ function createPreviewPanelController({
     prepareTabForLoad(tab);
     state.activeTabId = tab.id;
     showPanelFrame(state);
+    // 带行号打开（复审 P1-4）：不恢复上次滚动位置，渲染完跳到该行并高亮整个区间。
+    const lineRange = previewLineRange(options);
     await renderActiveTabAndRefreshFind(tab, {
       preserveZoom: true,
       zoomLevel: tab.zoomLevel,
-      scroll: tab.scroll,
+      scroll: lineRange ? null : tab.scroll,
     });
+    if (lineRange && operation === navigationToken && getActiveTab() === tab) revealPreviewLineRange(tab, lineRange);
     return tab.id;
+  }
+
+  // 只对行号视图（代码 / 纯文本）生效；Markdown 等格式化预览没有逐行对应，保持打开文件即可。
+  function revealPreviewLineRange(tab, range) {
+    if (outlineModeForTab(tab) !== 'line') return false;
+    const clamped = previewLineRange(range, tab.lineCount);
+    if (!clamped) return false;
+    const first = markPreviewLineRange(previewBodyEl, clamped);
+    if (!first) return false;
+    jumpToPreviewLine(clamped.line);
+    if (clamped.endLine > clamped.line) announcePreviewAction('已跳转到第 ' + clamped.line + '–' + clamped.endLine + ' 行');
+    return true;
   }
 
   async function switchPreviewTab(tabId) {
@@ -1713,6 +1728,11 @@ function createPreviewPanelController({
       return;
     }
     const hashIndex = rawHref.indexOf('#');
+    const hashRaw = hashIndex >= 0 ? rawHref.slice(hashIndex + 1) : '';
+    const lineMatch = /^L(\d+)(?:-L?(\d+))?$/i.exec(hashRaw);
+    const lineOpts = lineMatch
+      ? { line: Number(lineMatch[1]), ...(lineMatch[2] ? { endLine: Number(lineMatch[2]) } : {}) }
+      : {};
     const withoutHash = hashIndex >= 0 ? rawHref.slice(0, hashIndex) : rawHref;
     let href;
     try { href = decodeURIComponent(withoutHash); } catch (_) { href = withoutHash; }
@@ -1727,8 +1747,8 @@ function createPreviewPanelController({
         console.warn('[hub] preview link resolve failed:', error);
       }
     }
-    if (typeof openPath === 'function') await openPath(target);
-    else await openPreviewPanel(target, { preview: true });
+    if (typeof openPath === 'function') await openPath(target, lineOpts);
+    else await openPreviewPanel(target, { preview: true, ...lineOpts });
   }
 
   function recentQuickOpenItems() {
@@ -1855,10 +1875,14 @@ function createPreviewPanelController({
     const pinIntent = !!pinned;
     closeQuickOpen({ restoreFocus: false });
     try {
+      const lineOpts = {
+        ...(Number(item.line) > 0 ? { line: Number(item.line) } : {}),
+        ...(Number(item.endLine) > 0 ? { endLine: Number(item.endLine) } : {}),
+      };
       if (typeof openPath === 'function') {
-        await openPath(item.path, { pinned: pinIntent, preview: !pinIntent });
+        await openPath(item.path, { pinned: pinIntent, preview: !pinIntent, ...lineOpts });
       } else {
-        await openPreviewPanel(item.path, { pinned: pinIntent, preview: !pinIntent });
+        await openPreviewPanel(item.path, { pinned: pinIntent, preview: !pinIntent, ...lineOpts });
       }
       const state = getContextState();
       if (state && state.activeTabId) focusPreviewTab(state.activeTabId);
@@ -1942,6 +1966,7 @@ function createPreviewPanelController({
   }
 
   function handleQuickOpenKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       closeQuickOpen();
@@ -2008,7 +2033,7 @@ function createPreviewPanelController({
       if (!dragging || rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
-        const src = previewSourcePanel ? document.getElementById(previewSourcePanel) : null;
+        const src = layoutSource(previewSourcePanel);
         if (!src) return;
         const srcRect = src.getBoundingClientRect();
         const previewRect = previewPanelEl.getBoundingClientRect();
@@ -2180,14 +2205,18 @@ function createPreviewPanelController({
   }
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && immersive.isActive()) {
+    if (event.key === 'Escape' && !(event.isComposing || event.keyCode === 229) && immersive.isActive()) {
       event.preventDefault();
       event.stopImmediatePropagation?.();
       immersive.exit();
       return;
     }
+    // 下面只处理 Esc / Tab / F3 和 Ctrl·⌘ 组合键；普通打字直接放过，不必每个键都扫描一遍弹窗
+    // （2026-11-30 卡顿 RSI：打字时每个按键都在这里做一次全文档 querySelectorAll）。
+    if (event.key !== 'Escape' && event.key !== 'Tab' && event.key !== 'F3' && !event.ctrlKey && !event.metaKey) return;
     if (isBlockingModalOpen(document, { exceptIds: ['preview-quick-open'] })) return;
     if (quickOpenEl && quickOpenEl.style.display === 'flex') {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Tab') {
         const focusable = Array.from(quickOpenEl.querySelectorAll('input, button, [tabindex]'))
           .filter(element => !element.disabled && Number(element.tabIndex) >= 0);
@@ -2209,6 +2238,26 @@ function createPreviewPanelController({
       }
       return;
     }
+    const overlayPageIds = [
+      'hub-workspace', 'writing-panel', 'profile-page', 'team-page', 'cloud-page', 'account-page', 'assistant-page',
+      'web-session-panel', 'web-roundtable-panel', 'company-assistant-page', 'company-meeting-page', 'company-forum-page',
+      'remote-page', 'timer-page',
+    ];
+    const bodyCl = document.body?.classList;
+    const assistantEmbed = Boolean(bodyCl?.contains?.('assistant-embed'));
+    const stageCoveredByOverlayPage = Boolean(
+      ['hub-workspace-open', 'writing-open', 'accounts-open', 'company-assistant-page-open', 'company-meeting-page-open', 'company-forum-page-open']
+        .some(cls => bodyCl?.contains?.(cls))
+      || (typeof event.target?.closest === 'function' && event.target.closest('#hub-workspace, #writing-panel, #profile-page, #team-page, #cloud-page, #account-page, #web-session-panel, #web-roundtable-panel, #company-assistant-page, #company-meeting-page, #company-forum-page, #remote-page, #timer-page, #memo-panel'))
+      || overlayPageIds.some(id => {
+        if (id === 'assistant-page' && assistantEmbed) return false;
+        const el = typeof document.getElementById === 'function' ? document.getElementById(id) : null;
+        if (!el || el.hidden || el.style?.display === 'none') return false;
+        if (typeof el.getBoundingClientRect === 'function') return el.offsetParent !== null || el.getBoundingClientRect().height > 0;
+        return true;
+      })
+    );
+    if (stageCoveredByOverlayPage) return;
     const previewVisible = previewPanelEl.style.display === 'flex';
     if (previewVisible && (event.ctrlKey || event.metaKey) && event.shiftKey
         && (event.key === 'o' || event.key === 'O')) {
@@ -2320,10 +2369,37 @@ function createPreviewPanelController({
   };
 }
 
+// 链接带的行号（[file.js](file:///…#L12-L34) → options.line / endLine，复审 P1-4）：规整成合法区间，无效返回 null。
+function previewLineRange(options = {}, lineCount = Infinity) {
+  const line = Number(options && options.line);
+  if (!Number.isSafeInteger(line) || line < 1) return null;
+  const max = Number(lineCount) > 0 ? Number(lineCount) : Infinity;
+  const start = Math.min(line, max);
+  const end = Number(options.endLine);
+  return { line: start, endLine: Number.isSafeInteger(end) && end >= start ? Math.min(end, max) : start };
+}
+
+// 行号视图里给区间内每一行挂高亮（先清掉上一次的），返回第一行元素供滚动。
+function markPreviewLineRange(bodyEl, range) {
+  if (!bodyEl || typeof bodyEl.querySelectorAll !== 'function') return null;
+  for (const old of bodyEl.querySelectorAll('.preview-code-line.preview-line-range')) old.classList.remove('preview-line-range');
+  if (!range) return null;
+  let first = null;
+  for (let n = range.line; n <= range.endLine && n - range.line < 2000; n++) {
+    const row = bodyEl.querySelector('.preview-code-line[data-line="' + n + '"]');
+    if (!row) continue;
+    row.classList.add('preview-line-range');
+    if (!first) first = row;
+  }
+  return first;
+}
+
 module.exports = {
   QUICK_OPEN_DEBOUNCE_MS,
   cleanPreviewTarget,
   createPreviewPanelController,
+  markPreviewLineRange,
+  previewLineRange,
   describeGuestFailure,
   previewPathKey,
   previewTitle,

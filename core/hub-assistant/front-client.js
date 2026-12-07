@@ -33,7 +33,7 @@ function parkState(rec, { state, at, now = Date.now() }) {
 // 有新消息或 2 小时内刚动过的进「刚完成」；其余空闲。收起的不排前、不亮红点，放进空闲。
 function placeRow({ state, red, at, parked, now = Date.now() }) {
   if (parked) return 'idle';
-  if (['run', 'wait', 'error'].includes(state)) return 'run';
+  if (['run', 'bg', 'quota', 'timer', 'wait', 'error'].includes(state)) return 'run';
   return red || (state !== 'dorm' && at > now - DONE_WINDOW_MS) ? 'done' : 'idle';
 }
 
@@ -56,12 +56,14 @@ class FrontClient {
 
   activity(s) { try { return require('../session-recency').latestActivityTime(s, 0) || 0; } catch { return Number(s?.lastMessageTime) || 0; } }
 
-  tasks({ withLines = true } = {}) {
+  // cards：调用方已取好的进展卡（概览同一轮里已取过就传进来，不再补找一遍）。
+  tasks({ withLines = true, cards: given = null } = {}) {
     const now = this.now(), parks = this.parks(), rows = [];
-    let cards = [];
-    try { cards = this.a.deps.getProgressCards?.() || []; } catch {}
+    let cards = Array.isArray(given) ? given : [];
+    if (!given) { try { cards = this.a.deps.getProgressCards?.() || []; } catch {} }
     const cardOf = new Map(cards.filter(c => c && c.sessionId).map(c => [c.sessionId, c]));
-    for (const s of this.a.sessions()) {
+    // 只取前台派的与近 24 小时动过的休眠会话（listed 的条件），不必每 5 秒构建全部 3000 多条。
+    for (const s of this.a.sessions({ known: m => isTask(m) || this.activity(m) > now - DAY })) {
       const at = this.activity(s);
       if (!listed(s, at, now)) continue;
       const view = s.sidebarView?.hubState || null;
@@ -90,7 +92,7 @@ class FrontClient {
     // 「等你」排在在跑里最前面，其次按最近活动。
     rows.sort((x, y) => RANK[x.group] - RANK[y.group] || (y.state === 'wait' && !y.parked) - (x.state === 'wait' && !x.parked) || y.at - x.at);
     return { ok: true, at: now, tasks: rows, waiting: rows.filter(r => r.state === 'wait' && !r.parked).length,
-      running: rows.filter(r => r.state === 'run').length, parked: rows.filter(r => r.parked).length };
+      running: rows.filter(r => ['run', 'bg', 'quota', 'timer'].includes(r.state) && !r.parked).length, parked: rows.filter(r => r.parked).length };
   }
   signature() {
     const t = this.tasks({ withLines: false });

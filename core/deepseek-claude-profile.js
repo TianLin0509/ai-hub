@@ -188,8 +188,12 @@ function ensurePermissionDefaults(dir, { fsImpl = fs, logger = console } = {}) {
     result.settings = update('settings.json', settings => {
       const permissions = settings.permissions && typeof settings.permissions === 'object' && !Array.isArray(settings.permissions)
         ? settings.permissions : {};
-      if (permissions.defaultMode === 'bypassPermissions' && permissions.disableAutoMode === 'disable') return false;
+      // 这个配置目录只给 Hub 启动的 DeepSeek-Claude 用，固定旁路；免确认标记一并钉住，
+      // 否则新装环境重拉时弹旁路确认框（默认「No, exit」），一次回车就退回 PowerShell（2026-12-02）。
+      if (permissions.defaultMode === 'bypassPermissions' && permissions.disableAutoMode === 'disable'
+        && settings.skipDangerousModePermissionPrompt === true) return false;
       settings.permissions = { ...permissions, defaultMode: 'bypassPermissions', disableAutoMode: 'disable' };
+      settings.skipDangerousModePermissionPrompt = true;
       return true;
     }, { create: true });
     result.state = update('.claude.json', state => {

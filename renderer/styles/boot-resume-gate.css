@@ -1,0 +1,39 @@
+/* 重启续跑提示（renderer/boot-resume-gate.js）：默认只是右上角小胶囊；点开后在胶囊下方展开，不锁界面。 */
+#boot-resume-gate {
+  position: fixed; z-index: 10001; top: 48px; right: 18px;
+  width: min(420px, calc(100vw - 36px)); padding: 14px 16px 12px;
+  border: 1px solid var(--border-color, #d0d5dd); border-radius: 10px;
+  background: var(--bg-secondary, #ffffff); color: var(--text-primary, #1f2937);
+  box-shadow: 0 8px 28px rgba(15, 23, 42, .18); font-size: 13px; line-height: 1.55;
+}
+#boot-resume-gate[hidden], #boot-resume-gate-pill-wrap[hidden] { display: none; }
+#boot-resume-gate .brg-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+#boot-resume-gate .brg-title { font-size: 14px; }
+#boot-resume-gate .brg-countdown { color: #3478f6; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+#boot-resume-gate .brg-note { margin: 6px 0 8px; color: var(--text-secondary, #667085); }
+#boot-resume-gate .brg-note.brg-error { color: #d92d20; }
+#boot-resume-gate .brg-list { margin: 0 0 10px; padding: 0; list-style: none; max-height: 180px; overflow: auto; }
+#boot-resume-gate .brg-list li { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border-bottom: 1px solid var(--border-color, #eaecf0); }
+#boot-resume-gate .brg-list li:last-child { border-bottom: 0; }
+#boot-resume-gate .brg-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#boot-resume-gate .brg-why { color: var(--text-secondary, #667085); white-space: nowrap; flex-shrink: 0; }
+#boot-resume-gate .brg-more { color: var(--text-secondary, #667085); }
+#boot-resume-gate .brg-actions { display: flex; gap: 8px; justify-content: flex-end; }
+#boot-resume-gate .brg-actions button {
+  padding: 5px 14px; border-radius: 6px; cursor: pointer; font-size: 13px;
+  border: 1px solid var(--border-color, #d0d5dd); background: transparent; color: inherit;
+}
+#boot-resume-gate .brg-actions .brg-primary { background: #3478f6; border-color: #3478f6; color: #fff; }
+#boot-resume-gate .brg-actions button:disabled { opacity: .6; cursor: progress; }
+#boot-resume-gate-pill-wrap {
+  position: fixed; z-index: 10001; top: 14px; right: 18px; display: flex; align-items: center;
+  border: 1px solid #3478f6; border-radius: 14px; background: var(--bg-secondary, #ffffff);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, .14);
+}
+#boot-resume-gate-pill {
+  padding: 5px 4px 5px 12px; border: 0; background: transparent; color: #3478f6;
+  font-size: 12px; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+#boot-resume-gate-pill-wrap .brg-pill-x {
+  padding: 2px 9px 2px 6px; border: 0; background: transparent; color: #3478f6; font-size: 14px; line-height: 1; cursor: pointer;
+}

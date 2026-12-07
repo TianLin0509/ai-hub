@@ -65,7 +65,7 @@ class LaunchAuth {
   // probe runs alongside; a "login required" answer still notifies, and a CLI that
   // fails on a revoked login goes through recover() as before.
   staleButSame(seen) {
-    return seen?.state === 'signed_in' && seen.sameCredential === true
+    return seen?.state === 'signed_in' && (seen.sameCredential === true || seen.refreshedSameLogin === true)
       && this.now() - (Number(seen.observedAt) || 0) >= 0;
   }
   // Start the same read-only check while the user chooses launch options.

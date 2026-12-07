@@ -115,7 +115,12 @@ class SessionControl {
     const target = targetAccount || await this.pickAccount(family, s, current);
     if (!target) throw new Error('没有可接力的账号：其余号都在风控、额度不足或读数缺失');
     if (target === current) throw new Error('挑出的账号就是当前账号，未接力');
-    { const why = this.deps.isRiskFlagged?.(family, target); if (why) throw new Error(`目标账号已标记${typeof why === 'string' ? why : '风控'}，未接力`); }
+    if (targetAccount) {
+      const block = this.deps.manualBlock?.(family, target);
+      if (block) throw new Error(`点名的目标账号用不了：${block}，未接力`);
+      const why = this.deps.isRiskFlagged?.(family, target);
+      if (why) steps.push({ step: 'warn', ok: true, note: `点名账号${typeof why === 'string' ? why : '风控观察中'}，按点名照常接力` });
+    } else { const why = this.deps.isRiskFlagged?.(family, target); if (why) throw new Error(`目标账号已标记${typeof why === 'string' ? why : '风控'}，未接力`); }
     steps.push({ step: 'pick', ok: true, target });
     // 3 停下原会话：正在跑的先停，避免换号排队等这一轮结束。
     if (this.deps.isTurnActive?.(sessionId)) {

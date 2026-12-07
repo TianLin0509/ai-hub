@@ -23,6 +23,10 @@ class DirectFeed {
     }
   }
   persist(now = false) { try { this.deps.store?.save('direct', this.queue, { now }); } catch (error) { console.warn('[direct-feed] 落盘失败', error.message); } }
+  persistNow() {
+    if (!this.deps.store) return true;
+    try { return this.deps.store.save('direct', this.queue, { now: true }) !== false; } catch (error) { console.warn('[direct-feed] 落盘失败', error.message); return false; }
+  }
   remove(item) { const i = this.queue.indexOf(item); if (i >= 0) this.queue.splice(i, 1); }
   now() { return this.deps.now ? this.deps.now() : Date.now(); }
   deliver(sessionId, text, { key = null } = {}) {
@@ -32,8 +36,11 @@ class DirectFeed {
     if (team?.ok) { this.log.push({ at: this.now(), sessionId, key, via: 'team' }); return { ok: true, via: 'team' }; }
     if (!this.deps.getSession?.(sessionId)) return { ok: false, error: '收件会话没开着' };
     const id = 'direct-' + crypto.randomBytes(6).toString('hex');
-    this.queue.push({ id, sessionId, text, key, at: this.now() });
-    this.persist();
+    const item = { id, sessionId, text, key, at: this.now() };
+    this.queue.push(item);
+    // 入队必须真正落盘才算「已交出」（2026-12-05 降噪 B R1，Codex P1-1）：写盘失败撤回这一条、返回失败，
+    // 调用方（告警）不记「已报过」，下一轮照常再报；没配落盘（测试、无数据目录）照旧只在内存。
+    if (!this.persistNow()) { this.remove(item); return { ok: false, error: '直通排队落盘失败，没有交出' }; }
     void this.pump();
     return { ok: true, via: 'session', queued: true, id };
   }

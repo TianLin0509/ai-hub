@@ -20,7 +20,7 @@ const results = ['.claude', '.claude-deepseek'].map(name => {
   let backupPath = null;
   try {
     const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-    if (!hasManagedHook(settings, 'Stop') || !hasManagedHook(settings, 'UserPromptSubmit')) {
+    if (!hasManagedHook(settings, 'Stop') || !hasManagedHook(settings, 'SessionStart')) {
       backupPath = `${settingsPath}.hub-before-repair-${stamp}.bak`;
       fs.copyFileSync(settingsPath, backupPath);
     }

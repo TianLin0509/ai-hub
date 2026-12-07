@@ -2,7 +2,6 @@
 
 const fs = require('fs');
 const { SessionManager } = require('../../core/session-manager.js');
-const { isCodexConversationModelId, normalizeCodexSessionModel } = require('../../core/model-options.js');
 const { codexUsageKeyForWindow } = require('./codex-app-server-usage.js');
 
 const DEFAULT_RATE_LIMIT_CHUNK_BYTES = 64 * 1024;
@@ -48,7 +47,15 @@ function parseGeminiUsage(plain) {
   return result;
 }
 
-function parseCodexUsage(plain) {
+function acceptsScreenModelObservation(session) {
+  // Hot-attached sessions temporarily advertise PTY metadata, but their model
+  // remains owned by app-server events / the exact launch id in session info.
+  // A TUI label such as "GPT-6.1 Terra low fast" is not a model identifier.
+  return !(/^codex(?:-resume)?$/.test(session?.kind || '')
+    && (session.channelPrimary || session.runtimeBackend === 'codex-app-server'));
+}
+
+function parseCodexUsage(plain, { session, configDir, models = null } = {}) {
   const result = {};
   const ctxMatch = plain.match(/Context\s+(\d+)%\s+left/i);
   if (ctxMatch) {
@@ -59,12 +66,25 @@ function parseCodexUsage(plain) {
   if (cliUsage.usage5h) result.usage5h = cliUsage.usage5h;
   if (cliUsage.usage7d) result.usage7d = cliUsage.usage7d;
   const modelCandidates = [];
+  const observeModel = acceptsScreenModelObservation(session);
+  let modelOptions;
+  const resolveLabel = label => {
+    if (!observeModel) return null;
+    const catalog = require('../../core/codex-model-catalog');
+    // Read the account's catalog at most once per screen, not once for every
+    // historical footer in its ring. Managed native sessions need no lookup.
+    if (!modelOptions) {
+      const home = configDir || session?.codexRuntimeHome
+        || (session?.codexSessionsRoot ? require('path').dirname(session.codexSessionsRoot) : undefined);
+      modelOptions = { models: models || catalog.readModelsCache(home) };
+    }
+    return catalog.resolveCodexDisplayModel(label, modelOptions);
+  };
   const collectModelCandidates = (pattern, source = plain, offset = 0) => {
     pattern.lastIndex = 0;
     let match;
     while ((match = pattern.exec(source)) !== null) {
-      const id = match[1];
-      if (isCodexConversationModelId(id)) modelCandidates.push({ id, index: offset + match.index });
+      modelCandidates.push({ model: resolveLabel(match[1]), index: offset + match.index });
     }
   };
   // Only trust provider-owned status surfaces. Arbitrary answer/tool text in
@@ -72,15 +92,15 @@ function parseCodexUsage(plain) {
   const usageHeader = plain.toLowerCase().lastIndexOf('https://chatgpt.com/codex/settings/usage');
   if (usageHeader >= 0) {
     collectModelCandidates(
-      /(?:^|\n)\s*Model:\s*(gpt-[\w.-]+|o\d[\w.-]*)\b/gim,
+      /(?:^|\n)[\s│┃║]*Model:\s*([^\r\n│┃║]+)/gim,
       plain.slice(usageHeader, usageHeader + 1200),
       usageHeader,
     );
   }
-  collectModelCandidates(/(?:^|\n)[^\n]*?\b(gpt-[\w.-]+|o\d[\w.-]*)\b[^\n]{0,160}\bContext\s+\d+%\s+(?:left|remaining)\b/gim);
+  collectModelCandidates(/(?:^|\n)[\s│┃║]*([^\r\n]{1,180}?)\s+(?:[·•|]\s*)?Context\s+\d+%\s+(?:left|remaining)\b/gim);
   const modelMatch = modelCandidates.sort((a, b) => b.index - a.index)[0] || null;
-  if (modelMatch) {
-    result.model = { id: normalizeCodexSessionModel(modelMatch.id), displayName: modelMatch.id };
+  if (modelMatch?.model && acceptsScreenModelObservation(session)) {
+    result.model = modelMatch.model;
   }
   const tokenMatch = plain.match(/Token usage:\s*total=([\d,]+)/i);
   if (tokenMatch) result.tokensUsed = parseInt(tokenMatch[1].replace(/,/g, ''), 10);
@@ -327,6 +347,7 @@ function mergeCodexRateLimitCandidates(candidates, now = Date.now(), opts = {}) 
 }
 
 module.exports = {
+  acceptsScreenModelObservation,
   extractCodexRateLimits,
   mergeCodexRateLimitCandidates,
   parseCodexUsage,

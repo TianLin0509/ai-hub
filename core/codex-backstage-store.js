@@ -45,6 +45,7 @@ class CodexBackstageStore {
       this.cache = new Map(); this.hashes = new Map(); this.pending = new Map(); this.chunks = []; this.pendingBytes = 0;
       this.onChange = onChange; this.onFailure = onFailure; this.timer = null; this.failure = null; this.closed = false;
     } catch (error) { this.db.close(); throw error; }
+    if (file !== ':memory:') OPEN_FILES.add(path.resolve(file));
   }
   get(id, fields = {}) {
     let entry = this.cache.get(id);
@@ -172,7 +173,10 @@ class CodexBackstageStore {
     return { entries, more, first:entries[0]?.ordinal, revision, end:this.seq };
   }
   releaseHashes(id) { for (const key of this.hashes.keys()) if (key.startsWith(id + '\0')) this.hashes.delete(key); }
-  close() { if (this.closed) return; try { this.flush(); } finally { this.closed = true; this.db.close(); } }
+  close() { if (this.closed) return; try { this.flush(); } finally { this.closed = true; OPEN_FILES.delete(path.resolve(this.file)); this.db.close(); } }
 }
+// 本进程正打开的录制库：保留期清理（core/backstage-retention.js）跳过它们。
+const OPEN_FILES = new Set();
+CodexBackstageStore.openFiles = () => [...OPEN_FILES];
 
 module.exports = { CodexBackstageStore, pieces, PREVIEW, CHUNK, decodeChunk };

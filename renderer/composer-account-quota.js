@@ -19,7 +19,7 @@ function chipHtml(kind, profileId, label, { risk = false, auto = false, caret = 
     : (row.has5h ? panel.quotaCell(row, '5h', now, { reset: false }) : '') + panel.quotaCell(row, '7d', now, { reset: false });
   return `<span class="cac-name">${risk ? '⚠ ' : ''}${esc(shortName(kind, profileId, label))}</span>`
     + (cells ? `<span class="cac-quota">${cells}</span>` : '')
-    + (auto ? '<span class="cac-auto">自动换号</span>' : '') + (caret ? '<span class="cac-caret" aria-hidden="true">▾</span>' : '');
+    + (auto ? '<span class="cac-auto" title="自动换号（额度用完时）">自动</span>' : '') + (caret ? '<span class="cac-caret" aria-hidden="true">▾</span>' : '');
 }
 
 // 悬停文字：账号 N（原名）+ 两个窗口的剩余与重置倒计时。

@@ -45,7 +45,7 @@ function groupSessions(list, { now = Date.now(), classify, unread, activity, exc
     const at = activity(s);
     if (!isTask(s) && !(at > now - DAY)) continue;
     const state = classify(s), parked = parkState(parks[s.id], { state, at, now }), red = !parked && !!unread(s);
-    const group = parked ? 'idle' : ['run', 'wait', 'error'].includes(state) ? 'run' : red || (state !== 'dorm' && at > now - doneWindowMs) ? 'done' : 'idle';
+    const group = parked ? 'idle' : ['run', 'bg', 'wait', 'error'].includes(state) ? 'run' : red || (state !== 'dorm' && at > now - doneWindowMs) ? 'done' : 'idle';
     rows.push({ s, at, state, red, group, parked });
   }
   rows.sort((a, b) => b.at - a.at);
@@ -103,7 +103,27 @@ function buildSections(list, { leadOf, getSession, ...opts } = {}) {
   return out;
 }
 
-function createAssistantPage({ document, window, ipcRenderer, openSessionById = async () => {}, getSession = () => null, getActiveSessionId = () => null, listSessions = () => [], closeOtherPanels = () => {}, showMessage, onOpenChange = () => {} }) {
+const TIMERS = [['enabled', '每日计划·总结', '08:00 今日计划和今日一档、21:00 今日总结'], ['memoDigest', '晚间备忘清单', '每晚 21:00 把待办备忘推一次'], ['checkpoint', '每日交接记录', '每天一次让前台复盘并写交接']];
+function renderTodayHtml({ today, memos, personalTimers = true, autoOn = false }) {
+  if (!today && !memos) return '<div class="ap-ph"><b>今日</b></div><p class="ap-none">读取中…</p>';
+  const p = today?.plan, cfg = today?.config || {};
+  const plan = p ? `<p class="ap-plan-text">${esc(p.text)}</p>${(p.items || []).slice(0, 5).map(i => `<label class="ap-plan-item${i.done ? ' done' : ''}"><input type="checkbox" data-plan-item="${esc(i.id)}"${i.done ? ' checked' : ''}><time>${esc(i.time || '')}</time><span>${esc(i.title)}</span></label>`).join('')}`
+    : personalTimers
+      ? `<p class="ap-none">${esc(cfg.morning || '08:00')} 生成今日计划；定时停着时，对前台说「排一下今天」也行。</p>`
+      : '<p class="ap-none">对前台说「排一下今天」即可生成今日计划。</p>';
+  const open = memos?.open || [];
+  const memo = open.length ? open.slice(0, 5).map(m => `<div class="ap-memo"><button type="button" class="ap-memo-ck" data-ap="memo-done" data-memo="${esc(m.id)}" aria-label="办完了：${esc(m.title)}"></button><span>${m.no ? `<em>${m.no}</em>` : ''}${esc(m.title)}</span>${m.dueLabel ? `<time>${esc(m.dueLabel)}</time>` : ''}</div>`).join('') + (open.length > 5 ? `<p class="ap-more">还有 ${open.length - 5} 条，问前台「备忘」看全部</p>` : '')
+    : '<p class="ap-none">备忘是空的。对前台说「记一下……」就记在这里。</p>';
+  const timers = personalTimers && today?.config ? TIMERS.map(([k, label, tip]) => `<button type="button" class="ap-switch" data-ap="timer" data-key="${k}" aria-pressed="${!!cfg[k]}" title="${esc(tip)}；点一下${cfg[k] ? '停掉' : '打开'}"><span>${esc(label)}</span><i></i></button>`).join('') : '';
+  const timerSec = personalTimers
+    ? `<div class="ap-today-sec ap-timers">${timers}<button type="button" class="ap-switch" data-ap="auto-view" aria-pressed="${autoOn}" title="定时生成的回合平时在前台会话里收起；打开后中间只看这些回合"><span>看定时回合</span><i></i></button></div>`
+    : '<div class="ap-today-sec"><p class="ap-none">到点提醒照常生效；自定义定时任务请在左侧「定时」页管理。</p></div>';
+  return `<div class="ap-ph"><b>今日计划</b><span>${p?.confirmedAt ? '已确认' : ''}</span></div><div class="ap-today-sec">${plan}</div>
+    <div class="ap-ph"><b>备忘</b><span>${open.length} 条待办</span></div><div class="ap-today-sec">${memo}</div>
+    <div class="ap-ph"><b>定时</b><span>到点提醒照常</span></div>${timerSec}`;
+}
+
+function createAssistantPage({ document, window, ipcRenderer, openSessionById = async () => {}, getSession = () => null, getActiveSessionId = () => null, listSessions = () => [], closeOtherPanels = () => {}, showMessage, onOpenChange = () => {}, personalTimers: optPersonalTimers } = {}) {
   let page = null, frontSid = null, tab = 'quota', idleOpen = false, stageWatch = null, placeQueued = false, ticker = null, paintQueued = false;
   let navPage = 0, lastFoldKeys = [], today = null, memos = null, opening = null, embedding = 0;
   // 拍板项收起记录（Hub 里一份，手机也读写同一份）：建页时取一次，之后跟着 assistant:parks 推送更新。
@@ -230,6 +250,7 @@ function createAssistantPage({ document, window, ipcRenderer, openSessionById = 
     if (!s) return ['off', '还没启动，说第一句就开工'];
     const st = classify(s);
     if (st === 'run') return ['run', '处理中'];
+    if (st === 'bg') return ['run', '等后台任务，跑完自动接着干'];
     if (st === 'wait') return ['wait', '等你回复'];
     if (st === 'error') return ['bad', '运行异常，点「后台」看终端'];
     if (st === 'dorm') return ['off', '休眠，说一句就唤醒'];
@@ -337,7 +358,7 @@ function createAssistantPage({ document, window, ipcRenderer, openSessionById = 
     const front = frontSid ? getSession(frontSid) : null, [fp, fid] = front ? profileOf(front) : [];
     const now = Date.now(), q = quota();
     const PROV = [['claude', 'Claude'], ['codex', 'Codex'], ['antigravity', 'Gemini']];
-    const sections = PROV.map(([id, name]) => ({ id, name, rows: all.filter(r => r.provider === id && !(r.riskShown ?? r.risky) && !r.panelHidden) })).filter(g => g.rows.length);
+    const sections = PROV.map(([id, name]) => ({ id, name, rows: all.filter(r => r.provider === id && !(r.riskShown ?? r.risky) && !r.panelHidden && !r.relogin) })).filter(g => g.rows.length);
     if (!sections.length) return '<div class="ap-ph"><b>账号额度</b></div><p class="ap-none">还没读到额度。额度随使用更新（会话记录读取），另有 30 分钟一次兜底。</p>';
     const usable = rows => rows.filter(r => r.eff !== null && r.eff !== undefined ? r.eff >= 15 : [r.remain5h, r.remain7d].filter(v => v != null).every(v => v >= 15) && (r.remain5h != null || r.remain7d != null)).length;
     const when = at => Number.isFinite(at) && at > now ? (sameDay(at, now) ? clock(at) : shortTime(at, now) + ' ' + clock(at)) + ' 重置' : '';
@@ -366,7 +387,7 @@ function createAssistantPage({ document, window, ipcRenderer, openSessionById = 
     // 状态分组与左栏同一口径（groupSessions）：在跑 / 刚完成 / 空闲。
     const grouped = groupSessions(tasks, { now, classify, unread, activity }), groupOf = new Map(Object.entries(grouped).flatMap(([g, rows]) => rows.map(r => [r.s.id, r])));
     const tick = s => { const r = groupOf.get(s.id) || { group: 'idle', state: classify(s), red: unread(s) }, scene = sceneOf(s), cls = r.group;
-      const label = r.state === 'wait' ? '等你' : r.state === 'error' ? '异常' : r.group === 'run' ? '在跑' : r.group === 'done' ? '刚完成' : r.state === 'dorm' ? '休眠' : '空闲';
+      const label = r.state === 'wait' ? '等你' : r.state === 'error' ? '异常' : r.state === 'bg' ? '等后台' : r.group === 'run' ? '在跑' : r.group === 'done' ? '刚完成' : r.state === 'dorm' ? '休眠' : '空闲';
       return `<button type="button" class="ap-tk ${cls}${active === s.id ? ' on' : ''}" data-sid="${esc(s.id)}" aria-current="${active === s.id}"><span class="ap-tk-d"><i></i>${r.red ? '<em class="ap-rd"></em>' : ''}</span><span class="ap-tk-lb" title="${esc(titleOf(s))}"><b>${esc(titleOf(s))}</b><small>${esc([shortTime(Number(s.createdAt) || activity(s), now), label, scene?.tag].filter(Boolean).join(' · '))}</small></span></button>`; };
     const front = frontSid ? `<button type="button" class="ap-tk front${active === frontSid ? ' on' : ''}" data-sid="${esc(frontSid)}" aria-current="${active === frontSid}"><span class="ap-tk-d"><i></i></span><span class="ap-tk-lb"><b>前台</b><small>点任一会话中间切过去</small></span></button>` : '';
     const body = tasks.length ? tasks.slice(navPage * per, navPage * per + per).map(tick).join('') : '<p class="ap-none">前台还没派出会话。对它说一件要动手的事，它会自己写好提示词、选好场景新开会话，会话按时间排在这里。</p>';
@@ -377,21 +398,8 @@ function createAssistantPage({ document, window, ipcRenderer, openSessionById = 
     today = w; memos = m && Array.isArray(m.open) ? m : null;
     if (page && !page.hidden) { paintRight(); paintSide(); }
   }
-  const TIMERS = [['enabled', '每日计划·总结', '08:00 今日计划和今日一档、21:00 今日总结'], ['memoDigest', '晚间备忘清单', '每晚 21:00 把待办备忘推一次'], ['checkpoint', '每日交接记录', '每天一次让前台复盘并写交接']];
-  function paintToday() {
-    if (!today && !memos) return '<div class="ap-ph"><b>今日</b></div><p class="ap-none">读取中…</p>';
-    const p = today?.plan, cfg = today?.config || {};
-    const plan = p ? `<p class="ap-plan-text">${esc(p.text)}</p>${(p.items || []).slice(0, 5).map(i => `<label class="ap-plan-item${i.done ? ' done' : ''}"><input type="checkbox" data-plan-item="${esc(i.id)}"${i.done ? ' checked' : ''}><time>${esc(i.time || '')}</time><span>${esc(i.title)}</span></label>`).join('')}`
-      : `<p class="ap-none">${esc(cfg.morning || '08:00')} 生成今日计划；定时停着时，对前台说「排一下今天」也行。</p>`;
-    const open = memos?.open || [];
-    const memo = open.length ? open.slice(0, 5).map(m => `<div class="ap-memo"><button type="button" class="ap-memo-ck" data-ap="memo-done" data-memo="${esc(m.id)}" aria-label="办完了：${esc(m.title)}"></button><span>${m.no ? `<em>${m.no}</em>` : ''}${esc(m.title)}</span>${m.dueLabel ? `<time>${esc(m.dueLabel)}</time>` : ''}</div>`).join('') + (open.length > 5 ? `<p class="ap-more">还有 ${open.length - 5} 条，问前台「备忘」看全部</p>` : '')
-      : '<p class="ap-none">备忘是空的。对前台说「记一下……」就记在这里。</p>';
-    const timers = today?.config ? TIMERS.map(([k, label, tip]) => `<button type="button" class="ap-switch" data-ap="timer" data-key="${k}" aria-pressed="${!!cfg[k]}" title="${esc(tip)}；点一下${cfg[k] ? '停掉' : '打开'}"><span>${esc(label)}</span><i></i></button>`).join('') : '';
-    const autoOn = document.body.classList.contains('assistant-auto-view');
-    return `<div class="ap-ph"><b>今日计划</b><span>${p?.confirmedAt ? '已确认' : ''}</span></div><div class="ap-today-sec">${plan}</div>
-      <div class="ap-ph"><b>备忘</b><span>${open.length} 条待办</span></div><div class="ap-today-sec">${memo}</div>
-      <div class="ap-ph"><b>定时</b><span>到点提醒照常</span></div><div class="ap-today-sec ap-timers">${timers}<button type="button" class="ap-switch" data-ap="auto-view" aria-pressed="${autoOn}" title="定时生成的回合平时在前台会话里收起；打开后中间只看这些回合"><span>看定时回合</span><i></i></button></div>`;
-  }
+  const personalTimers = optPersonalTimers !== undefined ? !!optPersonalTimers : (() => { try { return require('../core/distribution').personalModules; } catch { return true; } })();
+  const paintToday = () => renderTodayHtml({ today, memos, personalTimers, autoOn: document.body.classList.contains('assistant-auto-view') });
   function paintRight() {
     if (!page) return;
     for (const b of page.querySelectorAll('[data-ap-tab]')) b.setAttribute('aria-selected', String(b.dataset.apTab === tab));
@@ -421,6 +429,7 @@ function createAssistantPage({ document, window, ipcRenderer, openSessionById = 
     if (/^nav-(prev|next)$/.test(name)) { navPage = Math.max(0, navPage + (name.endsWith('next') ? 1 : -1)); paintRight(); return; }
     if (name === 'memo-done') { button.disabled = true; try { await call('assistant:memo-action', { ref: button.dataset.memo, action: 'done' }); } finally { await loadToday(); } return; }
     if (name === 'timer') {
+      if (!personalTimers) return;
       const key = button.dataset.key, cfg = today?.config || {};
       try { const r = await call('assistant:workbench-action', { action: 'configure', config: { [key]: !cfg[key] } }); if (r?.config) today = { ...(today || {}), config: r.config }; }
       catch (error) { showMessage?.('定时开关没改成：' + error.message); }
@@ -482,4 +491,4 @@ function createAssistantPage({ document, window, ipcRenderer, openSessionById = 
   });
   return { open, close, isOpen: () => !!page && !page.hidden, showFront, openSession, frontSessionId: () => frontSid };
 }
-module.exports = { createAssistantPage, groupSessions, buildSections, groupKeyOf, isRetired, sceneOf };
+module.exports = { createAssistantPage, groupSessions, buildSections, groupKeyOf, isRetired, sceneOf, renderTodayHtml };

@@ -44,6 +44,20 @@ function createResumeSessionHandler(deps) {
     resumeOpts.codexMcpEntries = [...(resumeOpts.codexMcpEntries || []), entry];
   }
 
+  // 2026-12-05 断电事故：会话记录被写成全零时 strict 读取会报 SESSION_FILE_CORRUPT。
+  // 渲染层传来的 state.json 副本若带原生身份，就用它续上原对话（下一次保存会覆盖坏文件）；
+  // 副本里也没有原生身份时照旧报错，不悄悄开成空会话。
+  function loadSavedOrSnapshot(hubId, snapshot) {
+    try { return require('../../core/session-store').loadSessionFile(hubId,{strict:true}); }
+    catch (error) {
+      const s = snapshot || {};
+      const hasNativeIdentity = !!(s.ccSessionId || s.codexSid || s.geminiChatId || s.acpSid || s.kimiSid);
+      if (error?.code !== 'SESSION_FILE_CORRUPT' || !hasNativeIdentity) throw error;
+      logger.warn?.('[resume-session] 会话记录损坏，改用 state.json 副本续上', hubId);
+      return null;
+    }
+  }
+
   return async function resumeSession(meta, runtimeOptions = {}) {
     if (!meta || !meta.hubId) return null;
     // 只消费本次调用提供的覆盖，磁盘里的历史选型标记不代表新的操作意图。
@@ -53,16 +67,19 @@ function createResumeSessionHandler(deps) {
     // Login may wait on an official CLI/browser. Do this before taking the
     // writer reservation, so the dormant card remains editable during login.
     if (ensureLaunchAuth && !runtimeOptions.skipLaunchAuth) {
-      const authMeta=require('../../core/session-store').loadSessionFile(reservedId,{strict:true}) || meta;
+      const authMeta=loadSavedOrSnapshot(reservedId, meta) || meta;
       Object.assign(authMeta, launchOverrides || {});
       await ensureLaunchAuth(authMeta.kind || 'claude',{...authMeta,model:sessionModelId(authMeta)});
     }
+    // 打开、唤醒前先把进程出生时间查询（占用核对要用）异步热起来：它空闲 10 分钟会退出，冷的那一次在忙机器上
+    // 要 4 秒以上；在这里等不卡主进程，后面同步核对就是热的（2026-12-03 m7）。热着时立即返回。
+    try { await require('../../core/process-birth-helper').warmAsync(); } catch {}
     const reservation=sessionManager.reserveSessionOpen?.(reservedId);
     let unmarkBackground = null, resumed = null;
     try {
     // This window may have been idle since before another Hub's last turn.
     // Resume the persisted authoritative identity, never its boot-time copy.
-    const saved = require('../../core/session-store').loadSessionFile(meta.hubId,{strict:true});
+    const saved = loadSavedOrSnapshot(meta.hubId, meta);
     if (saved) meta = {...meta, ...saved, hubId:meta.hubId};
     // 显式的启动覆盖（助理切换模型/深度）在磁盘记录之后生效，否则会被旧记录里的型号盖回去。
     if (launchOverrides) {
@@ -71,6 +88,24 @@ function createResumeSessionHandler(deps) {
       if (model && /^codeagent(?:-resume)?$/.test(meta.kind) && !AUTOMATIC_CODEAGENT_PURPOSES.has(meta.purpose)) codeagentModelPick = rest.codeagentModelPick !== false;
     }
     delete meta.launchOverrides;
+    { const seat = require('../../core/seat-structured');
+      const upgrade = seat.seatStructuredUpgrade(meta, { structuredEnabled: seat.claudeStructuredEnabled });
+      if (upgrade) { meta = { ...meta, ...upgrade }; logger.log?.('[resume-session] seat → structured', meta.hubId, meta.purpose); }
+      const account = seat.seatAccountUpgrade(meta, { switchReady: seat.claudeAccountSwitchReady });
+      if (account) { meta = { ...meta, ...account }; logger.log?.('[resume-session] seat → account-switchable', meta.hubId, meta.purpose); } }
+    // A preallocated native id has no history yet. Apply this after reloading
+    // disk metadata so an older saved id cannot turn a fresh handoff into a
+    // resume/picker, and keep raw launch environment/argv transient.
+    const freshChannel = runtimeOptions.channelSwap === true && launchOverrides?.channelNewThread === true;
+    if (freshChannel) meta = { ...meta, kind: String(meta.kind || 'claude').replace(/-resume$/, ''),
+      codexSid: null, ccSessionId: null, geminiChatId: null, acpSid: null,
+      transcriptPath: null, codexTranscriptPath: null, nativeRuntime: null,
+      lastRunStartedAt: null, lastCompletedAt: null };
+    else if (runtimeOptions.channelSwap === true && typeof launchOverrides?.channelResumeId === 'string' && launchOverrides.channelResumeId) {
+      const base=String(meta.kind || '').replace(/-resume$/, '');
+      const key=isCodexBaseKind(base) ? 'codexSid' : base==='gemini' ? 'geminiChatId' : isClaudeFamily(base) ? 'ccSessionId' : null;
+      if (key) meta[key]=launchOverrides.channelResumeId;
+    }
     // Account switch (2026-10-28): reopen the same conversation in a new Claude
     // process under a new native session id (--resume <old> --fork-session), so
     // the old id never appears under the new account.
@@ -208,6 +243,13 @@ function createResumeSessionHandler(deps) {
         if (discovered) resumeTranscriptPath = discovered;
       } catch {}
     }
+    // 断电后对话记录末尾可能是一段全零，原生 CLI 续写会把下一条记录接在零后面而读坏（2026-12-05 事故）。
+    // 放在路径解析之后，修的就是真正交给 CLI 的那份；开机后被写过的文件不动（见 trimTrailingNulSync）。
+    { const { trimTrailingNulSync } = require('../../core/durable-write');
+      for (const p of [resumeTranscriptPath].filter(x => typeof x === 'string' && x)) {
+        const cut = trimTrailingNulSync(p);
+        if (cut) logger.warn?.('[resume-session] 对话记录末尾断电留下的空字节已截掉', meta.hubId, cut, p);
+      } }
     // 一轮都没跑过的 Codex 会话（原生时代建的，或 PTY 下开了没聊），改走 PTY 恢复时
     // 没有任何可恢复的历史：要么没有 thread id，要么 App Server 只建了 thread、rollout
     // 从未落盘。此时 `codex resume` 只会停在「Resume a previous session」选择框，还会
@@ -217,7 +259,8 @@ function createResumeSessionHandler(deps) {
     // 用户主动选的「Codex Resume」（kind=codex-resume）本来就要选择框，不受影响。
     const nativeSnapshot = meta.nativeRuntime;
     const codexNeverRan = isCodexRuntime && !isDeepSeek && (meta.kind || 'codex') === 'codex'
-      && require('../../core/agent-runtime-mode').usesPtyAgentRuntime('codex')
+      && (meta.channelPrimary ? (meta.channelRuntime || (meta.channel === 'pty' && meta.channelManual ? 'pty' : 'structured')) === 'pty'
+        : require('../../core/agent-runtime-mode').usesPtyAgentRuntime('codex'))
       && (!nativeSnapshot || (!nativeSnapshot.turnId && !nativeSnapshot.submission && !nativeSnapshot.startedAt
         && !(nativeSnapshot.endedTurns || []).length))
       && !meta.lastRunStartedAt && !meta.lastCompletedAt && !meta.transcriptPath
@@ -247,7 +290,8 @@ function createResumeSessionHandler(deps) {
     const antigravityNeverRan = isGemini && meta.kind === 'gemini'
       && meta.geminiProjectHash === 'antigravity' && !meta.geminiChatId
       && !meta.transcriptPath && !meta.lastRunStartedAt && !meta.lastCompletedAt;
-    const freshUnboundAgentLeague = unstartedCodex || codexNeverRan || antigravityNeverRan || (isAgentLeague || isFileFlowMember) && (
+    const channelFreshThread = launchOverrides?.channelFreshThread === true;
+    const freshUnboundAgentLeague = freshChannel || channelFreshThread || unstartedCodex || codexNeverRan || antigravityNeverRan || (isAgentLeague || isFileFlowMember) && (
       codexMissingSid
       || (isClaudeCliResumable && !meta.ccSessionId)
       || (isGemini && !meta.geminiChatId)
@@ -357,6 +401,7 @@ function createResumeSessionHandler(deps) {
       ...(isGemini ? {antigravityProfile:meta.antigravityProfile || null,
         antigravityProfileLabel:meta.antigravityProfileLabel || null,
         antigravityProfileHome:meta.antigravityProfileHome || null} : {}),
+      ...(isGemini && meta.agyAccountSwitchedFrom ? {agyAccountSwitchedFrom:meta.agyAccountSwitchedFrom} : {}),
       ...(isGemini && meta.geminiProjectHash ? { geminiProjectHash: meta.geminiProjectHash } : {}),
       geminiProjectRoot: isGemini ? (meta.geminiProjectRoot || null) : null,
       ...(isKimi ? {
@@ -392,6 +437,25 @@ function createResumeSessionHandler(deps) {
       ...(typeof meta.scene === 'string' && meta.scene ? { scene: meta.scene } : {}),
       ...(meta.researchSessionId ? { researchSessionId: meta.researchSessionId } : {}),
       ...(meta.hiddenFromSidebar ? { hiddenFromSidebar: true } : {}),
+      ...(['structured', 'pty'].includes(meta.channelPrimary) ? { channelPrimary: meta.channelPrimary } : {}),
+      ...(meta.aiTerminalOnly ? { aiTerminalOnly: true } : {}),
+      // Antigravity 卡片选的权限档（W-E）：恢复时带回，终端启动参数与结构化会话都按它，不静默升成全自动。
+      ...(typeof meta.agyPermissionMode === 'string' && meta.agyPermissionMode ? { agyPermissionMode: meta.agyPermissionMode } : {}),
+      ...(['structured', 'pty'].includes(meta.channelRuntime) ? { channelRuntime: meta.channelRuntime } : {}),
+      // 交接专用（m9）：只随本次交接的启动覆盖传入，不落盘。
+      ...(meta.sameIdFallback !== undefined ? { sameIdFallback: meta.sameIdFallback } : {}),
+      ...(meta.channelHandoffId ? { channelHandoffId: meta.channelHandoffId } : {}),
+      ...(runtimeOptions.channelSwap === true ? {
+        channelLaunchEnv: launchOverrides?.channelLaunchEnv,
+        channelPtyArgs: launchOverrides?.channelPtyArgs,
+        channelPtyCommand: launchOverrides?.channelPtyCommand,
+        channelSqliteHome: launchOverrides?.channelSqliteHome,
+        channelNewThread: freshChannel,
+      } : {}),
+      ...(meta.channelPrimary ? { channel: meta.channel || null, channelManual: meta.channelManual === true,
+        ...(Number.isSafeInteger(meta.channelFence) ? { channelFence: meta.channelFence } : {}),
+        ...(Number.isSafeInteger(meta.channelEpoch) ? { channelEpoch: meta.channelEpoch } : {}),
+        ...(meta.channelHandoff ? { channelHandoff: meta.channelHandoff } : {}) } : {}),
       ...resumeOpts,
     });
     registerSessionForTap(createdSession);
@@ -400,9 +464,13 @@ function createResumeSessionHandler(deps) {
     // authoritative SessionManager copy so that freshly repaired SID/path/root
     // metadata is not overwritten by the stale createSession return value.
     const session = sessionManager.getSession(createdSession.id) || createdSession;
-    sendToRenderer('session-created', { session });
+    // 改发 session-updated 合并字段，另发 channel-session-swapped 供界面刷新运行方式（修订 4 第 1 条）。
+    if (runtimeOptions.channelSwap === true) {
+      sendToRenderer('session-updated', { session });
+      sendToRenderer('channel-session-swapped', { session });
+    } else sendToRenderer('session-created', { session });
 
-    const needsLevel3 = !freshUnboundAgentLeague && (
+    const needsLevel3 = runtimeOptions.channelSwap !== true && !freshUnboundAgentLeague && (
       (isCodexRuntime && !effectiveCodexSid) ||
       (isGemini && !meta.geminiChatId)
     );
@@ -455,7 +523,17 @@ function registerResumeSessionIpc(ipcMain, deps) {
   const resumeSession = typeof deps.resumeSession === 'function'
     ? deps.resumeSession
     : createResumeSessionHandler(deps);
-  ipcMain.handle('resume-session', (_event, meta) => resumeSession(meta));
+  ipcMain.handle('resume-session', (_event, meta) => {
+    // 打点关着时与原来完全相同（同步返回，不包 async）；HUB_LATENCY_TRACE=1 才走计时包装。
+    const LT = require('../../core/latency-trace');
+    if (!LT.enabled) return resumeSession(meta);
+    return (async () => {
+      const t0 = Date.now(); LT.trace('ipc-resume-session', { sid: meta?.hubId || meta?.id, kind: meta?.kind });
+    const out = await resumeSession(meta);
+    LT.trace('ipc-resume-session-done', { sid: out?.id, ms: Date.now() - t0, backend: out?.runtimeBackend || null });
+    return out;
+    })();
+  });
   return { resumeSession };
 }
 

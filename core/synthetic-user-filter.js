@@ -85,8 +85,8 @@ function extractGroupChatUserInput(text) {
 // 2026-10-13 起放在用户正文前面（见 core/hub-memory-service.js），更早的消息放在后面；
 // 用户反馈它们出现在卡片里把每条发送都撑成长消息。卡片只显示用户自己的话，
 // 这些块随回合带出去（hubAttached），由卡片上的「发送内容」面板展示。
-const HUB_ENVELOPE = /<ai-hub-(rules|workspace-rules|dream-index)\b([^>]*)>([\s\S]*?)<\/ai-hub-\1>/g;
-const HUB_ENVELOPE_LABELS = { 'rules': 'Hub 规则', 'workspace-rules': '共享工作区规则', 'dream-index': '项目记忆索引' };
+const HUB_ENVELOPE = /<ai-hub-(rules|workspace-rules|dream-index|shell)\b([^>]*)>([\s\S]*?)<\/ai-hub-\1>/g;
+const HUB_ENVELOPE_LABELS = { 'rules': 'Hub 规则', 'workspace-rules': '共享工作区规则', 'dream-index': '项目记忆索引', 'shell': '附带的终端命令结果（! 命令）' };
 function splitHubEnvelopes(text) {
   const original = String(text == null ? '' : text);
   if (!original.includes('<ai-hub-')) return { text: original, attached: [], blocks: [] };
@@ -143,6 +143,8 @@ const INJECTED_BLOCKS = [
   /<ai-hub-rules\b[^>]*>[\s\S]*?<\/ai-hub-rules>/gi,
   // Hub 附加的梦境索引：搜索和造梦素材都不收，否则下一轮造梦会读回自己的索引。
   /<ai-hub-dream-index\b[^>]*>[\s\S]*?<\/ai-hub-dream-index>/gi,
+  // 输入框 `!命令` 的结果（core/bang-shell.js）：随下一条消息给模型，卡片与搜索只留用户原话。
+  /<ai-hub-shell\b[^>]*>[\s\S]*?<\/ai-hub-shell>/gi,
 ];
 
 function stripInjectedBlocks(text) {

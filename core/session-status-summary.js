@@ -26,9 +26,14 @@ function sessionModelLabel(session) {
   return String(model.id || model.displayName || '').trim();
 }
 
+// Antigravity 结构化且引擎报了思考档配置项：按引擎实时档位走（P0-1），否则仍按型号后缀的静态表。
+function agyLiveThought(session) {
+  return session?.runtimeBackend === 'agy-acp' && !!require('./acp-model-catalog').acpThoughtOption(session);
+}
+
 function sessionEffortLabel(session) {
   const kind = baseKind(session);
-  if (session?.runtimeBackend === 'acp' || session?.agentRuntime === 'pty' && kind === 'deepseek-acp') {
+  if (agyLiveThought(session) || session?.runtimeBackend === 'acp' || session?.agentRuntime === 'pty' && kind === 'deepseek-acp') {
     const { acpThoughtOption, acpThoughtChoices } = require('./acp-model-catalog');
     const current = acpThoughtOption(session)?.currentValue;
     return acpThoughtChoices(session).find(o => o.value === current)?.name || current || '';
@@ -130,16 +135,26 @@ function composerContextRing(session) {
   const level = percent > COMPOSER_CTX_DANGER_AT
     ? 'danger'
     : (percent >= COMPOSER_CTX_WARN_AT ? 'warn' : 'ok');
-  const parts = [`上下文已用 ${percent}%`];
-  const used = Number(session && session.contextUsed);
-  if (Number.isFinite(used) && used > 0) parts.push(`约 ${used.toLocaleString()} tokens`);
+  // 悬停：已用 X 万 / 共 Y 万 token（分子分母都取引擎 /context 的结果，见 core/context-meter.js）
+  const meter = require('./context-meter').sessionContext(session);
+  const parts = [`上下文已用 ${percent}%` + (meter && meter.title ? `：${meter.title}` : '')];
+  if (session?.runtimeBackend === 'claude-stream-json') parts.push('与 Claude /context 同口径');
+  // 运行时实际窗口和 Hub 启动请求的窗口分开写（两者不一致时能看出模型降了档；契约见 tests/unit-workspace-new-session-tuning.test.js）
   const effective = Number(session && session.contextEffectiveMax);
-  if (Number.isFinite(effective) && effective > 0) {
-    parts.push(`运行时有效窗口 ${effective.toLocaleString()} tokens`);
-  }
+  if (Number.isFinite(effective) && effective > 0) parts.push(`运行时有效窗口 ${effective.toLocaleString()} tokens`);
   const requested = Number(session && session.contextMax);
-  if (Number.isFinite(requested) && requested > 0) {
-    parts.push(`Hub 启动请求 ${requested.toLocaleString()} tokens`);
+  if (Number.isFinite(requested) && requested > 0) parts.push(`Hub 启动请求 ${requested.toLocaleString()} tokens`);
+  // Antigravity /compact 成功后、新的 usage_update 到来前（nativeRuntime.contextUsagePending，Track 2A 置位）：
+  // 手上的数是压缩前的旧高水位，不能再当当前占用念、也不该亮红（P1-7）。
+  if (session?.nativeRuntime?.contextUsagePending === true) {
+    return {
+      visible: true,
+      percent,
+      level: 'ok',
+      stale: true,
+      title: `已压缩 · 待刷新：${percent}% 是压缩前的占用，下一轮回复后更新为实际值`,
+      ariaLabel: '上下文已压缩，占用待刷新',
+    };
   }
   return {
     visible: true,
@@ -178,7 +193,7 @@ function composerThinkingChip(session, options = {}) {
   const kind = baseKind(session);
   const label = sessionEffortLabel(session);
   const hidden = { visible: false, label: '', interactive: false, options: [] };
-  if (session?.runtimeBackend === 'acp' || session?.agentRuntime === 'pty' && kind === 'deepseek-acp') {
+  if (agyLiveThought(session) || session?.runtimeBackend === 'acp' || session?.agentRuntime === 'pty' && kind === 'deepseek-acp') {
     const choices = require('./acp-model-catalog').acpThoughtChoices(session);
     return choices.length ? { visible: true, label: label || '模型默认', interactive: true, options: choices.map(o => o.value) } : hidden;
   }
@@ -297,7 +312,20 @@ function composerRunStartedAt(session, truth) {
  *   所以 composer 额外接受一份**当前画面**的检测结果作为补充证据。
  * @returns {{ state, text, detail, quickReplies, action, canStop, runtime }}
  */
+// Antigravity 终端启动期间（第二轮 B）：状态行改说「在做哪一步 · 已 N 秒」；进程已丢、休眠或已出错时不盖住原因与「重连」。
 function buildComposerStatusModel(session, options = {}) {
+  const model = buildComposerStatusModelInner(session, options);
+  const progress = session && session.launchProgress;
+  if (!progress || session._processLost || session.status === 'dormant' || model.state === COMPOSER_STATUS_DEAD) return model;
+  if (session.agentRuntime !== 'pty' || session.runtimeBackend) return model;
+  // agy 已在工作、或在等人回答（含登录页 / 信任提示这类 liveQuestion）：真实状态优先，启动进度不盖住它。
+  const live = options.runtime && options.runtime.state;
+  if (live === RUNTIME_RUNNING || live === 'waiting' || session.status === 'running' || model.state === COMPOSER_STATUS_WAITING) return model;
+  const text = require('./agy-pty-launch').launchStatusText(progress, Number(options.now) || Date.now());
+  return text ? { ...model, text } : model;
+}
+
+function buildComposerStatusModelInner(session, options = {}) {
   const native = require('./codex-native-runtime.js').isNativeSession(session);
   const now = Number(options.now) || Date.now();
   const runtime = options.runtime;
@@ -382,6 +410,17 @@ function buildComposerStatusModel(session, options = {}) {
   const state = (native || livePtyFailure) && truth.state === 'failed' && !disconnected
     ? COMPOSER_STATUS_READY : composerStateFor(runtime.state, { needsRespond, disconnected });
   const provider = runtime.provider || 'AI';
+  // 方案 A：前台已答完、后台工作还在跑（跑完会自己续跑）——输入框说清楚在等什么、等了多久，
+  // 不说「正在工作」也不说「已就绪」。能不能发送、能不能停沿用原状态，只换说法。
+  const activity = require('./session-activity');
+  const bgWork = !needsRespond && !disconnected && truth.cancellation?.status !== 'pending'
+    && [COMPOSER_STATUS_WORKING, COMPOSER_STATUS_READY].includes(state) ? activity.backgroundOf(session, truth) : null;
+  if (bgWork) {
+    const waited = bgWork.since > 0 && now >= bgWork.since ? formatRuntimeSeconds(now - bgWork.since) : '';
+    return { state, text: `${provider} 等后台任务 · ${bgWork.label}${waited ? ' · 已等 ' + waited : ''}`,
+      detail: '跑完会自动接着干；现在发消息也可以，会接在它后面', quickReplies: [], action: null,
+      canStop: state === COMPOSER_STATUS_WORKING, runtime, background: bgWork };
+  }
 
   if (state === COMPOSER_STATUS_WORKING) {
     if (truth.cancellation?.status === 'pending') return {
@@ -399,7 +438,7 @@ function buildComposerStatusModel(session, options = {}) {
     return {
       state,
       text: apiRetry ? `${apiRetry}${elapsed || waited ? ' · 已等 '+(elapsed || waited) : ''}`
-        : truth.state === 'starting' && ['codex-app-server','claude-stream-json'].includes(session?.runtimeBackend)
+        : truth.state === 'starting' && ['codex-app-server','claude-stream-json','agy-acp','acp'].includes(session?.runtimeBackend)
         ? `${provider} ${['accepted','confirmed'].includes(session.nativeRuntime?.submission?.status || session.nativeRuntime?.submission?.sendStatus) ? '已收到 · 等待输出' : '正在提交'}${elapsed ? ' · '+elapsed : ''}`
         // 前台已答完、后台任务还在跑：说清楚是在等后台，不是模型还在输出。
         : runtime.source === 'claude-background-tasks' ? `${provider} 后台任务进行中${elapsed ? ' · ' + elapsed : ''}`
@@ -436,10 +475,22 @@ function buildComposerStatusModel(session, options = {}) {
       state, text: truth.connection === 'disconnected' ? '连接已断开' : '等待连接响应',
       detail:'',quickReplies:[],canStop:false,runtime,action:null,
     };
+    const lostReason = session && session._processLost && session._processLost.reason;
+    // Antigravity 冷启动（取预热进程 → 建会话 → 同步模型）要 4–35 秒，这段时间连接是 connecting：
+    // 它是正常启动，不是故障——不念「状态待核对」，也不给「核对连接」按钮诱导用户去点（P1-1）。
+    if (session?.runtimeBackend === 'agy-acp' && truth.connection === 'connecting' && !lostReason
+        && runtime.state !== RUNTIME_DORMANT && session.status !== 'dormant') return {
+      state: COMPOSER_STATUS_WORKING, text: '正在启动 Antigravity…', detail: '', quickReplies: [], action: null, canStop: false, runtime,
+    };
     if (native && runtime.state !== RUNTIME_DORMANT) return {
-      state, text: truth.state === 'unknown' ? `${provider} 状态待核对` : `${provider} 连接已断开`,
-      detail: truth.evidence || '', quickReplies: [], canStop: false, runtime,
-      action: ['codex-app-server','acp','claude-stream-json'].includes(session.runtimeBackend) ? { kind:'reconnect', label:'核对连接' } : null,
+      // 进程真的没了时念它的原因，别让笼统的「状态待核对」盖掉（P1-1）。
+      state, text: !lostReason && truth.state === 'unknown' ? `${provider} 状态待核对` : `${provider} 连接已断开`,
+      detail: lostReason || truth.evidence || '', quickReplies: [], canStop: false, runtime,
+      action: ['codex-app-server','acp','agy-acp','claude-stream-json'].includes(session.runtimeBackend) ? { kind:'reconnect', label:'核对连接' } : null,
+    };
+    // 唤醒在路上（用户点开了休眠会话，上方唤醒状态行在写步骤和秒数）：状态行只说「正在唤醒」，
+    if (runtime.state === RUNTIME_DORMANT && session && session._resumePending && !(session._processLost && session._processLost.reason)) return {
+      state: COMPOSER_STATUS_WORKING, text: '正在唤醒', detail: '', quickReplies: [], action: null, canStop: false, runtime,
     };
     const issue = session && session.connectionIssue;
     const lost = session && session._processLost;
@@ -474,9 +525,13 @@ function buildComposerStatusModel(session, options = {}) {
   };
   // 就绪：runtime.meta 在 COMPLETED 下就是 formatCompletionAge 的结果（「2 分钟前」）。
   const age = runtime.state === RUNTIME_COMPLETED ? String(runtime.meta || '').trim() : '';
+  // 方案 A：排了定时唤醒时，输入框说清几点自己继续。
+  const timer = activity.timerOf(session, now);
+  const timerClock = timer && timer.at ? new Date(timer.at).toTimeString().slice(0, 5) : '';
   return {
     state: COMPOSER_STATUS_READY,
-    text: native && truth.state === 'interrupted' ? '上一轮已中断 · 可继续发送'
+    text: timer ? `已就绪 · ${timerClock ? '定时 ' + timerClock + ' 自动继续' : '已排定时任务，到点自动继续'}`
+      : native && truth.state === 'interrupted' ? '上一轮已中断 · 可继续发送'
       : (native || livePtyFailure) && truth.state === 'failed' ? '上一轮执行失败 · 可继续发送'
       : age ? `已就绪 · ${age}完成上一轮` : '已就绪',
     detail: (native || livePtyFailure) && truth.state === 'failed' ? truth.evidence || session.lastError || '' : '',

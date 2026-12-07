@@ -96,7 +96,14 @@ async function resolveHistorySqliteHome(options, persistedHome) {
       await probe.start();
       const response = await probe.request('config/read',{includeLayers:false});
       sqliteHome = response.config?.sqlite_home || options.env.CODEX_SQLITE_HOME || historyHome;
-    } finally { probe.close(); await probe.waitForExit(); }
+    } finally {
+      probe.close();
+      // This config/read-only probe never opens a thread or runs tools. End
+      // its owned child handle now: stdin EOF + delayed taskkill /T can exceed
+      // waitForExit's budget on Windows, falsely failing a successful config read.
+      if (probe.proc?.exitCode === null && probe.proc?.signalCode === null) probe.proc.kill();
+      await probe.waitForExit();
+    }
   }
   sqliteHome = path.resolve(options.cwd,sqliteHome);
   if (options.env.CLAUDE_HUB_DATA_DIR) {

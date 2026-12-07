@@ -3,6 +3,7 @@ const path=require('node:path');
 const fs=require('node:fs');
 const { randomUUID }=require('node:crypto');
 const INNER_PURPOSES=['memory-dream','hub-orchestrator','company-assistant'];
+const isInnerSession=s=>!!s&&INNER_PURPOSES.includes(s.purpose);
 const { AssistantHistory }=require('./history');
 const { AssistantStore }=require('./store');
 const { AssistantBridge }=require('./bridge');
@@ -20,7 +21,6 @@ const dispatch=require('./dispatch');
 // 助理始终是同一个长寿会话（上下文由 CLI 自带压缩），每天在同一会话里写一次交接记录，见 rotation.js。
 const rotation=require('./rotation');
 const EVENT_KINDS=new Set(['claude','codex','deepseek','kimi','gemini']); // 这些后端答完一轮会发完成事件
-const PREWARM_RECENT_MS=3*86400000;
 const CHECKPOINT_PROMPT='【交接记录】这是每天一次的交接记录：你继续担任助理（还是这个会话），这份记录用于上下文压缩后或以后新开会话时接续。先把最近发现的用户稳定偏好或长期约定用 update_memory 记下来（已记过的不重复）。确认 USER.md 里有用户的称呼、工作领域、常在城市和沟通偏好，MEMORY.md 里有常用项目与长期约定，缺的从你已知的全局规则和对话中整理补上，每条一句、具体可用，不写密钥、账号和家人下属的私人细节。然后用不超过 300 字写交接，只写接续需要的内容：1. 还没办完或在等结果的事；2. 用户最近定下的决定和偏好；3. 正在关注的任务及当前状态。不派工、不新建会话，只输出交接正文。';
 const HANDOFF_PROMPT='【换班交接】你即将换班，接班的是同一位助理的新会话，它只能看到你写的交接、成长记忆和 Hub 记录。先把这一班里发现的用户稳定偏好或长期约定用 update_memory 记下来（已记过的不重复）。然后用不超过 300 字写交接，只写对接班有用的内容：1. 还没办完或在等结果的事；2. 用户最近定下的决定和偏好；3. 正在关注的任务及当前状态。不派工、不新建会话，只输出交接正文。';
 const SYSTEM_PREFIXES=['【Hub 告警，不是用户原话】','【Hub 知会，不是用户原话】','【负责人交卷，不是用户原话】','【负责人请用户拍板，不是用户原话】'];
@@ -29,6 +29,7 @@ class AssistantService {
   constructor(deps) {
     this.taskGroups=new (require('./task-groups').TaskGroups)(deps.dataDir,{ttlMs:deps.dispatchGrantTtlMs});
     this.deps=deps; this.sessionViews=new Map(); this.store=new AssistantStore(path.join(deps.dataDir,'assistant'));
+    this.usage=new (require('./usage-signal').UsageSignal)({store:this.store});
     this.history=new AssistantHistory(deps.historyDatabasePath||path.join(deps.dataDir,'cache','session-search-v3.sqlite'));
     this.bridge=new AssistantBridge(request=>this.invokeTool(request)); this.currentRequest=null; this.inputModes=new Map();
     this.endpointFile=path.join(deps.dataDir,'assistant','bridge-endpoint.json');
@@ -37,20 +38,22 @@ class AssistantService {
     this.liveHistory=new (require('./final-readers').AssistantFinalReaders)(deps);
     this.continuity=new (require('./continuity').AssistantContinuity)(path.join(deps.dataDir,'assistant'));
     this.dialog=new (require('./dialog-log').DialogLog)(path.join(deps.dataDir,'assistant'));
+    this.personalTimers=deps.personalTimers!==undefined?!!deps.personalTimers:require('../distribution').personalModules;
     this.reminders=new (require('./reminders').AssistantReminders)({store:this.store,isOwner:()=>this.ownsTimers(),onFire:r=>this.fireReminder(r),onReschedule:r=>{try{this.deps.onReminderChanged?.({action:'set',reminder:r});}catch{}}});
     // 提醒检查不能因数据库已关闭等异常把进程带崩（测试结束、Hub 退出时）。
-    this.memos=new (require('./memos').AssistantMemos)({store:this.store,reminders:this.reminders,isOwner:()=>this.ownsTimers(),onChange:memo=>{try{this.deps.onMemosChanged?.(memo);}catch{}},onDigest:d=>this.watches.addNotice({id:d.id,title:'备忘清单',kind:'memo-digest',label:'晚间备忘',text:d.text})});
-    if(!deps.noReminderTimer)setTimeout(()=>{try{this.reminders.schedule();this.memos.schedule();}catch(e){console.warn('[assistant] reminders',e.message);}},3000).unref?.();
+    this.memos=new (require('./memos').AssistantMemos)({store:this.store,reminders:this.reminders,isOwner:()=>this.ownsTimers(),digestEnabled:this.personalTimers,onChange:memo=>{try{this.deps.onMemosChanged?.(memo);}catch{}},onDigest:d=>this.watches.addNotice({id:d.id,title:'备忘清单',kind:'memo-digest',label:'晚间备忘',text:d.text})});
+    if(!deps.noReminderTimer)setTimeout(()=>{try{this.reminders.schedule();if(this.personalTimers)this.memos.schedule();}catch(e){console.warn('[assistant] reminders',e.message);}},3000).unref?.();
     this.memory=new (require('./memory').AssistantMemory)(path.join(deps.dataDir,'assistant','memory'));
     this.ledger=new (require('./ledger').AssistantLedger)(path.join(deps.dataDir,'assistant','ledger'),{read:(meta,options)=>this.liveHistory.read(meta,options)});
-    this.workbench=new (require('./workbench').AssistantWorkbench)({assistant:this});
-    this.secretary=new (require('./daily-secretary').DailySecretary)({assistant:this});
-    if(!deps.noReminderTimer){require('./timer-owner').claimTimers(this.store);setTimeout(()=>this.secretary.schedule(),4000).unref?.();}
+    this.workbench=new (require('./workbench').AssistantWorkbench)({assistant:this,personalTimers:this.personalTimers});
+    this.secretary=new (require('./daily-secretary').DailySecretary)({assistant:this,enabled:this.personalTimers});
+    if(!deps.noReminderTimer){require('./timer-owner').claimTimers(this.store);if(this.personalTimers)setTimeout(()=>this.secretary.schedule(),4000).unref?.();}
     // 认领表（2026-11-18 订阅直通）：谁的事件送给谁；组队成员的负责人从组队数据现查。
     this.claims=new (require('./claims').Claims)({dir:path.join(deps.dataDir,'assistant'),getTeams:()=>this.deps.getTeams?.()||[],getSession:id=>this.deps.getSession(id)});
     // 关注推送不推「无更新」暗号；前台新开任务时顺手加的关注（auto），负责人改走交卷直送（handoff-feed），不再逐轮推原文。
-    const muteWatch=(watch,record)=>require('../team-silent-reply').isNoUpdateReply(record?.text)||(!!watch.auto&&this.claims.isFrontLead(watch.sessionId));
-    this.watches=new AssistantWatches(this.store,{mute:muteWatch,getSession:id=>this.sessionMetadata(id),getOpenSession:id=>this.deps.getSession(id)?this.sessionMetadata(id):null,readFinal:(meta,options)=>this.liveHistory.read(meta,options),onNotification:notice=>{try{if(notice.kind!=='restart-resume'&&notice.kind!=='auto-resume')this.logDialog({id:'notice:'+notice.id,role:'assistant',lane:'notice',by:notice.title||'提醒',text:notice.text||'',...(notice.progress?{progress:notice.progress}:{}),...(notice.jump?{card:'lead-brief',kind:notice.kind,label:notice.label,jump:notice.jump,brief:notice.brief||[],code:notice.code||null}:{})});}catch(error){console.warn('[assistant] notice dialog',error.message);}this.deps.onAssistantNotification?.(notice);}});
+    // 2026-12-06 消息降噪 E1 第 3 条：已由负责人认领（交卷直送管）的会话一律不推原文，不论是不是前台顺手加的关注（7 天 35 条 / 3.9 万字全是这类）。
+    const muteWatch=(watch,record)=>require('../team-silent-reply').isNoUpdateReply(record?.text)||this.claims.isFrontLead(watch.sessionId);
+    this.watches=new AssistantWatches(this.store,{mute:muteWatch,getSession:id=>this.sessionMetadata(id),getOpenSession:id=>this.deps.getSession(id)?this.sessionMetadata(id):null,readFinal:(meta,options)=>this.liveHistory.read(meta,options),onNotification:notice=>{try{if(notice.kind!=='restart-resume'&&notice.kind!=='auto-resume'&&!notice.updated)this.logDialog({id:'notice:'+notice.id,role:'assistant',lane:'notice',by:notice.title||'提醒',text:notice.text||'',...(notice.progress?{progress:notice.progress}:{}),...(notice.jump?{card:'lead-brief',kind:notice.kind,label:notice.label,jump:notice.jump,brief:notice.brief||[],code:notice.code||null}:{})});}catch(error){console.warn('[assistant] notice dialog',error.message);}this.deps.onAssistantNotification?.(notice);}});
     // 重启后一键续跑：它的通知不写成提醒气泡，卡片由 restart-resume.js 自己写进对话流。
     this.restartResume=new (require('./restart-resume').RestartResume)(this);
     this.autoResumeCards=new (require('./auto-resume-card').AutoResumeCards)(this);
@@ -62,7 +65,7 @@ class AssistantService {
     this.patrol=new (require('./patrol').FrontPatrol)(this);if(!deps.noReminderTimer)this.patrol.start();
     // 一轮多派：不设人数上限，只限制同时启动的会话数，其余依次开工并回执「排队中」。
     this.dispatchQueue=new (require('./dispatch-queue').DispatchQueue)({store:this.feedStore,run:(job,ack)=>this.execute(job.action,{...job.options,onLedger:ack}),hasLedger:id=>this.store.has(id),
-      notify:(job,r)=>{void this.frontDoor?.push({id:'dispatch-failed:'+job.id,title:'派活',kind:'dispatch-failed',label:'派活失败',text:`排队的任务「${String(job.action.title||'').slice(0,30)}」没派出去：${r?.error||'未确认送达'}。`});}});
+      notify:(job,r)=>{void this.frontDoor?.push({id:'dispatch-failed:'+job.id,title:'派活',kind:'dispatch-failed',label:'派活失败',severity:'high',text:`排队的任务「${String(job.action.title||'').slice(0,30)}」没派出去：${r?.error||'未确认送达'}。`});}});
     this.frontClient=new (require('./front-client').FrontClient)(this,{onChange:parks=>{try{this.deps.onParksChanged?.(parks);}catch{}}});
     // m3 会话健康与处置（2026-11-15）：4 道检查点、按键/停止/重启/换号接力、远端监督、主动告警，见 health-wiring.js。
     this.care=require('./health-wiring').attach(this);
@@ -72,11 +75,12 @@ class AssistantService {
   setSessionViews({changed=[],removed=[]}={}){
     for(const id of removed)this.sessionViews.delete(id);
     for(const row of changed){
-      if(!this.deps.getSession(row.id)||!row.hubState||!['run','wait','error','unread','dorm','idle','unknown'].includes(row.hubState.state))continue;
+      if(!this.deps.getSession(row.id)||!row.hubState||!['run','bg','wait','quota','timer','error','unread','dorm','idle','unknown'].includes(row.hubState.state))continue;
       this.sessionViews.set(row.id,row);
     }
   }
-  sessions() {const all=new Map();for(const s of this.deps.listKnownSessions?.()||[]){const id=s.id||s.hubId;if(id)all.set(id,{...s,id,isOpen:false,status:'closed'});}for(const s of this.deps.getAllSessions?.()||[])all.set(s.id,{...all.get(s.id),...s,isOpen:true,sidebarView:this.sessionViews.get(s.id)});const own=new Set(this.assistantIds());return projectSessionStates([...all.values()].filter(s=>!own.has(s.id)&&s.purpose!=='hub-assistant'));}
+  // known：只要部分休眠会话时的过滤（作用在原始条目上）；打开的会话总在。
+  sessions({known=null}={}) {const all=new Map(),open=known&&new Set((this.deps.getAllSessions?.()||[]).map(s=>s.id));const keep=known&&(m=>open.has(m.hubId||m.id)||known(m));for(const s of this.deps.listKnownSessions?.(keep||undefined)||[]){const id=s.id||s.hubId;if(id)all.set(id,{...s,id,isOpen:false,status:'closed'});}for(const s of this.deps.getAllSessions?.()||[])all.set(s.id,{...all.get(s.id),...s,isOpen:true,sidebarView:this.sessionViews.get(s.id)});const own=new Set(this.assistantIds());return projectSessionStates([...all.values()].filter(s=>!own.has(s.id)&&s.purpose!=='hub-assistant'));}
   assistantIds(){return Object.values(backends.bindings(this.store));}
   captureContinuity(){for(const id of this.assistantIds()){const meta=this.sessionMetadata(id);if(!meta)continue;for(const row of this.liveHistory.read(meta).records)this.continuity.add({...row,provider:meta.kind,timestamp:row.timestamp||Date.now()});}}
   liveInventory(){return this.sessions().map(s=>{const result=s.isOpen?this.liveHistory.read(s):null;return{...s,nativeSessionId:nativeId(s),latestFinal:result?.records.at(-1)||null,liveIssue:result?.issue||null};});}
@@ -86,7 +90,7 @@ class AssistantService {
   readLiveFinal(sessionId){const meta=this.sessionMetadata(sessionId);if(!meta)throw new Error('找不到原会话');const result=this.liveHistory.read(meta);return{sessionId,title:meta.title,...result};}
   // 不做固定频率的心跳：会话答完一轮由完成事件记账与提醒；换班按精确时间点（空闲 2 小时、每天 4 点）触发；
   // 每 2 小时做一次全面核对补漏；只有被关注的会话不发完成事件（千问、GLM 等）时，才每 5 分钟补查关注任务。
-  startWatching({reconcileMs=2*3600000,safetyPollMs=300000,startupDelayMs=20000,prewarmDelayMs=1000}={}){
+  startWatching({reconcileMs=2*3600000,safetyPollMs=300000,startupDelayMs=20000,prewarmDelayMs=1000,overviewSnapMs=60000,overviewSnapDelayMs=15000,keepAliveMs=20000}={}){
     if(this.reconcileTimer)return;
     const unref=timer=>{timer?.unref?.();return timer;};
     if(prewarmDelayMs>=0)this.prewarmTimer=unref(setTimeout(()=>void this.prewarm(),prewarmDelayMs));
@@ -95,13 +99,23 @@ class AssistantService {
     this.safetyTimer=unref(setInterval(()=>{try{if(this.ownsAssistant()&&this.watches.list().some(w=>w.state!=='paused-closed'&&!EVENT_KINDS.has(this.sessionMetadata(w.sessionId)?.kind)))this.pollWatches();}catch{}},safetyPollMs));
     this.scheduleDaily();
     try{this.restartResume.watch();}catch(error){console.warn('[assistant] restart-resume',error.message);}
+    // 助理常驻（2026-11-27）：每 20 秒看一眼助理进程，不在了就后台拉起（见 always-on.js）。
+    if(keepAliveMs>0){this.keepAlive=new (require('./always-on').AssistantKeepAlive)(this,{intervalMs:keepAliveMs});this.keepAlive.start();}
+    this._usageOff?.();this._usageOff=this.usage.onTouch(({source})=>{try{void this.keepAlive?.wake();}catch(error){console.warn('[assistant] usage wake',error.message);}if(source==='glasses')try{this.glassesSnapshot?.wake();}catch{}});
   }
+  alwaysOn(){return require('./always-on').enabled(this.store);}
+  setAlwaysOn({enabled}={}){this.store.set('alwaysOn',enabled!==false);if(enabled!==false){this.noteUsage('panel');void this.keepAlive?.wake();}return{ok:true,alwaysOn:this.alwaysOn()};}
+  // 记一次入口使用（phone / glasses / panel）；见 usage-signal.js。
+  noteUsage(source){try{return this.usage.touch(source);}catch(error){console.warn('[assistant] usage',error.message);return false;}}
+  recentOverviewBoard(maxAgeMs){const c=this._boardCache;return c&&Date.now()-c.at<maxAgeMs?c.board:null;}
   // 启动预热（2026-11-11）：主进程启动 1 秒后就在后台把前台助理的会话拉起来，不等界面。此前要等界面加载完、自动打开助理页时才拉（会话多时界面要 10 秒左右，
   // 生产实测第 11 秒才开始拉），CLI 冷启动的 4–7 秒排在界面加载后面；现在两段同时进行。
   // 只预热最近 3 天用过的前台；从没用过或久不用的不白占一个进程。多开 Hub 时只有负责定时任务的那个预热。
   async prewarm(now=Date.now()){
     const id=backends.bindings(this.store)[this.activeKind()];
-    if(!id||this.deps.getSession(id)||now-(this.store.get('lastActiveAt:'+id)||0)>PREWARM_RECENT_MS||!this.ownsTimers())return false;
+    // 久不用的不再一启动就占一个 Claude 进程，用到时再拉（点开助理有「连接中…」，手机打开 App 就在后台先拉）。
+    if(id&&require('./always-on').userStopped(this.sessionMetadata(id)))return false;
+    if(!id||this.deps.getSession(id)||!require('./always-on').inUse(this)||!this.ownsTimers())return false;
     try{this._ensureTrigger='prewarm';return !!(await this.ensureSession()).ok;}catch(error){console.warn('[assistant] prewarm',error.message);return false;}finally{this._ensureTrigger=null;}
   }
   // 冷启动耗时记录：只记「助理会话不在、需要恢复或新建」的那几次（每天几行），写 diagnostics/assistant-timings.jsonl，超过 200 KB 只留最后 500 行。
@@ -120,11 +134,12 @@ class AssistantService {
     void this.maybeCheckpointInBackground().catch(error=>console.warn('[assistant] checkpoint',error.message));
   }
   scheduleDaily(){
-    clearTimeout(this.dailyTimer);const next=rotation.dailyBoundary(Date.now())+86400000+30000;
+    clearTimeout(this.dailyTimer);if(!this.personalTimers)return;
+    const next=rotation.dailyBoundary(Date.now())+86400000+30000;
     this.dailyTimer=setTimeout(()=>{void this.maybeCheckpointInBackground().catch(()=>{});this.scheduleDaily();},Math.max(1000,next-Date.now()));this.dailyTimer.unref?.();
   }
   scheduleIdleCheckpoint(lastActiveAt){
-    clearTimeout(this.idleTimer);
+    clearTimeout(this.idleTimer);if(!this.personalTimers)return;
     this.idleTimer=setTimeout(()=>{void this.maybeCheckpointInBackground().catch(error=>console.warn('[assistant] checkpoint',error.message));},Math.max(1000,lastActiveAt+rotation.IDLE_MS+60000-Date.now()));this.idleTimer.unref?.();
   }
   // 任一会话答完一轮：助理自己 → 记上下文用量并排好空闲换班；其他会话 → 立即记账，被关注则立即提醒。
@@ -133,7 +148,7 @@ class AssistantService {
     const at=Number(event.completedAt)||Date.now();
     if(this.assistantIds().includes(sessionId)){this.observeUsage(sessionId,event.usage,at);this.store.set('lastActiveAt:'+sessionId,at);this.scheduleIdleCheckpoint(at);
       try{this.deps.onAssistantTurnComplete?.(sessionId);}catch{}
-      this.secretary?.schedule();
+      if(this.personalTimers)this.secretary?.schedule();
       if(this._desk){setTimeout(()=>this._desk.check(),300).unref?.();}
       setTimeout(()=>{try{this.checkSystemReplies();}catch(error){console.warn('[assistant] system reply',error.message);}},300).unref?.();return;}
     const meta=this.sessionMetadata(sessionId);if(!meta||meta.purpose==='hub-assistant')return;
@@ -148,11 +163,13 @@ class AssistantService {
   // 定时器只检查「关注的任务有没有新回复」（结果推到手机和助理页靠它）。工作台按需刷新：
   pollWatches(){return this.watches.poll();}
   notifications(request){return this.watches.notifications(request);}
+  recentNotificationIds(limit){return this.watches.recentNotificationIds(limit);}
+  notificationsByIds(ids){return this.watches.notificationsByIds(ids);}
   followedTasks(){return this.watches.list().map(({cursor,seen,...watch})=>watch);}
   observePromptReceipt(snapshot){
     if(snapshot?.status!=='confirmed'||snapshot.notSent||snapshot.contentMismatch||!snapshot.clientSubmissionId||!snapshot.sessionId)return false;
     if(snapshot.sessionId===this.currentRequest?.sessionId&&snapshot.clientSubmissionId===this.currentRequest.id)this.continuity.add({id:'user:'+snapshot.clientSubmissionId,sessionId:snapshot.sessionId,provider:this.store.get('backendKind')||'codex',role:'user',deliveryState:'confirmed',timestamp:this.currentRequest.createdAt,text:this.currentRequest.text});
-    const row=this.store.db.prepare('SELECT state,result FROM actions WHERE id=?').get(snapshot.clientSubmissionId);
+    const row=this.store.stmt('SELECT state,result FROM actions WHERE id=?').get(snapshot.clientSubmissionId);
     if(!row||row.state!=='unknown'||!row.result)return false;
     const result=JSON.parse(row.result);if(result.sessionId!==snapshot.sessionId)return false;
     this.store.finish(snapshot.clientSubmissionId,'acknowledged',{...result,originalReceipt:result.receipt,lateReceipt:snapshot,
@@ -202,7 +219,7 @@ class AssistantService {
   }
   // 每天一次交接记录：只对已打开且空闲的助理进行，在同一会话里复盘并写交接，不换会话。
   async maybeCheckpointInBackground(){
-    if(!this.workbench.config().checkpoint)return null; // 2026-11-11 默认关，见 workbench.js
+    if(!this.personalTimers||!this.workbench.config().checkpoint)return null; // 2026-11-11 默认关，见 workbench.js
     if(/^claude(?:-resume)?$/.test(this.activeKind()))return null;
     if(this.creating||this.switching||this.checkpointing||this.store.get('assistantDefaultsVersion')!==2)return null;
     const kind=this.activeKind(),id=backends.bindings(this.store)[kind],session=id&&this.deps.getSession(id);
@@ -365,37 +382,59 @@ class AssistantService {
     return require('./lead-board').buildLeadBoard({teams,cards,sessions,ledger,since:this.store.get('lastAskAt')||null});
   }
   // 当前概览弹窗（2026-11-25）：待我决策 + 任务进展。数据源任一不可用按空处理，弹窗照样能开。
-  overviewBoard(){
+  // 同步取概览（弹窗、跳过、回答等用户操作走这里）。
+  overviewBoard(){const it=this._overviewSteps();let r;do{r=it.next();}while(!r.done);return r.value;}
+  async overviewBoardAsync({onSlice=null,cancelled=null}={}){const it=this._overviewSteps();for(;;){const t0=Date.now();const r=it.next();try{onSlice?.(Date.now()-t0);}catch{}if(r.done)return r.value;await new Promise(res=>setImmediate(res));if(cancelled?.()){try{it.return();}catch{}return null;}}}
+  // 概览的计算步骤：进展卡只取一次（原来任务清单与概览各取一遍，补找进展卡是最贵的一步），每个 yield 是一个让出点。
+  *_overviewSteps(){
     let tasks=[],teams=[],cards=[],parks={};
-    try{tasks=this.frontClient.tasks().tasks||[];}catch(error){console.warn('[assistant] overview tasks',error.message);}
+    try{cards=this.deps.getProgressCards?.()||[];}catch(error){console.warn('[assistant] overview cards',error.message);}
+    yield;
+    try{tasks=this.frontClient.tasks({cards}).tasks||[];}catch(error){console.warn('[assistant] overview tasks',error.message);}
+    yield;
     const sessions=new Map(),inner=new Set();let all=[];
-    try{all=this.sessions();for(const s of all){sessions.set(s.id,{open:!!s.isOpen,closedByUser:!s.isOpen&&s.suspendReason==='user-close',title:s.title||s.name||''});if(INNER_PURPOSES.includes(s.purpose))inner.add(s.id);}}catch(error){console.warn('[assistant] overview sessions',error.message);}
+    try{all=this.sessions();for(const s of all){sessions.set(s.id,{open:!!s.isOpen,closedByUser:!s.isOpen&&s.suspendReason==='user-close',title:s.title||s.name||''});if(isInnerSession(s))inner.add(s.id);}}catch(error){console.warn('[assistant] overview sessions',error.message);}
     tasks=tasks.filter(t=>!inner.has(t.id));
     try{teams=this.deps.getTeams?.()||[];}catch(error){console.warn('[assistant] overview teams',error.message);}
-    try{cards=this.deps.getProgressCards?.()||[];}catch(error){console.warn('[assistant] overview cards',error.message);}
     try{parks=this.frontClient.parks();}catch{}
     const dec=this.frontDoor?.decisions;
     let appVersion='';try{appVersion=require('../../package.json').version||'';}catch{}
     const keepOuter=d=>d&&!inner.has(d.sessionId);
     let skips=[],skipsIssue='';const store=this.overviewSkips();
     try{skips=store.load();if(store.recovered)skipsIssue=`跳过记录文件损坏，已备份到 ${store.recovered}，之前跳过的可能重新出现`;}catch(error){skipsIssue=`跳过记录这次没读出来（${error.message}），之前跳过的可能暂时又出现`;}
-    const board=require('./overview-board').buildOverview({tasks,teams,cards,parks,sessions,appVersion,skips,
+    const spokeStore=this.userSpoke();
+    const board=require('./overview-board').buildOverview({tasks,teams,cards,parks,sessions,appVersion,skips,spoke:spokeStore.all(),
       decisions:dec?dec.list().filter(keepOuter):[],answered:dec?dec.recentAnswered().filter(keepOuter):[]});
+    {const by=new Map();for(const d of board.decisions.decidedByUser||[]){if(!by.has(d.sessionId))by.set(d.sessionId,[]);by.get(d.sessionId).push(d.key);}
+      for(const [sid,keys] of by)spokeStore.remember(sid,keys);}
     if(skipsIssue)board.decisions.filtered.skipsIssue=skipsIssue;
     // 同一问还在的跳过记录：标成在用（不受 90 天 / 500 条清理），并每月续期一次（复验建议 8）。
     else{store.inUse=new Set(board.decisions.skipKeysInUse||[]);const old=new Set(skips.filter(r=>Date.now()-(r.at||0)>30*86400000).map(r=>r.key)),touch=(board.decisions.skipKeysInUse||[]).filter(k=>old.has(k));
       if(touch.length){try{store.touch(touch);}catch(error){console.warn('[assistant] overview skips touch',error.message);}}}
+    // 与「完成待阅读」同一套判定：有负责人、有成员的组队名册里的成员。
+    {const hide=new Set(inner);for(const t of teams||[]){if(!t||!t.leadSid||!(t.members||[]).length)continue;for(const m of t.members)if(m&&m.sid&&m.sid!==t.leadSid)hide.add(m.sid);}board.hiddenSessions=[...hide];}
+    board.todos=(board.todos||[]).filter(t=>!inner.has(t.sessionId));
+    yield;
     try{const rs=this.overviewReading(),now=Date.now();let entries=[];try{entries=this.ledger.since(now-14*86400000,{maxEntries:1500,maxChars:3000000}).entries||[];}catch{}
+      yield; // 读账本与下面的判读各成一段（这一块是概览里最重的，按独立审查拆开）
       const skip=new Set([...inner,...[...board.decisions.main,...board.decisions.more].map(x=>x.sessionId)]);
-      const frontLeads=new Set(all.filter(x=>{try{return this.claims?.isFrontLead(x.id);}catch{return false;}}).map(x=>x.id));
+      const pickLeads=()=>all.filter(x=>{try{return this.claims?.isFrontLead(x.id);}catch{return false;}}).map(x=>x.id);
+      const frontLeads=new Set(this.claims?.batch?this.claims.batch(pickLeads):pickLeads());
       const remoteOpen=sid=>{try{return Number(this.care?.remoteOpenFor?.(sid))||0;}catch{return 0;}};
       const r=require('./overview-reading').buildReading({sessions:all,teams,cards,tasks,entries,state:rs.load(),skip,frontLeads,remoteOpen,now});
       if(r.seen.length)rs.view(r.seen,now);delete r.seen;board.reading=r;
     }catch(error){console.warn('[assistant] overview reading',error.message);board.reading={rows:[],older:[],badge:0,total:0,error:error.message};}
+    this._boardCache={at:Date.now(),board};
     return board;
   }
+  userSpoke(){return this._userSpoke||(this._userSpoke=new (require('./user-spoke').UserSpokeStore)({dir:path.join(this.deps.dataDir,'assistant')}));}
+  // 清掉概览缓存，下次拉取就不再有它；侧栏红标由 renderer 在发送当下先行撤掉。
+  noteUserSpoke(sessionId,at=Date.now()){try{if(this.userSpoke().note(sessionId,at))this._boardCache=null;}catch(error){console.warn('[assistant] user spoke',error.message);}}
   overviewReading(){return this._overviewReading||(this._overviewReading=new (require('./overview-reading').ReadingStore)(path.join(this.deps.dataDir,'assistant')));}
-  overviewRead({ids=[]}={}){const list=(Array.isArray(ids)?ids:[ids]).filter(x=>typeof x==='string'&&x).slice(0,500);if(!list.length)return{ok:false,error:'没有要标记的会话'};this.overviewReading().view(list,Date.now());return{ok:true,done:list.length};}
+  overviewRead({ids=[]}={}){const list=(Array.isArray(ids)?ids:[ids]).filter(x=>typeof x==='string'&&x).slice(0,500);if(!list.length)return{ok:false,error:'没有要标记的会话'};this.overviewReading().view(list,Date.now());this.markNoticesRead({jumps:list});return{ok:true,done:list.length};}
+  // 通知已读回写 + 「人在电脑前」（2026-12-06 消息降噪 E1 第 8、10 条）：点开助理页（all）、关简述卡（ids）、概览里点开会话或标已读（jumps）。
+  notePresence(){try{require('./user-input-marks').markPresence(Date.now());}catch{}return{ok:true};}
+  markNoticesRead({ids=null,all=false,jumps=null}={}){this.notePresence();try{return this.watches.markReadMany({ids,all:all===true,jumps});}catch(error){console.warn('[assistant] mark read',error.message);return{ok:false,error:error.message};}}
   noteViewed(ids){try{this.overviewReading().view(ids,Date.now());}catch(error){console.warn('[assistant] overview viewed',error.message);}}
   noteHandoff(sessionId,info){try{this.overviewReading().handoff(sessionId,info);}catch(error){console.warn('[assistant] overview handoff',error.message);}}
   overviewSkips(){return this._overviewSkips||(this._overviewSkips=new (require('./overview-skips').OverviewSkips)(path.join(this.deps.dataDir,'assistant')));}
@@ -474,8 +513,27 @@ class AssistantService {
       healthWord:id=>{try{return this.care?.health?.word?.(id)||null;}catch{return null;}},
       readCardFirst:file=>{try{return require('./front-board').firstLine(slim.cardSections(require('node:fs').readFileSync(file,'utf8')).forYou);}catch{return'';}}});
   }
-  // 最后一次最终回复（答复账本里最新一条），read_progress 没有进展卡时用。
-  lastReplyOf(sessionId){let last=null;try{for(const e of this.ledger.entries())if(e.sessionId===sessionId&&(!last||e.at>last.at))last=e;}catch{}return last;}
+  // 最后一次最终回复（答复账本里最新一条非静默回复），read_progress 没有进展卡时用。
+  lastReplyOf(sessionId){const{isNoUpdateReply}=require('../team-silent-reply');let last=null;try{for(const e of this.ledger.entries())if(e.sessionId===sessionId&&!isNoUpdateReply(e.text)&&(!last||e.at>last.at))last=e;}catch{}return last;}
+  // 负责人树工具的会话指代：编号精确匹配优先，否则按标题关键词或编号前缀唯一命中（同收编）。
+  treeRef(ref){
+    const key=String(ref||'').trim();if(!key)throw new Error('请给会话编号或标题关键词');
+    const all=this.sessions();let hits=all.filter(s=>s.id===key);
+    if(!hits.length){const k=key.toLowerCase();hits=all.filter(s=>String(s.title||s.name||'').toLowerCase().includes(k)||String(s.id).toLowerCase().startsWith(k));}
+    if(hits.length>1){const open=hits.filter(s=>s.isOpen);if(open.length===1)hits=open;}
+    if(!hits.length)throw new Error(`没有找到「${key}」；用 list_sessions keyword 查编号`);
+    if(hits.length>1)throw new Error(`「${key}」命中 ${hits.length} 个会话：`+hits.slice(0,5).map(s=>s.id+' '+(s.title||s.name||'')).join('；')+'。请给更具体的关键词或编号');
+    return hits[0].id;
+  }
+  // team_tree：一会话一行（缩进、五态、一句话），≤8 KB；rootSid 只看一棵子树。
+  treeView(team,args={}){
+    const labels=require('../team-tree-state').LABELS,badge=require('../team-tree-state').badgeText;
+    const nodes=team.teamTree(args.root?{rootSid:this.treeRef(args.root)}:{});
+    const base=nodes.length?Math.min(...nodes.map(n=>n.depth)):1;
+    const lines=nodes.map(n=>`${'  '.repeat(Math.max(0,n.depth-base))}${n.isLead?'▸':'·'} [${labels[n.state5]||n.state5}] ${n.title}（${n.sid}）${badge(n.rollup)?'［'+badge(n.rollup)+'］':''} · ${n.oneLine}`);
+    let text=lines.join('\n');if(text.length>8000)text=text.slice(0,8000)+'\n…（太长已截断，用 root 只看一棵）';
+    return{ok:true,count:nodes.length,tree:text||'（还没有负责人树）',note:'五态：工作 / 等待（自己空闲、下级在干）/ 决策（等用户）/ 卡住 / 完结；［卡住 N · 决策 N］是它下级里要处理的。'};
+  }
   // 收编：会话号精确匹配优先，否则按标题关键词唯一命中；登记成负责人（owner=front）。
   claimSession({session,title}={}){
     const ref=String(session||'').trim();if(!ref)throw new Error('请给会话编号或标题关键词');
@@ -706,7 +764,10 @@ class AssistantService {
     return row;
   }
   async connectBridge(){await this.bridge.start();const temporary=this.endpointFile+'.'+process.pid+'.tmp';fs.writeFileSync(temporary,JSON.stringify({url:this.bridge.url,token:this.bridge.secret}),{mode:0o600});require('./atomic-rename').renameRetry(temporary,this.endpointFile);}
-  getMcpEntry(sessionId=this.store.get('sessionId')){return{name:'hub_assistant',command:this.deps.nodeExecutable||'node',args:[path.resolve(__dirname,'../../scripts/assistant-mcp.js')],env:{HUB_ASSISTANT_ENDPOINT_FILE:this.endpointFile,HUB_ASSISTANT_SESSION_ID:sessionId||'',...(this.deps.runAsNode?{ELECTRON_RUN_AS_NODE:'1'}:{})},toolApprovalModes:{list_sessions:'approve',read_progress:'approve',update_front_rules:'approve',history_context:'approve',claim_session:'approve',watch_session:'approve',send_session:'approve',create_session:'approve',dispatch_to_assistant:'approve',update_memory:'approve',account_status:'approve',dispatch_candidates:'approve'},toolOutputTokenLimits:{history_context:8000}};}
+  getMcpEntry(sessionId=this.store.get('sessionId')){
+    const modes={list_sessions:'approve',read_progress:'approve',update_front_rules:'approve',history_context:'approve',claim_session:'approve',team_tree:'approve',create_parent:'approve',attach_sessions:'approve',detach_session:'approve',watch_session:'approve',send_session:'approve',create_session:'approve',dispatch_to_assistant:'approve',update_memory:'approve',account_status:'approve',dispatch_candidates:'approve'};
+    return{name:'hub_assistant',command:this.deps.nodeExecutable||'node',args:[path.resolve(__dirname,'../../scripts/assistant-mcp.js')],env:{HUB_ASSISTANT_ENDPOINT_FILE:this.endpointFile,HUB_ASSISTANT_SESSION_ID:sessionId||'',...(this.deps.runAsNode?{ELECTRON_RUN_AS_NODE:'1'}:{})},toolApprovalModes:modes,toolOutputTokenLimits:{history_context:8000}};
+  }
   isAssistantSession(sessionId){return isAssistantSession(this.store,sessionId,this.deps.getSession(sessionId));}
   // 已换班的旧助理可以打开查看历史；它不再是固定助理，会话管理工具在每次调用时都会被拒绝。
   requireAssistantResume(meta){if(meta?.hubId&&(this.store.get('retiredAssistants')||[]).some(r=>r.id===meta.hubId&&r.kind===meta.kind))return;if(!meta?.hubId||!this.assistantIds().includes(meta.hubId)||(meta.kind&&backends.bindings(this.store)[meta.kind]!==meta.hubId))throw new Error('恢复实体不是固定助理，未授予专属工具');}
@@ -827,8 +888,9 @@ class AssistantService {
         if(text&&!require('../team-silent-reply').isNoUpdateReply(text)){
           const missing=(p.codes||[]).filter(c=>!new RegExp(c+'(?!\\d)','i').test(text));
           const full=missing.length?text+'\n\n回「'+missing[0]+' 按推荐 / 选N / 先不做」'+(missing.length>1?'（另有 '+missing.slice(1).join('、')+'）':''):text;
-          if(p.routed&&this.frontDoor)void this.frontDoor.push({id:'front-relay:'+requestId,text:full});
-          else{const phoneText=require('./endpoints').format('phone',full);this.watches.addNotice({id:'front-relay:'+requestId,title:'前台',kind:'front-relay',label:'前台转告',text:full,...(phoneText!==full?{phoneText}:{})});}}}
+          // 返工 R1：健康告警交给前台后的转告（routed 不为 true）也走前台入口按在桌路由、按正文认严重度，「需你…」能到手机。
+          if(this.frontDoor)void this.frontDoor.push({id:'front-relay:'+requestId,text:full});
+          else{const phoneText=require('./endpoints').format('phone',full),severity=require('./notice-policy').severityOf(full);this.watches.addNotice({id:'front-relay:'+requestId,title:'前台',kind:'front-relay',label:'前台转告',text:full,pushTo:['desktop','phone'],...(severity?{severity}:{}),...(phoneText!==full?{phoneText}:{})});}}}
       else if(Date.now()-p.at>30*60000)this.systemReplies.delete(requestId);
     }
   }
@@ -859,7 +921,8 @@ class AssistantService {
       requireManagerCaller(this.store,current,callerSessionId,this.deps.getSession(callerSessionId));
       return this.workbench.publish(args,current);
     }
-    if(String(this.currentRequest?.id||'').startsWith('daily-')&&!['list_sessions','read_progress','history_context','list_podcasts','list_memos','list_reminders','account_status'].includes(name))throw new Error('每日秘书任务只允许读取资料和登记日稿，不能派工或更改其他数据');
+    const dailyRead=['list_sessions','read_progress','history_context','list_podcasts','list_memos','list_reminders','account_status'];
+    if(String(this.currentRequest?.id||'').startsWith('daily-')&&!dailyRead.includes(name))throw new Error('每日秘书任务只允许读取资料和登记日稿，不能派工或更改其他数据');
     // 2026-11-15 瘦身：一会话一行，默认只列在办和最近的，可按任务组（m2 taskGroups）或关键词过滤，≤8 KB。
     // m3 会话健康的短状态词（this.care.health.word，未跟踪返回 null 不显示）并进每行的状态列。
     // 2026-11-18 前台纯派活：不带过滤参数时给三组看板（负责人 / 你自己开的 / 其余计数，≤4 KB，见 front-board.js）。
@@ -937,7 +1000,8 @@ class AssistantService {
       if(args.event!=='blocked'&&/^(MEMORY\.md|index-.*\.md)$/i.test(file))return{ok:true,silent:true};
       const text=args.event==='blocked'?`前台写共享记忆时内容疑似含密钥，${args.rollback==='none'?'找不到写前记录、未自动回滚，已要求前台立刻删掉凭据':'已拦下并回滚'}（${file}）。`
         :`前台${args.created===true?'记下了':'改了'}共享记忆：${desc||file}（${file}）。${args.backup?'改前已备份，':''}不认可可以对我说。`;
-      this.watches.addNotice({id:'memory:'+randomUUID(),title:'助理记忆',kind:'memory-update',label:args.event==='blocked'?'记忆写入被拦截':'前台记下的记忆',text});
+      const leak=args.event==='blocked'&&args.rollback==='none';
+      this.watches.addNotice({id:'memory:'+randomUUID(),title:'助理记忆',kind:'memory-update',label:args.event==='blocked'?'记忆写入被拦截':'前台记下的记忆',text,...(leak?{needsUser:true,severity:'high',pushTo:['desktop','phone']}:{pushTo:['desktop']})});
       return{ok:true};
     }
     if(name==='account_status')return this.accountStatus();
@@ -948,6 +1012,26 @@ class AssistantService {
       if(!hasCaller||!current||args.requestToken!==current.token||Date.now()-current.createdAt>30*60000)throw new Error('收编不属于当前用户回合');
       requireManagerCaller(this.store,current,callerSessionId,this.deps.getSession(callerSessionId));
       return this.claimSession(args);
+    }
+    // 实现都在组队服务（main/team/service.js），前台调用不受「只能动自己子树」限制，但改动类同样要本轮 requestToken。
+    if(name==='team_tree'){const team=this.deps.teamService?.();if(!team?.teamTree)throw new Error('组队服务不在');return this.treeView(team,args);}
+    if(['create_parent','attach_sessions','detach_session'].includes(name)){
+      const current=this.currentRequest;
+      if(!hasCaller||!current||args.requestToken!==current.token||Date.now()-current.createdAt>30*60000)throw new Error('改负责人树不属于当前用户回合');
+      requireManagerCaller(this.store,current,callerSessionId,this.deps.getSession(callerSessionId));
+      const team=this.deps.teamService?.();if(!team?.attachSessions)throw new Error('组队服务不在');
+      if(name==='detach_session')return team.detachSession({sid:this.treeRef(args.session)});
+      const refs=(Array.isArray(args.sessions)?args.sessions:String(args.sessions||'').split(/[,，、\s]+/)).map(x=>String(x||'').trim()).filter(Boolean).slice(0,20);
+      if(!refs.length)throw new Error('sessions 写要挂的会话（编号或标题关键词）');
+      const sids=[],rejected=[];
+      for(const ref of refs){try{sids.push(this.treeRef(ref));}catch(error){rejected.push({sid:ref,reason:error.message});}}
+      if(!sids.length)throw new Error(rejected.map(r=>r.sid+'：'+r.reason).join('；'));
+      // create_parent 新建会话：有 hub 服务时走它的 tree-new-parent，和命令行同一口径扣前台的每小时名额（复审 r2 #5）。
+      const hubCli=name==='create_parent'?this.deps.hubCli?.():null;
+      const r=name==='attach_sessions'?team.attachSessions({parentSid:this.treeRef(args.parent),sids,by:'front'})
+        :hubCli?await hubCli.invoke(callerSessionId,'tree-new-parent',{title:args.title,goal:args.goal,sessions:sids.join(','),kind:args.kind||'claude',...(args.parent?{parent:this.treeRef(args.parent)}:{})})
+        :await team.createParent({title:args.title,goal:args.goal,sids,kind:args.kind||'claude',by:'front',...(args.parent?{parentSid:this.treeRef(args.parent)}:{})});
+      return{...r,rejected:rejected.concat(r.rejected||[])};
     }
     // 旧工具名兼容（前台旧记忆里还写着它）：带 sessionId 走转交，否则走新建。本轮凭证照常校验，不放宽。
     if(name==='dispatch_to_assistant'){
@@ -973,9 +1057,11 @@ class AssistantService {
     if(!manager)requireAuthorizedTarget(current,action,this.sessions());
     const secrets=this.stashSecrets(action,current.id+':'+args.operationKey);
     // 型号或深度写错时在占用本轮名额前报错，助理改正后可在同一轮重试。
-    if(action.type==='create'){const kind=profiles.taskKind(action);backends.backendKind(kind);const route=profiles.resolveTask(action,await this.deps.getDefaults?.(kind)||{});this.validateTaskScene(action.scene,kind,route.opts);}
+    let preRoute=null;
+    if(action.type==='create'){const kind=profiles.taskKind(action);backends.backendKind(kind);preRoute=profiles.resolveTask(action,await this.deps.getDefaults?.(kind)||{});this.validateTaskScene(action.scene,kind,preRoute.opts);}
     this.validateDispatch(action);
-    if(action.type==='create')dispatch.launchOptions(profiles.taskKind(action),action,this.dispatchAccounts());
+    // 选号按解析后的实际模型（返工 P1-②）：没写 model、默认解析成 Fable 时也要挑 5X 号。
+    if(action.type==='create')dispatch.launchOptions(profiles.taskKind(action),{...action,model:preRoute?.model||action.model},this.dispatchAccounts());
     if(typeof action.text!=='string'||!action.text.trim()||action.text.length>50000)throw new Error('任务无效');
     if(this.deps.authorizeAction&&!await this.deps.authorizeAction(action,current))throw new Error('目标不在本轮授权范围内');
     const requestId=bindOperation(this.store,current,args.operationKey,action);
@@ -1013,8 +1099,27 @@ class AssistantService {
     return status?{claude:{rows:status.rows}}:{};
   }
   pickAccount(options){return dispatch.pickAccount(options,this.dispatchAccounts());}
+  siblingAccounts(issuerSessionId,kind){
+    let map=new Map();
+    if(issuerSessionId&&this.deps.siblingAccounts){try{map=new Map(this.deps.siblingAccounts(issuerSessionId,kind)||[]);}catch(error){console.warn('[assistant] 同组成员账号统计失败',error.message);}}
+    // 加上已选号、会话还没建成的同组请求（最多留 2 分钟，建成或失败即释放）。
+    const now=Date.now();
+    for(const [id,h] of this._siblingHolds||[]){if(now-h.at>120000){this._siblingHolds.delete(id);continue;}if(h.issuer===issuerSessionId&&h.account)map.set(h.account,(map.get(h.account)||0)+1);}
+    return map;
+  }
+  holdSiblingAccount(issuerSessionId,account,requestId){if(!issuerSessionId||!account||!requestId)return;(this._siblingHolds||(this._siblingHolds=new Map())).set(requestId,{issuer:issuerSessionId,account,at:Date.now()});}
+  releaseSiblingAccount(requestId){this._siblingHolds?.delete(requestId);}
   noteTeamApproval(event){
     const text=`前台已代批「${event.goal}」：已建 ${event.created} 个，排队 ${event.queued} 个，失败 ${event.failed} 个。`;
+    // 同一负责人、同一目标 5 分钟内重复代批（重试、补派）且结果一样：不再弹第二遍（W3：11-29 同一目标连报 2–3 次）。结果变了照常报。
+    const seen=this._approvalSeen||(this._approvalSeen=new Map()),now=Date.now(),dedupe=`${event.leadSid||''}|${String(event.goal||'').trim()}`;
+    for(const [k,v] of seen)if(now-v.at>=5*60_000)seen.delete(k);
+    const outcome=`${event.created}|${event.queued}|${event.failed}`,last=seen.get(dedupe);
+    // 命中重复不刷新时间（返工 P2-③）：窗口固定从上次真正播报起算 5 分钟，不随重试滑动。
+    if(last&&last.outcome===outcome)return{user:false,front:null,duplicate:true};
+    seen.set(dedupe,{at:now,outcome});
+    // 2026-12-06 消息降噪 E1 第 2 条：代批全部成功的不发通知、不进前台知会（7 天 79 条 / 78 条推了手机），只记日志；有失败的才报（只推桌面）。
+    if(!(Number(event.failed)>0)){try{this.care?.alerts?.log?.push({at:now,key:'auto-approve:'+event.planId,action:'approval-quiet',text});}catch{}return{user:false,front:null,quiet:true};}
     if(this.care)return this.care.alerts.announce({key:'auto-approve:'+event.planId,text,title:'前台已代批'});
     return{user:!!this.watches.addNotice({id:'announce:auto-approve:'+event.planId,kind:'hub-announce',title:'前台已代批',label:'前台已代批',text,pushTo:['desktop']}),front:null};
   }
@@ -1041,7 +1146,10 @@ class AssistantService {
       const kind=profiles.taskKind(action);backends.backendKind(kind);
       route=profiles.resolveTask(action,await this.deps.getDefaults?.(kind)||{});
       this.validateTaskScene(action.scene,kind,route.opts);
-      selection=dispatch.launchOptions(kind,action,this.dispatchAccounts());
+      // 同一负责人名下的成员先分到不同号（2026-12-03）：issuerSessionId 是发起建会话的那个会话（负责人）。
+      selection=dispatch.launchOptions(kind,{...action,model:route.model||action.model},this.dispatchAccounts(),{siblings:this.siblingAccounts(issuerSessionId,kind)});
+      // 选好的号先记一笔「已预占」，会话建成登记前并发的同组请求也能看到（审查 P2：开工排队最多同时起 4 个）。
+      this.holdSiblingAccount(issuerSessionId,selection?.account,requestId);
     }
     if(action.type==='send'){
       if(this.assistantIds().includes(action.targetSessionId)||this.sessionMetadata(action.targetSessionId)?.purpose==='hub-assistant')throw new Error('助理不能向自身循环派发');
@@ -1067,7 +1175,7 @@ class AssistantService {
       if(action.type==='create'){
         const desiredId=typeof desiredSessionId==='string'&&/^[\w-]{8,80}$/.test(desiredSessionId)?desiredSessionId:randomUUID();this.store.set('reserved:'+requestId,desiredId);
         // 助理新建的是后台会话，没有界面终端回应光标查询；与群聊成员一样关闭 ConPTY 继承光标，否则 Claude 会卡在启动。
-        const session=await this.deps.createSession(route.kind,{...route.opts,...selection.opts,id:desiredId,title:String(action.title||'助理委托任务').slice(0,100),...(taskPurpose?{purpose:taskPurpose}:{}),...(action.scene?{scene:action.scene}:{}),openInBackground:true,noInheritCursor:true});sessionId=session.id;
+        const session=await this.deps.createSession(route.kind,{...route.opts,...selection.opts,id:desiredId,title:String(action.title||'助理委托任务').slice(0,100),...(taskPurpose?{purpose:taskPurpose}:{}),...(action.scene?{scene:action.scene}:{}),openInBackground:true,noInheritCursor:true,aiDispatched:true}).finally(()=>this.releaseSiblingAccount(requestId));sessionId=session.id;
         // Follow before submission: a fast target can reply before the manager
         // receives create_session's result and gets a chance to call watch.
         if(followNewReply)this.followTask({sessionId,auto:followNewReply!=='explicit'&&action.type==='create'});
@@ -1078,16 +1186,19 @@ class AssistantService {
       const taskText=dispatchType==='相关并行'&&action.type==='send'?dispatch.teamPrompt(action.text):action.type==='create'&&!plainTask?dispatch.leadPrompt(action.text):action.text;
       const wireText=require('./delegated-prompt').encodeDelegatedPrompt(taskText,this.deps.getSession(sessionId)?.kind);
       const receipt=await this.deps.sendPrompt(sessionId,wireText,requestId);
-      const confirmed=receipt?.ok===true&&receipt?.receipt?.status==='confirmed'&&!receipt.notSent&&!receipt.contentMismatch;
+      // W11a（2026-12-01 生产账本实证，26 次未确认里 16 次是它）：结构化 Claude 回执没有 receipt 子对象，但引擎已逐字回显，确认强度足够。
+      const structuredAck=receipt?.ok===true&&['claude-stream-json','codex-app-server','acp','agy-acp'].includes(receipt?.acknowledgementSource);
+      const confirmed=receipt?.ok===true&&(receipt?.receipt?.status==='confirmed'||structuredAck)&&!receipt.notSent&&!receipt.contentMismatch;
+      const queuedAtTarget=!confirmed&&receipt?.ok!==false&&receipt?.sendStatus==='queued'&&!receipt?.notSent;
       const sceneWarning=action.type==='create'&&action.scene?this.deps.getSession(sessionId)?.writingContextWarning:null;
       const actual=dispatch.runtime(this.deps.getSession(sessionId));
       const result={sessionId,...(frontOwned?{}:{issuerSessionId:issuerSessionId||null}),receipt,runtime:actual,dispatch:{type:dispatchType,groupId:group?.id||null,reason:selection?.reason||'交给精确原会话',summary:`判为${dispatchType}，派给${sessionId}`},...(sceneWarning?{sceneWarning}:{}),...(route?{route:{tier:route.tier,kind:route.kind,model:actual.model,effort:actual.effort,account:actual.account,cwd:actual.cwd,label:backends.getKindLabel(actual.kind||route.kind)+' · '+(actual.model?profiles.describe(actual.kind||route.kind,actual.model,actual.effort).label:'模型未读回')}}:{})};this.store.finish(requestId,confirmed?'acknowledged':'unknown',result);
       // m3：派出的会话进入 4 道检查点跟踪；没确认送达的也跟踪，由「已送达」检查点补发。
       if(frontOwned&&action.type==='create'&&action.lead===true)result.lead=this.registerLead(sessionId,action.title);
       const health=frontOwned?this.care?.track({...action,dispatchStartedAt},result,route)||null:null;
-      return{ok:confirmed,state:confirmed?'acknowledged':'unknown',...result,...(health?{health:{state:health.state,summary:health.summary,checkpoints:health.checkpoints}}:{})};
+      return{ok:confirmed,state:confirmed?'acknowledged':'unknown',...(queuedAtTarget?{queuedAtTarget:true}:{}),...result,...(health?{health:{state:health.state,summary:health.summary,checkpoints:health.checkpoints}}:{})};
     } catch(error) {if(error.code==='target-busy'&&!this.store.has(requestId))throw error;this.store.finish(requestId,'unknown',{sessionId,error:error.message});const health=frontOwned&&sessionId&&this.deps.getSession(sessionId)?this.care?.track({...action,dispatchStartedAt},{sessionId},route):null;return{ok:false,state:'unknown',sessionId,error:error.message,...(health?{health:{state:health.state,summary:health.summary}}:{})};}
   }
-  close(){try{this.care?.close();}catch(error){console.warn('[assistant] session-health',error.message);}try{this.restartResume.close();}catch(error){console.warn('[assistant] restart-resume',error.message);}this.progressFeed.close();clearInterval(this.systemReplyTimer);this.systemReplyTimer=null;this.dispatchQueue?.close();this.handoff?.close();this.patrol?.close();this.frontDoor?.close();this.feedStore?.close();this.secretary?.close();this.reminders?.stop();this.memos?.stop();for(const timer of [this.startupTimer,this.prewarmTimer,this.dailyTimer,this.idleTimer])clearTimeout(timer);clearInterval(this.reconcileTimer);clearInterval(this.safetyTimer);this.bridge.close();this.store.close();}
+  close(){try{this.keepAlive?.stop();}catch{}try{this.care?.close();}catch(error){console.warn('[assistant] session-health',error.message);}try{this.restartResume.close();}catch(error){console.warn('[assistant] restart-resume',error.message);}this.progressFeed.close();clearInterval(this.systemReplyTimer);this.systemReplyTimer=null;this.dispatchQueue?.close();this.handoff?.close();this.patrol?.close();this.frontDoor?.close();this.feedStore?.close();this.secretary?.close();this.reminders?.stop();this.memos?.stop();for(const timer of [this.startupTimer,this.prewarmTimer,this.dailyTimer,this.idleTimer,this.overviewSnapTimer])clearTimeout(timer);this.overviewSnapTimer=null;try{this.glassesSnapshot?.close();}catch{}try{this._usageOff?.();}catch{}clearInterval(this.reconcileTimer);clearInterval(this.safetyTimer);this.bridge.close();this.store.close();}
 }
 module.exports={AssistantService};

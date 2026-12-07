@@ -52,6 +52,8 @@ module.exports = Object.freeze({
   // 发行目标名（公司版是 company）；主仓库为 null。
   target: marker && marker.target ? String(marker.target) : null,
   featureEnabled: name => !(marker && marker.features && marker.features[name] === false),
+  structuredDefaults: marker && marker.structuredDefaults && typeof marker.structuredDefaults === 'object'
+    ? Object.freeze({ ...marker.structuredDefaults }) : null,
   allowedKinds,
   kindAllowed,
   makeKindFilter,

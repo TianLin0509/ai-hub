@@ -5,6 +5,7 @@ const STORAGE_KEY = 'hub.conciseView.offSessions.v1';
 function createConciseView({ document, storage, getSession }) {
   let off;
   try { off = new Set(JSON.parse(storage.getItem(STORAGE_KEY) || '[]')); } catch { off = new Set(); }
+  off = new Set();
   const style = document.createElement('style'); style.id = 'concise-view-rules'; document.head.appendChild(style);
   const button = document.createElement('button');
   button.className = 'btn-zoom concise-toggle'; button.textContent = '简洁'; button.hidden = true;
@@ -12,7 +13,8 @@ function createConciseView({ document, storage, getSession }) {
   const quote = id => String(id).replace(/["\\]/g, '\\$&');
   function paint() {
     const except = [...off].map(id => `:not([data-session-id="${quote(id)}"])`).join('');
-    style.textContent = `.turn-card.team-notice:not(.relay-notice)${except},.turn-card.no-update${except}{display:none}`
+    // 2026-12-03（负责人 #205，整合冒烟问题 B）：成员 / 负责人发来的团队消息（notice）和组队开工（kickoff）不再整张藏掉，
+    style.textContent = `.turn-card.team-notice:not(.relay-notice):not([data-notice-digest="notice"]):not([data-notice-digest="kickoff"]):not([data-notice-kind="hub-hint"]):not([data-notice-kind="command"])${except},.turn-card.no-update${except}{display:none}`
       + '.concise-toggle{white-space:nowrap;flex:none}.concise-toggle[aria-pressed="true"]{color:var(--accent,#3478f6);border-color:var(--accent,#3478f6)}';
   }
   function sync(visible, area) {

@@ -1,5 +1,8 @@
 'use strict';
 
+const { isElementOpen } = require('./modal-layer-guard');
+const TRANSIENT_LAYER_SELECTOR = 'dialog[open], .hub-feedback-overlay, .hub-cmdk-overlay, #preview-quick-open, #terminal-search, .context-menu, .slash-complete, .model-picker-menu, [aria-modal="true"], .modal-overlay';
+
 // Enlarge the mounted surface in place: xterm, cards, drafts and split panes
 function createSessionImmersiveController({ document, ipcRenderer, getSurface, getSessionId, refit, onError }) {
   const button = document.getElementById('btn-session-immersive');
@@ -60,8 +63,22 @@ function createSessionImmersiveController({ document, ipcRenderer, getSurface, g
   }
   button.addEventListener('click', () => { void enter(); });
   exitButton.addEventListener('click', () => { void exit(); });
+  function hasOpenTransientLayer() {
+    if (!document || typeof document.querySelectorAll !== 'function') return false;
+    for (const el of document.querySelectorAll(TRANSIENT_LAYER_SELECTOR)) {
+      if (isElementOpen(el)) return true;
+    }
+    return false;
+  }
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !surface) return;
+    if (
+      event.key !== 'Escape' ||
+      !surface ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      hasOpenTransientLayer()
+    ) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     void exit();

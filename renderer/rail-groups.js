@@ -51,7 +51,9 @@ function installRailGroups(doc = globalThis.document) {
     const railBox = rail.getBoundingClientRect();
     if (!box.height) return;
     const toolbar = doc.getElementById('app-toolbar');
-    const footerHeight = parseFloat(win.getComputedStyle(doc.documentElement).getPropertyValue('--hub-footer-height')) || 34;
+    // 底栏隐藏时变量是 0px，要当真值用（2026-11-30 第三轮审查）
+    const footerRaw = parseFloat(win.getComputedStyle(doc.documentElement).getPropertyValue('--hub-footer-height'));
+    const footerHeight = Number.isFinite(footerRaw) ? footerRaw : 34;
     const topLimit = (toolbar ? toolbar.getBoundingClientRect().bottom : 0) + 8;
     const bottomLimit = win.innerHeight - footerHeight - 8;
     const height = state.menu.offsetHeight;

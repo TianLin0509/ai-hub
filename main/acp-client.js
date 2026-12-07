@@ -1,8 +1,12 @@
 'use strict';
 
 const { EventEmitter } = require('node:events');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
+
+// 冷启动（首次装扩展、慢网登录）和长会话恢复要比普通请求久：30 秒一刀切会把正常的慢恢复判成失败（差距清单 #20）。
+const SLOW_METHOD_TIMEOUT_MS = { initialize: 60000, 'session/load': 180000, 'session/resume': 180000, 'session/new': 90000 };
 const { StringDecoder } = require('node:string_decoder');
+const LT = require('../core/latency-trace'); // HUB_LATENCY_TRACE=1 才打点（默认关，零开销）
 
 // ACP stdio is newline-delimited JSON-RPC 2.0, never a PTY or shell.
 class AcpClient extends EventEmitter {
@@ -33,6 +37,7 @@ class AcpClient extends EventEmitter {
     const { command, args = [], cwd, env } = this.options;
     if (!command) throw new Error('ACP 可执行文件未配置');
     try {
+      if (LT.enabled) LT.trace('acp-spawn', { cmd: String(command).slice(-40) });
       this.proc = (this.options.spawn || spawn)(command, args, {
         cwd, env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -84,6 +89,8 @@ class AcpClient extends EventEmitter {
       try { message = JSON.parse(line); }
       catch { return this.fail(new Error('ACP stdout 含非 JSON 协议消息')); }
       if (!message || message.jsonrpc !== '2.0' || Array.isArray(message)) return this.fail(new Error('ACP JSON-RPC 消息无效'));
+      if (LT.enabled && (typeof message.method === 'string' || message.id != null)) LT.trace('acp-in', { cpid: this.proc?.pid,
+        method: message.method || '', id: message.id ?? null, upd: message.params?.update?.sessionUpdate || '' });
       if (typeof message.method === 'string') {
         if (message.id != null) {
           if (this.incoming.has(message.id)) return this.fail(new Error('ACP 交互请求 ID 重复'));
@@ -126,12 +133,19 @@ class AcpClient extends EventEmitter {
       // Evaluate response guards at the actual serialized write, not when an
       // approval first joins the queue. Stop can revoke it while stdin drains.
       const frame = typeof message === 'function' ? message() : message;
-      this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n', 'utf8', error => error ? reject(error) : resolve());
+      if (LT.enabled && frame?.method) LT.trace('acp-stdin-write', { cpid: this.proc?.pid, method: frame.method, id: frame.id ?? null });
+      this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n', 'utf8', error => {
+        if (LT.enabled && frame?.method) LT.trace('acp-stdin-flushed', { cpid: this.proc?.pid, method: frame.method, id: frame.id ?? null });
+        return error ? reject(error) : resolve();
+      });
     }));
     this.tail = write.catch(error => { if (!error.notSent) this.fail(error); });
     return write;
   }
-  request(method, params, timeoutMs = this.options.timeoutMs || 30000) {
+  // 超时优先级：调用方按方法指定的 > 调用方整体指定的 timeoutMs（如 agy 自己的启动超时，原样尊重）
+  // > 慢请求默认值（只在调用方没指定时放宽）> 30 秒。
+  request(method, params, timeoutMs = this.options.slowMethodTimeoutMs?.[method]
+    ?? (this.options.timeoutMs || SLOW_METHOD_TIMEOUT_MS[method] || 30000)) {
     const id = this.nextId++;
     const promise = new Promise((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
@@ -165,10 +179,16 @@ class AcpClient extends EventEmitter {
     this.incoming.clear();
     this.emit('disconnect', failure);
     // Only the exact child we spawned, never a name/command-line process scan.
+    // 进程树清理异步进行：同步等 taskkill 会把整个 Hub 主进程卡住最多 7 秒（差距清单 #20）。
     if (this.proc && this.proc.exitCode == null && !this.proc.killed) {
-      if (process.platform === 'win32') {
-        const result = spawnSync('taskkill.exe',['/pid',String(this.proc.pid),'/t','/f'],{windowsHide:true,stdio:'ignore',timeout:7000});
-        if (result.error || result.status !== 0) this.emit('diagnostic','ACP 进程树清理未确认：'+(result.error?.message || result.status));
+      // 进程没起来（spawn 失败）就没有 pid，不能拿 undefined 去 taskkill。
+      if (!Number.isInteger(this.proc.pid) || this.proc.pid <= 0) { /* 无进程可清理 */ }
+      else if (process.platform === 'win32') {
+        const killTree = this.options.killTree || ((pid, done) => execFile('taskkill.exe', ['/pid', String(pid), '/t', '/f'],
+          { windowsHide: true, timeout: 7000 }, done));
+        killTree(this.proc.pid, error => {
+          if (error) this.emit('diagnostic', 'ACP 进程树清理未确认：' + (error.code ?? error.message));
+        });
       } else this.proc.kill();
     }
     this.proc?.stdin?.destroy();
@@ -176,4 +196,4 @@ class AcpClient extends EventEmitter {
   close() { this.fail(new Error('ACP 连接已关闭')); }
 }
 
-module.exports = { AcpClient };
+module.exports = { AcpClient, SLOW_METHOD_TIMEOUT_MS };

@@ -43,7 +43,9 @@ function attachMemoryReleasePanel({ document: doc, request, execute, escapeHtml,
     const anchor = strip.querySelector('.strip-resources') || strip;
     const rect = anchor.getBoundingClientRect();
     panel.style.left = `${Math.max(8, Math.min(rect.left, doc.documentElement.clientWidth - panel.offsetWidth - 8))}px`;
-    panel.style.bottom = `${Math.max(8, doc.documentElement.clientHeight - rect.top + 8)}px`;
+    // 2026-11-30 资源读数挪到标题栏右上角：锚点在窗口上半部时向下展开。
+    if (rect.top < doc.documentElement.clientHeight / 2) { panel.style.top = `${rect.bottom + 8}px`; panel.style.bottom = ''; }
+    else { panel.style.top = ''; panel.style.bottom = `${Math.max(8, doc.documentElement.clientHeight - rect.top + 8)}px`; }
   }
 
   function selectedItems() {

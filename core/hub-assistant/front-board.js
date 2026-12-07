@@ -42,6 +42,10 @@ function decisionOf(s, card, now) {
   try { d = require('./lead-board').cardView(card, now)?.decision || null; } catch {}
   if (d) return '等你拍板：' + one(d.question, 40) + (d.recommendation ? '（推荐 ' + one(d.recommendation, 24) + '）' : '');
   if (s?.hubState?.needsUserInput) return '在等输入';
+  // 12-06 去噪：动手类事项不冒充拍板，排序不置顶、不计入「等你拍板」数。
+  let t = null;
+  try { t = require('./lead-board').cardView(card, now)?.todo || null; } catch {}
+  if (t && t.kind === 'action') return '要你动手：' + one(t.text, 40);
   return '不等你';
 }
 function warnings({ busy, card, outAt, now }) {
@@ -73,13 +77,14 @@ function buildFrontBoard({ sessions = [], leads = [], cards = [], ledger = [], t
     const card = cardOf.get(id) || null, r = reply.get(id) || null, outAt = lastOutputAt(s, r);
     if (!s.isOpen && now - Math.max(outAt, card?.mtimeMs || 0, Number(claim.at) || 0) > LEAD_KEEP_MS) { staleLeads++; continue; }
     const busy = !!isBusy(s), health = healthWord(id) || '';
-    let first = card?.plain?.line || (card?.cardPath ? readCardFirst(card.cardPath) : '');
+    const p = card?.plain;
+    let first = p && (p.explain || p.line) ? (p.task ? p.task + '——' : '') + (p.explain || p.line) : (card?.cardPath ? readCardFirst(card.cardPath) : '');
     if (!first && r) first = '最后回复：' + firstLine(r.text);
     const st = status(s, { busy, health, card });
     const decision = decisionOf(s, card, now);
     const warn = warnings({ busy, card, outAt, now });
     const name = one(s.title || s.name || claim.title || id, 24);
-    const line = `- ${name}｜${st}${health && !st.includes(health) ? '/' + one(health, 6) : ''}｜${one(first, 60) || '（没有进展卡，也没有回复记录）'}｜最后输出 ${ago(outAt, now)}｜${decision}${warn.length ? '｜' + warn.join('；') : ''}`;
+    const line = `- ${name}｜${st}${health && !st.includes(health) ? '/' + one(health, 6) : ''}｜${one(first, p && p.task ? 110 : 60) || '（没有进展卡，也没有回复记录）'}｜最后输出 ${ago(outAt, now)}｜${decision}${warn.length ? '｜' + warn.join('；') : ''}`;
     leadRows.push({ id, line, rank: decision.startsWith('等你拍板') ? 0 : warn.length || st === '卡住' ? 1 : 2, outAt });
   }
   leadRows.sort((a, b) => a.rank - b.rank || b.outAt - a.outAt);

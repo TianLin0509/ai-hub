@@ -4,6 +4,8 @@ const { isGroupChatMemberRunning } = require('../core/groupchat-running-state.js
 // 负责人组队的侧栏标签与批准弹窗（renderer/team-ui.js）随侧栏一起加载：只在真实界面里加载，单测的无 DOM 环境跳过。
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && !window.__teamUi) {
   try { require('./team-ui.js'); } catch (error) { console.warn('[team-ui] 未加载：', error && error.message); }
+  // 三三制多级树的多选、拖拽挂接与右键三项（2026-12-07）。
+  try { require('./sidebar-tree-ops.js'); } catch (error) { console.warn('[sidebar-tree] 未加载：', error && error.message); }
 }
 const { getMeetingUnreadMemberIds } = require('./meeting-unread');
 // 独立挂载，避免修改 renderer.js / index.html 的在途改动。
@@ -16,20 +18,17 @@ const { compareLatestActivityDesc, latestActivityTime } = require('../core/sessi
 const {
   sessionHasCompletedUnread,
 } = require('../core/session-attention-state.js');
-const { sessionRuntimeIssue } = require('../core/session-runtime-issue.js');
+const { sessionRuntimeIssue, sessionRuntimeNotice, acknowledgeRuntimeIssue, runtimeIssueStillOpen } = require('../core/session-runtime-issue.js');
 const { KIND_LABELS, ALL_AI_KINDS } = require('../core/ai-kinds.js');
 const { sessionDisplayTitle } = require('../core/session-title-guards.js');
-// 右下角「国内正常 / 异常」只关 Kimi / DeepSeek 这类直连的国内 AI；发行版里一个都没有（公司纯净版只有 CodeAgent）就不显示
-// （2026-10-13 用户要求删掉）。
-const DOMESTIC_ROUTE_KINDS = ['kimi', 'deepseek', 'deepseek-acp', 'deepseek-claude'];
-function showDomesticRoute(kindAllowed = require('../core/distribution').kindAllowed) {
-  return DOMESTIC_ROUTE_KINDS.some(kind => kindAllowed(kind));
-}
 const {createSessionProjectionCache,createSidebarClassifier,compareSidebarPlacement,sortBySidebarPlacement,sidebarItemClassification,isPinnedToBottom,sidebarItemHasUnread,isSidebarMemberWorking,partitionSidebarSessions,_meetingRuntimeAggregate,buildSidebarView}=require('../core/session-sidebar-state');
 const {sidebarRelativeTime}=require('./sidebar-relative-time');
 const { sidebarMustStayVisible, sidebarCompletedAndStale, sidebarHiddenNeedsUser } = require('../core/sidebar-auto-collapse');
 const {createSessionViewPublisher}=require('../core/hub-assistant/session-state');
 const {reconcileSidebarDom}=require('./sidebar-dom-reconciler');
+const sidebarRadar=require('./sidebar-radar');
+// 三三制多级树的五态（规格第 4 节）：侧栏只用映射与汇总，运行真相仍由上面的归类负责。
+const { state5: state5Of, rollup: rollupStates, LABELS: STATE5_LABELS } = require('../core/team-tree-state');
 const {
   RUNTIME_STARTING,
   RUNTIME_RUNNING,
@@ -172,9 +171,45 @@ function createSessionListRenderer(options = {}) {
   });
   const classifySession = createSidebarClassifier();
   const cacheMeetingItem = createSessionProjectionCache();
-  const cachePresentation = createSessionProjectionCache();
+  // 行呈现签名（2026-12-03 侧栏卡顿）：原先对每个可见会话做全字段深比较（生产 3800 条、可见约 400 行，每次重画约 20 ms），
+  // 改成逐字段比引用，对象 / 数组再往下比一层（界面里原地改 s.nativeRuntime.x 这类一层嵌套的写法也能看出来）。
+  // 签名没变 → 返回同一个对象：整栏跳过重画与行级增量都按对象是否相同判断。
+  const presentationSigs = new WeakMap();
+  // 只对普通对象和数组往下比一层；类实例（终端句柄等）只认引用。
+  const plain = v => !!v && typeof v === 'object' && (Array.isArray(v) || [Object.prototype, null].includes(Object.getPrototypeOf(v)));
+  const sameLevel = (a, b) => {
+    if (Object.is(a, b)) return true;
+    if (!plain(a) || !plain(b) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i] || !Object.is(a[ka[i]], b[ka[i]])) return false;
+    return true;
+  };
+  const copyLevel = value => (plain(value) ? (Array.isArray(value) ? value.slice() : Object.assign(Object.create(Object.getPrototypeOf(value)), value)) : value);
+  // 退路开关：界面控制台里 window.__hubSidebarIncremental = false 即回到改前的全字段深比较、整行重建（出问题时一键对照）。
+  const incrementalOn = () => !(typeof window !== 'undefined' && window.__hubSidebarIncremental === false);
+  const cachePresentationDeep = createSessionProjectionCache();
+  function cachePresentation(item, project, external) {
+    if (!incrementalOn()) return cachePresentationDeep(item, project, external);
+    const prev = presentationSigs.get(item);
+    const keys = Object.keys(item);
+    if (prev && prev.external === external && prev.keys.length === keys.length) {
+      let same = true;
+      for (let i = 0; i < keys.length && same; i++) same = keys[i] === prev.keys[i] && sameLevel(item[keys[i]], prev.values[i]);
+      if (same) return prev.row;
+    }
+    let values;
+    try { values = keys.map(key => copyLevel(item[key])); } catch { presentationSigs.delete(item); return {}; }
+    const row = {};
+    presentationSigs.set(item, { keys, values, external, row });
+    return row;
+  }
   let previousSidebarView = null;
   let previousPresentation = null;
+  // 行级增量（2026-12-03 侧栏卡顿，负责人 #224）：普通会话行（非群聊、非项目文件夹标题）的输入没变时不重建，
+  // 直接沿用界面上已有的那一行。键 = 本轮呈现签名（会话全部字段 + 时间标签、徽标、雷达签名，见下方 rows）
+  // + 选中、子行、详细信息模式、状态点、运行真相与异常。id -> { key, node }（node 是上次建出的那一行，用来兜底复制）。
+  const rowMemo = new Map();
   // 方案 A：分组标题只剩「项目」「零碎」两个可折叠（旧的 异常 / 活跃 / 今天 记录读进来时丢掉）。
   const sectionKeys = ['sec-projects', 'sec-scraps'];
   let collapsedSections = new Set();
@@ -189,10 +224,8 @@ function createSessionListRenderer(options = {}) {
   try {
     const saved = JSON.parse(storage.getItem('hubSidebarCollapsedSections') || '[]');
     if (Array.isArray(saved)) collapsedSections = new Set(saved.filter(key => sectionKeys.includes(key)));
-    const days = Number(storage.getItem('hubSidebarRecentDays'));
-    if ([1, 3].includes(days)) recentDays = days;
-    pinnedOnly = storage.getItem('hubSidebarRange') === 'pinned';
-    webOnly = storage.getItem('hubSidebarRange') === 'web';
+    // 列表里按「1 小时内 / 今天 / 3 天内 / 更早」分段；旧偏好里的范围不再读。
+    recentDays = 3;
     const model = storage.getItem('hubSidebarModelFilter');
     if (SESSION_FAMILY_KEYS.includes(model)) modelFilter = model;
   } catch (error) { console.warn('[sidebar] preferences could not be read:', error.message); }
@@ -258,7 +291,7 @@ function createSessionListRenderer(options = {}) {
   });
   // 只有换班 / 换后端留下的旧前台不进列表（当前前台单独置顶）——除非它还带着成员，照旧当项目显示（2026-11-15 Codex 复审）。
   const sideFilterPasses = item => sideMode ? isSideSession(item) === sideOnly
-        : (item.purpose !== 'hub-assistant'
+    : (item.purpose !== 'hub-assistant'
       || !!(typeof window !== 'undefined' && window.__teamUi?.membersOf(item.id, getSessions(), getMeetings())?.length));
   for (const button of rangeControls) button.addEventListener('click', () => {
     webOnly = button.dataset.sessionDays === 'web';
@@ -294,7 +327,7 @@ function createSessionListRenderer(options = {}) {
     }
     const parts = partitionSidebarSessions(items, { now, classify, sessionMap, activeSessionId: getActiveSessionId(), activeMeetingId: getActiveMeetingId() });
     const assistantView = assistantOnly && !sideMode;
-    const result = buildSidebarView(parts, { now, days: assistantView ? 3 : days, pinnedOnly: pinnedOnly && !assistantView, excludePinned: !pinnedOnly && !assistantView, sessionMap,
+    const result = buildSidebarView(parts, { now, days: assistantView ? 3 : days, pinnedOnly: pinnedOnly && !assistantView, excludePinned: false, sessionMap,
       hasUnread: classify ? item => classify(item).unread : sidebarItemHasUnread });
     if (inputs) previousSidebarView = { inputs, days, pinnedOnly, assistantOnly, result };
     return result;
@@ -342,14 +375,24 @@ function createSessionListRenderer(options = {}) {
   const modelShort = options.modelShort;
   const escapeHtml = options.escapeHtml;
   const formatTime = options.formatTime;
-  function timeHtml(session, unreadCount = 0) {
-    const ts = latestActivityTime(session);
-    const full = [formatTime?.(ts), Number(ts) > 0 ? new Date(Number(ts)).toLocaleString('zh-CN') : '', unreadCount ? `${unreadCount} 条未读` : ''].filter(Boolean).join(' · ');
+  // 悬停用的完整时间：toLocaleString 很贵，侧栏每次重画几百行都要算一遍；同一时间戳结果不变，缓存起来（2026-11-30 卡顿 RSI）。
+  const localeTimeCache = new Map();
+  function localeTime(ts) {
+    let text = localeTimeCache.get(ts);
+    if (text === undefined) {
+      text = new Date(ts).toLocaleString('zh-CN');
+      if (localeTimeCache.size >= 4000) localeTimeCache.clear();
+      localeTimeCache.set(ts, text);
+    }
+    return text;
+  }
+  function timeHtml(session, unreadCount = 0, at = null) {
+    const ts = at == null ? latestActivityTime(session) : at;
+    const full = [formatTime?.(ts), Number(ts) > 0 ? localeTime(Number(ts)) : '', unreadCount ? `${unreadCount} 条未读` : ''].filter(Boolean).join(' · ');
     return `<span class="sl-time${unreadCount ? ' has-unread' : ''}" title="${escapeHtml(full)}" aria-label="${escapeHtml(full)}">${sidebarRelativeTime(ts)}</span>`;
   }
   const pctClass = options.pctClass;
   const getResourceUsage = typeof options.getResourceUsage === 'function' ? options.getResourceUsage : () => null;
-  const getProxyInfo = typeof options.getProxyInfo === 'function' ? options.getProxyInfo : () => null;
   const selectSession = options.selectSession;
   const selectMeeting = options.selectMeeting;
   const openContextMenu = options.openContextMenu;
@@ -360,6 +403,259 @@ function createSessionListRenderer(options = {}) {
     : null;
   // 2026-07-19 方案C：列表渲染完成后的回调（renderer 用来刷新 ctx chip/中断钮/等你响应浮动条）
   const afterRender = typeof options.afterRender === 'function' ? options.afterRender : null;
+  // U3 侧栏状态雷达（2026-11-30）→ U4 单行：每行右侧时间槽状态感知（运行 / 待批 / 等你 / 出错）+ 顶部「在跑 / 等你 / 待读 / 出错」计数，点计数只看这一类。
+  const channelStateFor = typeof options.channelStateFor === 'function' ? options.channelStateFor : () => null;
+  // 负责人 #1425：结构化 Claude 回合的阶段与卡片 / 输入框状态行同源（renderer 注入 turn-live-status.composerLiveStatus 的结果）。
+  const liveStatusFor = typeof options.liveStatusFor === 'function' ? options.liveStatusFor : () => null;
+  const notify = typeof options.notify === 'function' ? options.notify : (message => console.warn('[sidebar-radar]', message));
+  const radarIpc = () => options.ipcRenderer || (typeof process !== 'undefined' && process.type === 'renderer' ? require('electron').ipcRenderer : null);
+  const radarBarEl = options.radarBarEl !== undefined ? options.radarBarEl : doc.getElementById?.('sidebar-radar') || null;
+  let radarFilter = null;
+  const radarPending = new Set();
+  function radarViewer(s) {
+    try { return require('../core/session-observer-policy').isSessionViewer(s); } catch { return false; }
+  }
+  function radarFor(s, state, truth, issue, now) {
+    try {
+      // 已看过的问题不再标红，降为灰色「!」（悬停看原因、点开可忽略）；红色的由 issue 带着。
+      const notice = issue ? null : sessionRuntimeNotice(s, truth);
+      return sidebarRadar.radarModel(s, { state, channelState: channelStateFor(s.id), truth, issue, notice, now,
+        lastActivityAt: latestActivityTime(s), viewer: radarViewer(s), liveStatus: liveStatusFor(s, now) });
+    } catch (error) { console.warn('[sidebar-radar] status failed:', error && error.message); return null; }
+  }
+  // 雷达计数与筛选的范围：侧栏会出现的 AI 会话（含群聊成员、组队成员），不含界面隐藏的。
+  function radarCandidates(sessionMap, classify) {
+    return [...sessionMap.values()].filter(s => s && !s._isMeeting && !s.hiddenFromSidebar && s.kind !== 'xresearch-run'
+      && s.purpose !== 'xresearch-research' && !(s.title && s.title.startsWith('[Team] '))
+      && s.kind !== 'powershell' && s.kind !== 'shell'
+      && (modelFilter === 'all' || familyOfKind(s.kind) === modelFilter) && !isHiddenNow(s, classify, sessionMap));
+  }
+  function paintRadarBar(counts) {
+    if (!radarBarEl) return;
+    const html = sidebarRadar.radarBarHtml(counts, radarFilter, { escapeHtml });
+    if (radarBarEl.innerHTML !== html) radarBarEl.innerHTML = html;
+    radarBarEl.hidden = false;
+  }
+  sessionListEl?.addEventListener?.('click', event => {
+    if (!event.target?.closest?.('[data-radar-clear]')) return;
+    radarFilter = null;
+    renderSessionList();
+  });
+  radarBarEl?.addEventListener?.('click', event => {
+    const chip = event.target?.closest?.('[data-radar-filter]');
+    if (!chip) return;
+    const key = chip.dataset.radarFilter;
+    radarFilter = radarFilter === key ? null : key;
+    renderSessionList();
+  });
+  // U4 待批浮层：点行尾「待批」弹出（挂在 body 上，整栏重画不影响它）；工具 + 参数摘要 + 允许 / 本会话都允许 / 拒绝 / 打开会话。
+  let radarPop = null; // { el, sessionId, requestId, openedAt }
+  // 负责人 #1619 P2：只关指定的那个浮层实例（A 的审批结果回来时，B 的浮层可能已经开着，不能把 B 关掉）；不传 = 关当前的。
+  function closeRadarPop(instance = radarPop) {
+    if (!radarPop || !instance || radarPop !== instance) return;
+    radarPop.el.remove?.();
+    radarPop = null;
+  }
+  // 负责人 #1619 P1：键盘触发的「允许 / 本会话都允许」要独立确认——浮层打开 300 ms 内的键盘点按（多半是打开时那次 Enter 的连发）不算。
+  const RADAR_KEY_ARM_MS = 300;
+  function openRadarPop(sessionId, requestId, rect) {
+    const wasSame = radarPop && radarPop.sessionId === sessionId && radarPop.requestId === String(requestId); // 同一会话换了新请求不算再点收起（负责人 #1592）
+    closeRadarPop();
+    if (wasSame) return; // 再点一次同一个「待批」= 收起
+    const session = getSessions().get(sessionId);
+    const issuePop = String(requestId) === 'issue';
+    // 出错浮层绑定打开时的那一条（按条目编号）：条目换了就关掉浮层，「忽略」也只清这一条。
+    const shownIssue = issuePop && session ? sessionRuntimeNotice(session) : null;
+    const html = issuePop ? sidebarRadar.issuePopHtml(session, shownIssue, { escapeHtml })
+      : sidebarRadar.approvalPopHtml(session, requestId, { escapeHtml });
+    if (!html || !doc.body) { notify(issuePop ? '这条出错标记已经撤下' : '这个请求已经处理过或已失效'); return; }
+    const el = doc.createElement('div');
+    el.className = 'sl-radar-pop';
+    el.setAttribute('role', 'dialog');
+    el.setAttribute('aria-label', issuePop ? '出错原因' : '等你批准');
+    el.dataset.radarPopSession = sessionId;
+    // 打开时那一条故障的确认键存进浮层本身：之后「忽略 / 打开会话」只认它，侧栏换了条目也不串到新故障上（Codex #1866/#1891）。
+    if (shownIssue) el.dataset.issueKey = shownIssue.key;
+    el.innerHTML = html;
+    doc.body.appendChild(el);
+    const width = el.offsetWidth || 240, height = el.offsetHeight || 90;
+    const vw = doc.documentElement?.clientWidth || 1440, vh = doc.documentElement?.clientHeight || 900;
+    const left = Math.max(6, Math.min(vw - width - 6, (rect?.left || 0)));
+    const top = (rect?.bottom || 0) + 4 + height > vh - 6 ? Math.max(6, (rect?.top || 0) - height - 4) : (rect?.bottom || 0) + 4;
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+    // 待批浮层记下打开时的连接代次与请求指纹：之后只批这一条，重连后同号的新请求不会被误批（Codex 复审 P0）。
+    const binding = issuePop ? null : sidebarRadar.radarPopBinding(session, requestId);
+    const pop = { el, sessionId, requestId: String(requestId), openedAt: Date.now(), issueKey: el.dataset.issueKey || null,
+      binding, epoch: binding ? binding.epoch : null };
+    // 按住 Enter / 空格的自动连发一律不当操作（打开浮层那一下的连发不能落到按钮上）。
+    el.addEventListener('keydown', event => {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); event.stopPropagation(); }
+    }, true);
+    el.addEventListener('click', event => {
+      const button = event.target?.closest?.('[data-radar-act]');
+      if (!button || button.disabled) return;
+      const act = button.dataset.radarAct;
+      // 出错浮层按打开时那一条的确认键办事：点击时侧栏显示的已换成别的一条（新故障、新一次发作），
+      // 不把「忽略 / 看过」落到新条目上，提示重新点开看最新的（Codex #1787 / #1866 P1）。
+      const cur = getSessions().get(sessionId);
+      const stale = !!pop.issueKey && (!cur || sessionRuntimeNotice(cur)?.key !== pop.issueKey);
+      if (stale && act === 'ignore-issue') { closeRadarPop(pop); notify('这条出错已经更新，请重新点「!」查看最新的再处理'); return; }
+      if (stale && act === 'view') notify('出错已经更新：已打开会话，最新那条没有记成看过');
+      // 出错浮层的「打开会话」只把浮层那一条记成看过（ackIssueKey，已换条时它不在了，什么都不记）；待批浮层不带。
+      if (act === 'view') { closeRadarPop(pop); Promise.resolve(selectSession(sessionId, { forceScrollBottom: true, ...(pop.issueKey ? { ackIssueKey: pop.issueKey } : {}) })).catch(() => {}); return; }
+      // 「忽略」（W-G）：只清侧栏正显示的这条出错标记，不改会话、不打开会话；后面若还有别的问题接着显示。
+      if (act === 'ignore-issue') {
+        const target = getSessions().get(sessionId);
+        closeRadarPop(pop);
+        if (target && pop.issueKey && acknowledgeRuntimeIssue(target, 'ignored', null, { onlyKey: pop.issueKey })) renderSessionList();
+        return;
+      }
+      // 键盘点按（detail 0）的批准需要浮层打开超过 300 ms：防止「长按 Enter 打开浮层」直接批准。鼠标点击不受影响。
+      if (event.detail === 0 && act !== 'deny' && Date.now() - pop.openedAt < RADAR_KEY_ARM_MS) { event.preventDefault(); return; }
+      void respondFromSidebar(sessionId, act, button.dataset.radarRequest, pop);
+    });
+    radarPop = pop;
+    // 初始焦点放浮层本身，不放「允许」：允许要用户再点一下或再按一次 Enter（Tab 到按钮上）。
+    el.tabIndex = -1;
+    el.focus?.({ preventScroll: true });
+  }
+  doc.addEventListener?.('pointerdown', event => {
+    if (!radarPop) return;
+    if (radarPop.el.contains?.(event.target) || event.target?.closest?.('[data-radar-pop]')) return;
+    closeRadarPop();
+  }, true);
+  doc.addEventListener?.('keydown', event => { if (event.key === 'Escape' && radarPop) closeRadarPop(); });
+  // 请求已被别处（卡片、另一个入口）处理掉：浮层跟着收起。
+  function syncRadarPop() {
+    if (!radarPop) return;
+    const session = getSessions().get(radarPop.sessionId);
+    if (radarPop.requestId === 'issue') { if (!session || sessionRuntimeNotice(session)?.key !== radarPop.issueKey) closeRadarPop(); return; }
+    if (!sidebarRadar.radarPopCurrent(session, radarPop.requestId, radarPop.binding)) closeRadarPop();
+  }
+  // 批准请求只走 U2 的共用入口 respondClaudePermission（卡片权限卡与侧栏共用，renderer/turn-live-status.js），
+  // 按浮层上记着的那条请求回应（用户看到的是哪条就批哪条）。
+  async function respondFromSidebar(sessionId, act, requestId, pop = radarPop) {
+    const session = getSessions().get(sessionId);
+    const request = (session?.nativeRuntime?.requests || []).find(r => r && (requestId ? String(r.id) === String(requestId) : r.method === 'claude/requestApproval'));
+    if (!request) { notify('这个请求已经处理过或已失效'); closeRadarPop(pop); return; }
+    if (pop && !sidebarRadar.radarPopCurrent(session, request.id, pop.binding)) {
+      notify('这个请求已经变了（连接重建或换了新请求），没有批；请重新点「待批」看最新的'); closeRadarPop(pop); return;
+    }
+    const key = sessionId + ':' + request.id;
+    if (radarPending.has(key)) return;
+    radarPending.add(key);
+    const buttons = [...(pop?.el.querySelectorAll?.('[data-radar-act]') || [])];
+    for (const button of buttons) button.disabled = true;
+    const action = act === 'allow-session' ? 'allow-session' : act === 'allow' ? 'allow' : 'deny';
+    try {
+      if (request.method === 'session/request_permission') {
+        // ACP（Antigravity 询问 / 计划档等）：与卡片授权表单同一入口 codex:native-action reply（P0-4）。
+        const result = await radarIpc().invoke('codex:native-action', { sessionId, action: 'reply', requestId: request.id,
+          epoch: pop?.binding ? pop.epoch : session.nativeRuntime?.epoch,
+          ...(pop?.binding?.requestUid != null ? { requestUid: pop.binding.requestUid } : {}),
+          result: sidebarRadar.acpPermissionResult(request, action) });
+        if (!result?.ok || result.result?.ok === false) throw new Error(result?.result?.message || result?.message || '操作未确认');
+      } else await require('./turn-live-status').respondClaudePermission(radarIpc(), session, request.id, action);
+      closeRadarPop(pop); // 只关发出这次审批的那个浮层
+    } catch (error) {
+      notify(`侧栏${action === 'deny' ? '拒绝' : '允许'}没有生效：${error && error.message || error}；可点「打开会话」进会话处理`);
+      for (const button of buttons) button.disabled = false;
+    } finally {
+      radarPending.delete(key);
+    }
+  }
+  // 负责人 #1436 性能约束：
+  //   计时由一个全局 1 s 定时器只改运行中行计时 span 的文字节点，不重画整栏；没有运行中的行、或窗口隐藏时定时器停掉。
+  //   呼吸点只用 CSS opacity 动画、只在运行中行上有；窗口隐藏或失焦时根元素加 sl-radar-paused 暂停动画。
+  //   整栏缓存比对的 html 去掉了计时文字（sidebarRadar.stripRadarClocks），所以这里不用序列化整栏。
+  const RUN_CLOCK = '.sl-radar-clock[data-mode="dur"], .sl-radar-clock[data-mode="min"]'; // 等后台的分钟计时也要走（方案 A）
+  let radarTicker = null;
+  function syncRadarTicker() {
+    const want = doc.visibilityState !== 'hidden' && !!sessionListEl?.querySelector?.(RUN_CLOCK);
+    if (want && !radarTicker && typeof setInterval === 'function') {
+      radarTicker = setInterval(() => {
+        try {
+          if (doc.visibilityState === 'hidden' || !sessionListEl.querySelector(RUN_CLOCK)) { syncRadarTicker(); return; }
+          sidebarRadar.tickRadarClocks(sessionListEl);
+        } catch {}
+      }, 1000);
+      radarTicker?.unref?.();
+    } else if (!want && radarTicker) {
+      clearInterval(radarTicker);
+      radarTicker = null;
+    }
+  }
+  function syncRadarMotion() {
+    const paused = doc.visibilityState === 'hidden' || (typeof doc.hasFocus === 'function' && !doc.hasFocus());
+    doc.documentElement?.classList?.toggle?.('sl-radar-paused', paused);
+    try { for (const el of motionTargets) applyMotion(el); } catch {}
+    syncRadarTicker();
+  }
+  doc.addEventListener?.('visibilitychange', syncRadarMotion);
+  doc.defaultView?.addEventListener?.('blur', syncRadarMotion);
+  doc.defaultView?.addEventListener?.('focus', syncRadarMotion);
+  try { syncRadarMotion(); } catch {}
+  // 侧栏常驻动画只在看得见时播放（2026-12-03 负责人 #252）：状态环旋转、呼吸点等滚出侧栏可视区后，
+  // 由 IntersectionObserver 通知（浏览器排版后异步回调，不当场量位置），用动画接口直接暂停，滚回来再播。
+  // 不改任何元素的 class / style：侧栏整理按 HTML 判断行有没有变，改了会让整行子节点被换新。
+  // 动画一旦被脚本 pause()/play() 过，CSS 的 animation-play-state 就管不到它了，所以失焦暂停（sl-radar-paused）对这些动画也由这里补做。
+  let motionObserver = null;
+  const motionTargets = new Set(), offscreen = new WeakSet(), scripted = new Set();
+  const motionPaused = () => doc.documentElement?.classList?.contains?.('sl-radar-paused');
+  function applyMotion(el) {
+    const hold = offscreen.has(el) || motionPaused();
+    for (const animation of el.getAnimations?.() || []) {
+      if (animation.playState === 'finished') continue; // 只播一次、已播完的动画不碰，免得「滚回来」时从头重播
+      if (hold) { if (animation.playState === 'running') animation.pause(); scripted.add(animation); }
+      else if (scripted.has(animation)) { animation.play(); scripted.delete(animation); }
+    }
+  }
+  function syncOffscreenMotion() {
+    const IO = doc.defaultView?.IntersectionObserver;
+    if (typeof IO !== 'function' || typeof sessionListEl?.getAnimations !== 'function') return;
+    if (!motionObserver) {
+      motionObserver = new IO(entries => {
+        for (const entry of entries) { if (entry.isIntersecting) offscreen.delete(entry.target); else offscreen.add(entry.target); applyMotion(entry.target); }
+      }, { root: sessionListEl });
+    }
+    for (const el of motionTargets) if (!el.isConnected) { motionObserver.unobserve(el); motionTargets.delete(el); }
+    for (const animation of scripted) if (!animation.effect?.target?.isConnected) scripted.delete(animation);
+    for (const animation of sessionListEl.getAnimations({ subtree: true })) {
+      const el = animation.effect?.target;
+      if (el && el.nodeType === 1 && !motionTargets.has(el)) { motionTargets.add(el); motionObserver.observe(el); }
+    }
+  }
+  // 只处理已经换样的槽（运行 / 待批 / 等你 / 出错）；行在两种样子之间切换（如跑完变空闲）由整栏重画负责。
+  const radarQueue = new Set();
+  let radarQueueTimer = null;
+  function refreshRadarRows(ids) {
+    const sessionMap = getSessions(), now = Date.now();
+    for (const id of ids) {
+      const row = [...(sessionListEl.querySelectorAll?.('.session-item[data-radar-state][data-session-id]') || [])].find(el => el.dataset.sessionId === id);
+      const s = sessionMap.get(id);
+      const old = row?.querySelector?.('[data-radar-slot]');
+      if (!row || !s || !old) continue;
+      const truth = getSessionRuntimeTruth(s, { now });
+      const model = radarFor(s, row.dataset.radarState, truth, sessionRuntimeIssue(s, truth), now);
+      const html = sidebarRadar.slotHtml(model, { escapeHtml, sessionId: id, now });
+      if (!html || sidebarRadar.stripRadarClocks(old.outerHTML) === sidebarRadar.stripRadarClocks(html)) continue;
+      old.insertAdjacentHTML('afterend', html);
+      old.remove();
+    }
+    syncRadarTicker();
+  }
+  function queueRadarRefresh(sessionId) {
+    if (!sessionId) return;
+    radarQueue.add(String(sessionId));
+    if (radarQueueTimer) return;
+    radarQueueTimer = setTimeout(() => {
+      radarQueueTimer = null;
+      const ids = [...radarQueue]; radarQueue.clear();
+      try { refreshRadarRows(ids); } catch (error) { console.warn('[sidebar-radar] row refresh failed:', error && error.message); }
+    }, 500);
+    radarQueueTimer?.unref?.();
+  }
   const renderStats = { renders: 0, slowRenders: 0, lastMs: 0, maxMs: 0 };
   let sidebarPhaseInitialized=false;
   const nowMs = typeof options.nowMs === 'function'
@@ -429,7 +725,7 @@ function _sessionKindHtml(kind, modelTxt, state = 'idle', stateTip = '', modelId
   return `<span class="sl-kind ai-logo logo-${k}" data-state="${state}"${accountAttr} ${navigation} aria-label="${escapeHtml(label + accountTip + ' · ' + status + action)}" title="${escapeHtml(tip + accountTip + ' · ' + status + action)}"></span>`;
 }
 
-const STATUS_LABELS = { wait: '等你响应', error: '运行异常', run: '运行中', start: '唤醒中', unread: '未读', dorm: '休眠', idle: '就绪', unknown: '状态未知' };
+const STATUS_LABELS = { wait: '等你响应', error: '运行异常', run: '运行中', bg: '等后台任务（跑完自动接着干）', timer: '定时待唤醒', quota: '等额度恢复', start: '唤醒中', unread: '未读', dorm: '休眠', idle: '就绪', unknown: '状态未知' };
 function _warningHtml(message) {
   return message ? `<svg class="sl-warning" viewBox="0 0 24 24" role="img" aria-label="${escapeHtml(message)}"><title>${escapeHtml(message)}</title><path d="M12 3 2 21h20L12 3Zm0 6v5m0 3v1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>` : '';
 }
@@ -458,19 +754,6 @@ function _sessionWarningText(session) {
     return aggregate.running && !aggregate.disconnected;
   }
 
-  // 代理配置只用于 tooltip；可见文案必须是 main 进程实测的公网 IP + 城市。
-  // 只显示 host:port，隐去可能带凭据的 user:pass@ 部分。
-  function _shortProxy(raw) {
-    const s = String(raw || '').trim();
-    if (!s) return null;
-    try {
-      const u = new URL(s.includes('://') ? s : `http://${s}`);
-      return u.port ? `${u.hostname}:${u.port}` : u.hostname;
-    } catch {
-      return s.replace(/^[a-z0-9+.-]+:\/\//i, '').replace(/^[^@/]*@/, '').split('/')[0] || null;
-    }
-  }
-
   function renderSidebarStrip(sessionMap = getSessions()) {
     const stripEl = doc.getElementById('sidebar-strip');
     if (!stripEl) return;
@@ -481,39 +764,22 @@ function _sessionWarningText(session) {
     const memoryPct = Number.isFinite(usage.memoryPct) ? Math.round(usage.memoryPct) : null;
     const metricClass = value => value != null && value >= 90 ? ' strip-resource-high strip-resource-critical'
       : value != null && value >= 85 ? ' strip-resource-high' : '';
-    const proxy = typeof getProxyInfo === 'function' ? getProxyInfo() : null;
-    const egress = proxy && proxy.egress;
-    // Hub 没配代理、但 Windows 系统设置里有代理时（公司办公代理），出口探测走系统代理，这里按「代理」显示；
-    const systemProxy = egress && egress.proxySource === 'system' ? egress.proxyEndpoint : '';
-    const proxyShort = _shortProxy(proxy && proxy.proxy) || _shortProxy(systemProxy);
-    const xgate = !!(egress && egress.tunnel && egress.tunnel.xgate);
-    const vpnNic = egress && egress.tunnel && egress.tunnel.vpn;
-    const routeLabel = vpnNic ? 'VPN' : xgate ? '代理' : systemProxy ? '代理' : proxyShort ? 'VPN' : '直连';
-    const foreign = egress && egress.foreign;
-    const domestic = egress && egress.domestic;
-    const displayRoute = proxyShort || (xgate && foreign && foreign.ok) ? foreign : domestic;
-    const alert = egress && egress.alert;
-    const clashDelay = proxy?.clashDelay?.status === 'ok' ? proxy.clashDelay : null;
-
-    const ackAttr = alert && alert.acknowledgeable ? ' data-egress-ack="true"' : '';
-    const foreignTitle = [
-      vpnNic ? `VPN 已连上：${vpnNic.name}（${vpnNic.address}）` : '',
-      xgate ? '系统安全隧道正在运行；它选的节点读不到，下面是实测出口' : '',
-      systemProxy ? '公网经 Windows 系统代理' : proxyShort ? 'Claude / Codex 订阅、Gemini：经 VPN 代理' : '未配置 VPN，显示直连出口',
-      systemProxy ? `系统代理：${proxyShort}` : proxyShort ? `本地代理：${proxyShort}` : '本地代理：未配置',
-      displayRoute && displayRoute.ok ? `出口地区：${displayRoute.locationLabel || '未知地区'}` : `状态：${displayRoute && displayRoute.error || '检测中'}`,
-      proxy?.clashDelay?.status === 'timeout' ? `Clash 节点测速超时：${proxy.clashDelay.nodeName}（5 秒内没有响应）` : '',
-      clashDelay ? `Clash 节点健康检查：${clashDelay.nodeName} · ${clashDelay.delayMs} ms（${new Date(clashDelay.measuredAt).toLocaleString('zh-CN')}）；这是探测请求延时，不能代表下载速度或 AI 网页加载耗时` : '',
-      alert ? `${alert.title || '节点异常'}：${alert.message || ''}` : '',
-      alert && alert.acknowledgeable ? '点击打开流量详情，在里面确认当前节点' : '点击查看 VPN 流量：哪个程序、哪个网站用得最多',
-    ].filter(Boolean).join('\n');
-    const domesticTitle = [
-      'Kimi / DeepSeek：清空 HTTP(S)_PROXY 后直连',
-      domestic && domestic.ok ? `出口地区：${domestic.locationLabel || '未知地区'}` : `状态：${domestic && domestic.error || '检测中'}`,
-    ].join('\n');
-
-    const routeClass = (route, warning) => !egress ? 'pending' : warning || !route?.ok ? 'warning' : 'ok';
-    const metric = (label, value) => `<span class="strip-resource${metricClass(value)}" tabindex="0" data-resource-kind="${label === 'CPU' ? 'cpu' : 'memory'}" aria-label="${label} ${value == null ? '检测中' : value + '%'}，悬停查看占用 Top 3" title="${label} ${value == null ? '检测中' : value + '%'}">${label}<b>${value == null ? '—' : value + '%'}</b><span class="strip-mini-track"><i style="width:${value == null ? 0 : Math.max(0, Math.min(100, value))}%"></i></span></span>`;
+    // 悬停写明口径（2026-11-28）：两项都是整机读数，CPU 与任务管理器同一计数器。
+    const gb = bytes => Number.isFinite(bytes) ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : '';
+    const scopeNote = label => {
+      if (label === 'CPU') {
+        // 任务管理器的口径随 Windows 版本变，主进程按本机版本选好后用 cpuSource 告诉这里。
+        const secs = Number.isFinite(usage.cpuWindowMs) ? `最近 ${Math.round(usage.cpuWindowMs / 1000)} 秒均值（任务管理器是每秒瞬时值）` : '';
+        const basis = usage.cpuSource === 'processor-utility' ? '整机 CPU，与任务管理器同口径（处理器利用率，含睿频折算）'
+          : usage.cpuSource === 'processor-time-taskmgr' ? '整机 CPU，与任务管理器同口径（忙碌时间占比）'
+            : '整机 CPU，按忙碌时间计（读不到处理器利用率计数器，任务管理器按睿频折算时会比这里高）';
+        return [basis, secs].filter(Boolean).join(' · ');
+      }
+      const used = Number.isFinite(usage.memoryTotalBytes) && Number.isFinite(usage.memoryAvailableBytes)
+        ? `已用 ${gb(usage.memoryTotalBytes - usage.memoryAvailableBytes)} / 共 ${gb(usage.memoryTotalBytes)}` : '';
+      return ['整机物理内存，与任务管理器同口径（已用 = 总量 − 可用，可用含缓存）', used].filter(Boolean).join(' · ');
+    };
+    const metric = (label, value) => `<span class="strip-resource${metricClass(value)}" tabindex="0" data-resource-kind="${label === 'CPU' ? 'cpu' : 'memory'}" aria-label="${label} ${value == null ? '检测中' : value + '%'}，悬停查看占用 Top 3" title="${escapeHtml(`${label} ${value == null ? '检测中' : value + '%'}\n${scopeNote(label)}`)}">${label}<b>${value == null ? '—' : value + '%'}</b><span class="strip-mini-track"><i style="width:${value == null ? 0 : Math.max(0, Math.min(100, value))}%"></i></span></span>`;
     const gpuTitle = gpuPct == null ? 'GPU 占用率暂不可用' : `${usage.gpu.name || 'GPU'} · 占用 ${gpuPct}% · 每 10 秒采样`;
     const gpuMetric = `<span class="strip-resource strip-gpu${metricClass(gpuPct)}" tabindex="0" title="${escapeHtml(gpuTitle)}" aria-label="${escapeHtml(gpuTitle)}">GPU<b>${gpuPct == null ? '—' : gpuPct + '%'}</b></span>`;
     // C/D 同时显示（2026-11-09）：工作数据都在 D 盘，只看 Hub 所在盘时 D 盘写满了也发现不了。
@@ -530,28 +796,8 @@ function _sessionWarningText(session) {
       const label = diskVolumes.length > 1 && letter ? letter + '盘' : '硬盘';
       return `<span class="strip-resource strip-disk${metricClass(pct)}" role="button" tabindex="0" aria-haspopup="dialog" title="${escapeHtml(summary + ' · 点击打开硬盘管理')}" aria-label="${escapeHtml(summary + '，点击打开硬盘管理')}">${label}<b>${pct == null ? '—' : pct + '%'}</b><span class="strip-mini-track"><i style="width:${pct == null ? 0 : Math.max(0, Math.min(100, pct))}%"></i></span></span>`;
     }).join('');
-    const network = usage.network;
-    const rate = value => {
-      if (network?.status !== 'ok' || !Number.isFinite(value)) return '—';
-      if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)}<small>G</small>`;
-      if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)}<small>M</small>`;
-      return `${Math.round(value / 1024)}<small>K</small>`;
-    };
-    const networkTitle = network?.status === 'ok'
-      ? `本机物理网卡合计：${(network.adapters || []).join('、')}\n下行 ${(network.downloadBps / 1024).toFixed(1)} KB/s · 上行 ${(network.uploadBps / 1024).toFixed(1)} KB/s\n最近 ${(network.windowMs / 1000).toFixed(1)} 秒均值；含所有应用，非 VPN 专属流量；K/M/G 表示 KB/s、MB/s、GB/s，按 1024 换算`
-      : network?.status === 'unavailable' ? '网速暂不可用' : network?.status === 'disconnected' ? '没有已连接的物理网卡' : '网速采样中';
-    const ips = Array.isArray(network?.ips) ? network.ips : [];
-    const ipTitle = ips.length ? '本机 IP：\n' + ips.map(x => `${x.name}：${x.address}`).join('\n') : '';
-    const ipChip = ips.length ? `<span class="strip-ip" title="${escapeHtml(ipTitle)}" aria-label="${escapeHtml('本机 IP ' + ips[0].address)}">${escapeHtml(ips[0].address)}</span>` : '';
-    const transfer = `<span class="strip-transfer" title="${escapeHtml(networkTitle)}" aria-label="${escapeHtml(networkTitle)}"><span class="strip-download"><span class="strip-transfer-label">↓</span><b>${rate(network?.downloadBps)}</b></span><span class="strip-upload"><span class="strip-transfer-label">↑</span><b>${rate(network?.uploadBps)}</b></span>${ipChip}</span>`;
-    const location = displayRoute?.ok
-      ? [displayRoute.countryZh || displayRoute.country || '国家未知', displayRoute.cityZh || displayRoute.city || '城市未知'].join(' ')
-            : '位置检测中';
-    const domesticLabel = !egress ? '国内检测中' : domestic?.ok ? '国内正常' : '国内异常';
     const markup =
-      '<div class="strip-resources" title="点击 CPU / 内存查看进程，点击硬盘释放空间">' + metric('CPU', cpuPct) + gpuMetric + metric('内存', memoryPct) + diskMetric + '</div>' +
-      `<div class="strip-network"><button type="button" class="strip-route-row strip-route-foreign strip-proxy" title="${escapeHtml(foreignTitle)}"${ackAttr}><span class="strip-route-dot ${routeClass(displayRoute, proxyShort ? alert : null)}"></span><span>${routeLabel}</span><span class="strip-location">${escapeHtml(location)}</span>${clashDelay ? `<span class="strip-delay" data-state="known">${clashDelay.delayMs}<small>ms</small></span>` : proxy?.clashDelay?.status === 'timeout' ? '<span class="strip-delay" data-state="timeout">节点超时</span>' : ''}</button>` +
-      transfer + (showDomesticRoute() ? `<span class="strip-route-row strip-route-domestic" title="${escapeHtml(domesticTitle)}"><span class="strip-route-dot ${routeClass(domestic)}"></span>${domesticLabel}</span>` : '') + '</div>';
+      '<div class="strip-resources" title="点击 CPU / 内存查看进程，点击硬盘释放空间">' + metric('CPU', cpuPct) + gpuMetric + metric('内存', memoryPct) + diskMetric + '</div>';
     if (stripEl._resourceMarkup === markup) return;
     stripEl._resourceMarkup = markup;
     // Keep focused/hovered resource anchors alive during the telemetry heartbeat.
@@ -589,11 +835,9 @@ function _sessionWarningText(session) {
         currentDisk.querySelector('b').textContent = nextDisk.querySelector('b').textContent;
         currentDisk.querySelector('i').style.width = nextDisk.querySelector('i').style.width;
       });
-      stripEl.querySelector('.strip-network').innerHTML = template.content.querySelector('.strip-network').innerHTML;
     } else stripEl.innerHTML = markup;
     stripEl.title = '';
     stripEl.style.display = 'flex';
-    // 点击 VPN 行打开流量详情（renderer/vpn-traffic-panel.js），节点变化的确认在弹层里完成。
   }
 
   // Session rows are rebuilt wholesale whenever status/recency changes. With
@@ -614,6 +858,12 @@ function _sessionWarningText(session) {
 
   function navigationIntentFromTarget(target) {
     if (!target || typeof target.closest !== 'function') return null;
+    const radarPopButton = target.closest('[data-radar-pop]');
+    if (radarPopButton) {
+      const rect = radarPopButton.getBoundingClientRect?.();
+      return { type: 'radar-pop', id: radarPopButton.getAttribute('data-radar-pop'), requestId: radarPopButton.getAttribute('data-radar-request'),
+        rect: rect ? { left: rect.left, top: rect.top, bottom: rect.bottom } : null };
+    }
     const read = target.closest('[data-action="mark-meeting-read"]');
     if (read) return { type: 'read-meeting', id: read.closest('[data-meeting-id]')?.dataset.meetingId };
     const usage = target.closest('[data-usage-id]');
@@ -637,6 +887,10 @@ function _sessionWarningText(session) {
     try {
       if (intent.type === 'read-meeting') {
         markMeetingRead?.(intent.id);
+        return true;
+      }
+      if (intent.type === 'radar-pop') {
+        openRadarPop(intent.id, intent.requestId, intent.rect);
         return true;
       }
       if (intent.type === 'usage') {
@@ -880,14 +1134,28 @@ sessionListEl.addEventListener('keydown', event => {
     const teamParents = new Map();
     // 折叠只影响展示；搜索目录始终包括团队成员，命中后由 revealSearchItem 展开父队。
     const teamUi = typeof window !== 'undefined' ? window.__teamUi : null;
+    // 多级树：中层负责人的成员也进搜索目录，归到顶层负责人名下判「已收起」。
     for (const parent of parents) {
       if (parent._isMeeting) continue;
-      for (const id of teamUi?.membersOf(parent.id, sessionMap, getMeetings()) || []) {
+      const ids = teamUi?.descendantsOf ? teamUi.descendantsOf(parent.id, sessionMap, getMeetings()) : teamUi?.membersOf(parent.id, sessionMap, getMeetings()) || [];
+      for (const id of ids) {
         const member = sessionMap.get(id);
         if (!member || member.hiddenFromSidebar || seen.has(id)) continue;
         items.push(member); seen.add(id); teamParents.set(id, parent.id);
       }
     }
+    // 冷会话（2026-12-03 冷热分离）：不在 sessionMap 里，按摘要并进搜索目录，都算「已收起」；点开时由 openSearchHit 先载入。
+    const coldRows = typeof window !== 'undefined' && window.__coldSessions ? window.__coldSessions.list() : [];
+    const coldItems = coldRows.filter(c => c && c.hubId && !sessionMap.has(c.hubId) && !c.hiddenFromSidebar
+      && c.kind !== 'xresearch-run' && c.purpose !== 'xresearch-research' && c.purpose !== 'hub-assistant'
+      && !(c.title && String(c.title).startsWith('[Team] ')))
+      .map(c => {
+        const s = { ...c, id: c.hubId, status: 'dormant', _cold: true };
+        return { ...s, key: 'live-session:' + s.id, hubSessionId: s.id, meetingId: null,
+          provider: String(s.kind || '').replace(/-resume$/, '').replace(/^deepseek.*$/, 'deepseek'),
+          sidebarHidden: false, archived: true, agentGroup: agentGroupOf(s), updatedAt: latestActivityTime(s),
+          cwd: s.cwd, projectLabel: s.workspaceLabel };
+      });
     return items.map(s => ({ ...s,
       key: (s._isMeeting ? 'live-meeting:' : 'live-session:') + s.id,
       hubSessionId: s._isMeeting ? null : s.id, meetingId: s._isMeeting ? s.id : null,
@@ -896,12 +1164,12 @@ sessionListEl.addEventListener('keydown', event => {
       archived: archived.has(teamParents.get(s.id) || s.id)
         || isHiddenNow(s, item => classifySession(item, { now, sessionMap }), sessionMap)
         || (teamParents.has(s.id) && getActiveSessionId() !== s.id
-          && sidebarCompletedAndStale(s, classifySession(s, { now, sessionMap }), { now, dismissed: !!teamUi?.isDismissed?.(s.id, teamParents.get(s.id)) })),
+          && sidebarCompletedAndStale(s, classifySession(s, { now, sessionMap }), { now, dismissed: !!teamUi?.isDismissed?.(s.id, teamUi?.parentOf?.(s.id) || teamParents.get(s.id)) })),
       agentGroup: agentGroupOf(s),
       updatedAt: latestActivityTime(s),
       cwd: s._isMeeting ? s._meeting.workspace : s.cwd,
       projectLabel: s._isMeeting ? s._meeting.workspaceLabel : s.workspaceLabel,
-    }));
+    })).concat(coldItems);
   });
   function openSearch(detail) {
     if (typeof options.openSearch === 'function') return options.openSearch(detail);
@@ -909,7 +1177,8 @@ sessionListEl.addEventListener('keydown', event => {
   }
   function filteredSidebarItems(sessionMap = getSessions(), sorted = true) {
     const frontId = frontSession(sessionMap)?.id;
-    return collectSidebarItems(sessionMap, sorted).filter(item => item.purpose !== RESIDENT_PURPOSE && item.id !== frontId && sideFilterPasses(item) && projectFilter.matches(item) && (modelFilter === 'all' || sessionFamilies(item, sessionMap).has(modelFilter)));
+    let glassesPinId = null;
+    return collectSidebarItems(sessionMap, sorted).filter(item => item.purpose !== RESIDENT_PURPOSE && item.id !== frontId && item.id !== glassesPinId && sideFilterPasses(item) && projectFilter.matches(item) && (modelFilter === 'all' || sessionFamilies(item, sessionMap).has(modelFilter)));
   }
   // 常驻的助理会话：同用途里最近活动的那个。
   function residentAssistant(sessionMap = getSessions()) {
@@ -918,11 +1187,15 @@ sessionListEl.addEventListener('keydown', event => {
   }
   function revealSearchItem(id, memberId = null) {
     const teamUi = typeof window !== 'undefined' ? window.__teamUi : null;
-    const teamLead = teamUi?.leadOf?.(memberId || id, getSessions(), getMeetings());
+    const directLead = teamUi?.leadOf?.(memberId || id, getSessions(), getMeetings());
+    // 多级树：命中第 3 层时，顶层入口是根负责人，沿途的中层文件夹一并临时展开。
+    const chain = directLead && teamUi?.ancestorsOf ? teamUi.ancestorsOf(memberId || id) : [];
+    const teamLead = directLead ? (chain[0] || directLead) : null;
+    for (const mid of chain.slice(1)) (teamUi.revealForSearch || (lead => teamUi.setCollapsed(lead, false)))(mid);
     const frontId = frontSession()?.id;
     if (frontId && (teamLead || id) === frontId) {
       // 前台永久置顶，不用改其他筛选；命中前台的成员时展开前台下面的列表，被模型筛选挡住的话恢复「全部」。
-      if (teamLead) { (teamUi.revealForSearch || (lead => teamUi.setCollapsed(lead, false)))(teamLead); if (teamUi.isDismissed?.(memberId || id, teamLead)) teamUi.setLeftOpen?.(teamLead, true); }
+      if (teamLead) { (teamUi.revealForSearch || (lead => teamUi.setCollapsed(lead, false)))(teamLead); if (teamUi.isDismissed?.(memberId || id, directLead)) teamUi.setLeftOpen?.(directLead, true); }
       const hit = teamLead ? getSessions().get(memberId || id) : null;
       if (hit && modelFilter !== 'all' && familyOfKind(hit.kind) !== modelFilter) {
         modelFilter = 'all';
@@ -938,10 +1211,6 @@ sessionListEl.addEventListener('keydown', event => {
       // 只为这次定位切过去，不存：否则刷新后自己的会话整片消失（2026-10-17 审核）。
       sideOnly = isSideSession(item); syncWirelessControl();
     }
-    if (!assistantOnly && pinnedOnly !== !!item.pinned) {
-      pinnedOnly = !!item.pinned;
-      savePreference('hubSidebarRange',pinnedOnly ? 'pinned' : String(recentDays)); syncRangeControls();
-    }
     projectFilter.reveal(item);
     const member = teamLead ? getSessions().get(memberId || id)
       : memberId && item._meeting?.subSessions?.includes(memberId) ? getSessions().get(memberId) : null;
@@ -950,15 +1219,11 @@ sessionListEl.addEventListener('keydown', event => {
       if (modelControl) modelControl.value = modelFilter;
       savePreference('hubSidebarModelFilter', modelFilter);
     }
-    if (teamLead) { (teamUi.revealForSearch || (lead => teamUi.setCollapsed(lead, false)))(teamLead); if (teamUi.isDismissed?.(memberId || id, teamLead)) teamUi.setLeftOpen?.(teamLead, true); }
+    if (teamLead) { (teamUi.revealForSearch || (lead => teamUi.setCollapsed(lead, false)))(teamLead); if (teamUi.isDismissed?.(memberId || id, directLead)) teamUi.setLeftOpen?.(directLead, true); }
     else if (member) {
       collapsedDetailsMeetings.delete(id);
       _expandedMeetings.add(id);
       _persistExpandedMeetings();
-    }
-    if (!pinnedOnly && Date.now() - latestActivityTime(item) >= recentDays * 86400000) {
-      recentDays = 3;
-      savePreference('hubSidebarRecentDays', '3'); syncRangeControls();
     }
     collapsedSections.delete(teamUi?.membersOf?.(item.id, getSessions(), getMeetings())?.length ? 'sec-projects' : 'sec-scraps');
     savePreference('hubSidebarCollapsedSections', JSON.stringify([...collapsedSections]));
@@ -968,44 +1233,6 @@ sessionListEl.addEventListener('keydown', event => {
     if (!collectSidebarItems().some(item => item.id === event.detail?.id && item.pinned)) return;
     openContextMenu(event.detail.id, event.detail.x, event.detail.y);
   });
-  let archivingToday = false;
-  async function archiveToday() {
-    if (archivingToday) return;
-    archivingToday = true;
-    const failures = [];
-    try {
-      const ipc = options.ipcRenderer || require('electron').ipcRenderer;
-      const current = sidebarView(filteredSidebarItems());
-      // 只休眠「零碎」里今天空闲的会话：项目负责人（下面还有成员在干活）和前台不动。
-      const map = getSessions(), now = Date.now();
-      const home = homeSections(current, map, item => classifySession(item, { now, sessionMap: map }), now, frontSession(map));
-      const scraps = new Set(home.scraps);
-      for (const item of current.today.filter(item => scraps.has(item) && !item.pinned && !sidebarItemHasUnread(item, map))) {
-        try {
-          // 已经自动休眠的会话没有进程可停，点「休眠」就是把它收进「已收起」。
-          if (!item._isMeeting && item.status === 'dormant') { foldedIds.add(item.id); saveFolded(); continue; }
-          const members = item._isMeeting ? (item._meeting.subSessions || []) : [item.id];
-          for (const id of members) {
-            if (getSessions().get(id)?.status === 'dormant') continue;
-            const result = await ipc.invoke('suspend-session', { sessionId: id });
-            if (!result?.ok) throw new Error(result?.message || result?.error || '休眠失败');
-          }
-          if (item._isMeeting) {
-            const updated = await ipc.invoke('update-meeting-sync', { meetingId: item.id, fields: { status: 'dormant' } });
-            if (!updated) throw new Error('群聊归档状态保存失败');
-          }
-        } catch (error) { failures.push((item.title || item.id) + '：' + error.message); }
-      }
-    } catch (error) { failures.push(error.message); }
-    finally { archivingToday = false; renderSessionList(); }
-    if (failures.length) {
-      const message = '部分会话未归档，仍保留原入口：\n' + failures.join('\n');
-      console.warn('[sidebar] archive:', message);
-      if (options.notify) options.notify(message);
-      else require('./ui-feedback').showHubAlert(message, { document: doc });
-    }
-  }
-
   // 方案 A 的分区（每次渲染算一遍，只读 sections 已有的分桶）：
   //   成员离队、成员未读或回复、整组完成都不影响负责人；只有成员在跑、等输入、待批准、出错、置顶或正被查看时才保住负责人，否则成员没入口。
   //   零碎 = 其余还在时间范围内的会话；已结束（休眠、没有未读、没出错、没置顶）的自动收进「已收起」。
@@ -1042,7 +1269,9 @@ sessionListEl.addEventListener('keydown', event => {
       const members = item._isMeeting || item.id === front?.id ? [] : membersOf(item.id);
       if (isHiddenNow(item, classify, sessionMap)) { collapsed.push(item); continue; }
       // 成员的未读和回复不算：只有在跑 / 等你 / 待批准 / 出错 / 置顶 / 正被查看才保住负责人这个入口。
-      const memberBusy = (keepSelection = true) => members.some(id => { const s = sessionMap.get(id); return s && !isHiddenNow(s, classify, sessionMap) && protectedItem(s, keepSelection); });
+      // 多级树：整棵子树里任何一层在跑 / 等你 / 出错都保住顶层负责人这个入口。
+      const subtree = members.length && teamUi?.descendantsOf ? teamUi.descendantsOf(item.id, sessionMap, getMeetings()) : members;
+      const memberBusy = (keepSelection = true) => subtree.some(id => { const s = sessionMap.get(id); return s && !isHiddenNow(s, classify, sessionMap) && protectedItem(s, keepSelection); });
       if (item.id !== front?.id && foldHides(item, classify(item)) && !protectedItem(item, false) && !memberBusy(false)) { collapsed.push(item); continue; }
       if (!item._isMeeting && item.id !== front?.id && (item.purpose === 'hub-assistant-desk' || isRetiredFront(item)) && !protectedItem(item) && (!classify(item).unread || stale(item)) && !memberBusy()) { collapsed.push(item); continue; }
       if (!protectedItem(item) && !memberBusy() && (!live.has(item) || stale(item) || ended(item))) { collapsed.push(item); continue; }
@@ -1059,7 +1288,11 @@ sessionListEl.addEventListener('keydown', event => {
       const c = classify(s);
       if (c.waiting && !c.error) wait += 1; else if (c.working && !c.error) run += 1;
     }
-    return { projects, scraps, collapsed, collapsedCount: collapsed.length,
+    const coldRows = typeof window !== 'undefined' && window.__coldSessions ? window.__coldSessions.list() : [];
+    const coldArchivedCount = coldRows.filter(c => c && c.hubId && !sessionMap.has(c.hubId) && !c.hiddenFromSidebar
+      && c.kind !== 'xresearch-run' && c.purpose !== 'xresearch-research' && c.purpose !== 'hub-assistant'
+      && !(c.title && String(c.title).startsWith('[Team] '))).length;
+    return { projects, scraps, collapsed, collapsedCount: collapsed.length + coldArchivedCount,
       collapsedToday: collapsed.filter(x => latestActivityTime(x) >= midnight.getTime()).length, wait, run };
   }
 
@@ -1069,6 +1302,7 @@ sessionListEl.addEventListener('keydown', event => {
     // sessions separately, three times a second.
     const renderNow = Date.now();
     const renderSessions = getSessions();
+    try { syncRadarPop(); } catch {}
     const classifications = new Map();
     const classify = item => {
       let result = classifications.get(item);
@@ -1106,19 +1340,40 @@ sessionListEl.addEventListener('keydown', event => {
   // metadata, external badges and exact time labels. Opaque/circular terminal
   // objects deliberately miss the cache. Check the live HTML too: another UI
   // owner (or hover styling) may have edited it since our last commit.
+  // 每行的运行真相 / 异常 / 归类整轮只算一次，签名、行渲染、计数共用。
+  const radarInputs = new Map();
+  const radarInput = item => {
+    let input = radarInputs.get(item);
+    if (!input) {
+      const truth = getSessionRuntimeTruth(item, { now: renderNow });
+      const classified = classify(item).state;
+      // 等额度恢复压过它由来的那次失败（归类里已定）：已排好到点自动继续，不再亮红「!」。
+      const issue = classified === 'quota' ? null : sessionRuntimeIssue(item, truth);
+      input = { truth, issue, state: issue ? 'error' : classified };
+      radarInputs.set(item, input);
+    }
+    return input;
+  };
+  const radarRowSignature = item => {
+    const { truth, issue, state } = radarInput(item);
+    return sidebarRadar.radarSignature(radarFor(item, state, truth, issue, renderNow), renderNow);
+  };
   let presentation = null;
   let presentationUnchanged = false;
   const previous = previousPresentation;
+  const rowSigs = new Map();
+  const memoSeen = new Set(); // 本轮建过或保留的行；整理完按它清理 rowMemo，不让已消失的会话一直占着脱离界面的旧节点
   try {
     const sources = new Set([...sections.failed, ...sections.active, ...sections.today, ...home.projects, ...home.scraps, ...(resident ? [resident] : []), ...(front ? [front] : [])]);
-    for (const item of [...sources]) {
+    // 多级树：边遍历边加，中层负责人的成员也进签名（Set 迭代会走到新加的项）。
+    for (const item of sources) {
       const ids = item._isMeeting ? item._meeting.subSessions || []
         : typeof window !== 'undefined' ? window.__teamUi?.membersOf(item.id, sessionMap, getMeetings()) || [] : [];
       for (const id of ids) if (sessionMap.has(id)) sources.add(sessionMap.get(id));
     }
     const context = JSON.stringify([getActiveSessionId(), getActiveMeetingId(), detailsEnabled, modelFilter,
       [...collapsedSections], [...collapsedDetailsMeetings], [..._expandedMeetings], assistantOn, front?.id || null,
-      home.projects.map(p => p.id), home.scraps.map(p => p.id), home.collapsedCount, home.collapsedToday, home.wait, home.run, [...foldedIds], [...hiddenIds]]);
+      home.projects.map(p => p.id), home.scraps.map(p => p.id), home.collapsedCount, home.collapsedToday, home.wait, home.run, [...foldedIds], [...hiddenIds], radarFilter]);
     const rows = [...sources].map(item => {
       const at = latestActivityTime(item);
       const external = JSON.stringify([formatTime?.(at), sidebarRelativeTime(at),
@@ -1127,12 +1382,15 @@ sessionListEl.addEventListener('keydown', event => {
         !item._isMeeting && typeof window !== 'undefined' ? window.__progressBadgeFor?.(item.id) : null,
         item.currentModel ? modelShort(item.currentModel) : null, unreadMemberIds.has(item.id),
         item._isMeeting ? null : sessionDisplayTitle(item, KIND_LABELS, getMeetings()[item.meetingId]),
-        item._isMeeting || typeof window === 'undefined' ? null : window.__teamUi?.signature(item.id, sessionMap, getMeetings()) || null]);
-      return cachePresentation(item, input => { Object.assign({}, input); return {}; }, external);
+        item._isMeeting || typeof window === 'undefined' ? null : window.__teamUi?.signature(item.id, sessionMap, getMeetings()) || null,
+        item._isMeeting ? null : radarRowSignature(item), item._isMeeting ? null : decisionOf(item.id)?.question ?? null]);
+      const row = cachePresentation(item, input => { Object.assign({}, input); return {}; }, external);
+      rowSigs.set(item, row);
+      return row;
     });
     presentation = { sections, context, rows };
     presentationUnchanged = previous && previous.sections === sections && previous.context === context && rows.length === previous.rows.length
-        && rows.every((row, i) => row === previous.rows[i]) && previous.html === sessionListEl.innerHTML;
+        && rows.every((row, i) => row === previous.rows[i]) && previous.html === sidebarRadar.stripRadarClocks(sessionListEl.innerHTML);
   } catch { /* Custom metadata/badges keep the full renderer path. */ }
   if (presentationUnchanged) {
     renderSidebarStrip(sessionMap);
@@ -1158,10 +1416,13 @@ sessionListEl.addEventListener('keydown', event => {
     ? doc.createDocumentFragment()
     : null;
   const renderTarget = fragment || sessionListEl;
+  // 行级增量只在「离屏建好、再按 key 整理进界面」这条路径上用：没有 fragment / replaceChildren 时占位会被直接插进界面。
+  const memoOk = !!fragment && typeof sessionListEl.replaceChildren === 'function' && incrementalOn();
   if (!fragment) sessionListEl.innerHTML = '';
 
   // 负责人下面的成员：在队的照常排在前面；离队的（交付后休眠、被收工）一律沉到底部，
-  function appendTeamMembers(leadId, members, children) {
+  // level：成员所在的层（顶层负责人的成员 = 2，中层负责人的成员 = 3）；0 = 不参与多级树（前台）。
+  function appendTeamMembers(leadId, members, children, level = 0) {
     const teamUi = typeof window !== 'undefined' ? window.__teamUi : null;
     const shown = members.filter(m => m && (modelFilter === 'all' || familyOfKind(m.kind) === modelFilter) && !isHiddenNow(m, classify, sessionMap));
     const mustShow = m => sidebarMustStayVisible(m, classify(m), { selected: getActiveSessionId() === m.id });
@@ -1171,7 +1432,7 @@ sessionListEl.addEventListener('keydown', event => {
       && ((foldHides(m, classify(m)) && !sidebarMustStayVisible(m, classify(m)))
         || (!mustShow(m) && sidebarCompletedAndStale(m, classify(m), { now: renderNow }))));
     const left = [...dismissed, ...folded];
-    for (const m of shown) if (!left.includes(m)) appendItem(m, true, children);
+    for (const m of shown) if (!left.includes(m)) appendItem(m, true, children, false, null, level);
     if (!left.length) return;
     const open = !!teamUi.isLeftOpen?.(leadId);
     const fold = doc.createElement('div');
@@ -1180,31 +1441,56 @@ sessionListEl.addEventListener('keydown', event => {
     fold.innerHTML = `<button type="button" class="team-left-toggle" data-team-left-toggle="${escapeHtml(leadId)}" data-sidebar-control="team-left:${escapeHtml(leadId)}" aria-expanded="${open}" title="${open ? '收起' : '展开'}已离队的 ${left.length} 个成员（交付后休眠或被收工；负责人再派活时会叫回）">`
       + `<span class="team-left-caret" aria-hidden="true">${open ? '▾' : '▸'}</span>${folded.length ? '已收起' : '已离队'} ${left.length}</button>`;
     children.appendChild(fold);
-    if (open) for (const m of left) appendItem(m, true, children);
+    if (open) for (const m of left) appendItem(m, true, children, false, null, level);
+  }
+  // 五态（core/team-tree-state.js）：每轮渲染每个会话只算一次。own = 自己；all = 整棵子树（不含自己）各会话的 own。
+  // 离队成员不算进上级的汇总。
+  const treeStates = new Map();
+  function treeNode(id, guard = new Set()) {
+    if (treeStates.has(id)) return treeStates.get(id);
+    const teamUi = typeof window !== 'undefined' ? window.__teamUi : null;
+    const s = sessionMap.get(id);
+    if (guard.has(id)) return { own: 'done', all: [] };
+    guard.add(id);
+    const kids = teamUi && s && !s._isMeeting ? teamUi.membersOf(id, sessionMap, getMeetings()).filter(k => !teamUi.isDismissed?.(k, id)) : [];
+    const kidNodes = kids.map(k => treeNode(k, guard));
+    const all = kidNodes.flatMap(k => [k.own, ...k.all]);
+    const busyKids = kidNodes.filter(k => k.top !== 'done').length;
+    const base = !s ? 'idle' : s._isMeeting ? (sections.states.get(id) || 'idle') : (radarInput(s).state || 'idle');
+    // 后端 team:tree（m3，main/team/service.js teamTree）给的五态带着本地看不到的判据：运行中却长时间没输出（卡住）、
+    // 待批招人计划（决策）、在途排队消息（等待）。它说卡住 / 决策就以它为准；其余用本地每轮刷新的归类，免得等下一次推送才变色。
+    const remote = teamUi?.treeNode?.(id) || null;
+    const local = state5Of(base, { decision: !s?._isMeeting && !!decisionOf(id), childBusy: busyKids > 0 });
+    const own = remote && (remote.state5 === 'stuck' || remote.state5 === 'decision') ? remote.state5 : local;
+    const node = { own, all, remote, roll: rollupStates(all), top: rollupStates([own, ...all]).top || own };
+    treeStates.set(id, node);
+    return node;
   }
   // 单条渲染（会话/会议），供「置顶 recent + 时间组」复用。
   const detailSessionIds = new Set();
-  function appendItem(s, child = false, target = renderTarget, teamWrapped = false, project = null) {
+  // level：多级树里这一行在第几层（顶层 1、中层 2、成员 3）；0 = 不在树里（群聊成员、前台成员）。
+  function appendItem(s, child = false, target = renderTarget, teamWrapped = false, project = null, level = child ? 0 : 1) {
     // 负责人组队：负责人行和它招的成员放进同一个分组，成员用群聊成员同款缩进子行，点开就是普通会话。
-    const teamUi = !child && !teamWrapped && !s._isMeeting && typeof window !== 'undefined' ? window.__teamUi : null;
+    // 三三制（2026-12-07）：第 2 层的会话自己有成员时（中层负责人）同样是可展开的文件夹；第 3 层不再展开。
+    const teamUi = (!child || level === 2) && !teamWrapped && !s._isMeeting && typeof window !== 'undefined' ? window.__teamUi : null;
     const teamMembers = teamUi ? teamUi.membersOf(s.id, sessionMap, getMeetings()) : [];
     if (teamMembers.length) {
       // 方案 A：有成员的负责人就是一个项目文件夹，标题行就是负责人本人——左侧箭头只展开 / 收起，点标题打开负责人。
       const collapsed = !!teamUi.isCollapsed?.(s.id);
       const group = doc.createElement('div');
-      group.className = 'sidebar-group team-group project-folder' + (collapsed ? ' is-collapsed' : '') + (teamMembers.includes(getActiveSessionId()) ? ' has-active-member' : '');
+      group.className = 'sidebar-group team-group project-folder' + (child ? ' tree-mid' : '') + (collapsed ? ' is-collapsed' : '') + (teamMembers.includes(getActiveSessionId()) ? ' has-active-member' : '');
       group.dataset.sidebarGroup = s.id;
       group.dataset.sidebarRenderKey = 'team:' + s.id;
       group.dataset.sidebarRenderTree = 'true';
       target.appendChild(group);
-      appendItem(s, false, group, true, { members: teamMembers, collapsed });
+      appendItem(s, child, group, true, { members: teamMembers, collapsed, level }, level);
       if (collapsed) return;
       const children = doc.createElement('div');
       children.className = 'sidebar-group-children';
       children.dataset.sidebarRenderKey = 'team-members:' + s.id;
       children.dataset.sidebarRenderTree = 'true';
       group.appendChild(children);
-      appendTeamMembers(s.id, teamMembers.map(id => sessionMap.get(id)), children);
+      appendTeamMembers(s.id, teamMembers.map(id => sessionMap.get(id)), children, level + 1);
       return;
     }
     if (s._isMeeting) {
@@ -1277,7 +1563,7 @@ sessionListEl.addEventListener('keydown', event => {
     // Compact rows: stateful provider logo, title, and abbreviated activity time.
     // Runtime/context/unread details remain available through accessible labels.
     const isActive = s.id === getActiveSessionId();
-    const runtimeTruth = getSessionRuntimeTruth(s, { now: Date.now() });
+    const runtimeTruth = radarInput(s).truth;
     const div = doc.createElement('div');
     div.tabIndex = 0;
     div.dataset.sessionId = s.id;
@@ -1287,7 +1573,7 @@ sessionListEl.addEventListener('keydown', event => {
     div.dataset.runtimeConfidence = runtimeTruth.confidence || '';
     const isDormant = runtimeTruth.state === RUNTIME_DORMANT;
     const isResumePending = s._resumePending === true;
-    const issue = sessionRuntimeIssue(s, runtimeTruth);
+    const issue = radarInput(s).issue;
     const isDisconnected = issue?.label === '连接异常';
     const dormantCls = isDormant ? ' dormant' : '';
     const showWaiting = runtimeTruth.state === RUNTIME_WAITING;
@@ -1298,6 +1584,28 @@ sessionListEl.addEventListener('keydown', event => {
       ? partitionSidebarSessions([s], { sessionMap, activeSessionId: getActiveSessionId(), groupMemberIds: new Set([s.id]) }).states.get(s.id)
       : sections.states.get(s.id)) || 'idle';
     const showRunning = dotCls === 'run' || dotCls === 'start';
+    // 行级增量：这一行的全部输入和上一轮一样 → 放一个占位，整理 DOM 时原样保留界面上那一行（见 sidebar-dom-reconciler）。
+    const sig = project || !memoOk ? null : rowSigs.get(s);
+    const tree = s._isMeeting ? null : treeNode(s.id);
+    const memoKey = sig ? [sig, isActive, child, level, tree ? tree.own : '', tree?.remote ? [tree.remote.state5, tree.remote.detail, tree.remote.oneLine, tree.remote.waitNote || ''].join('|') : '', detailsEnabled, dotCls, runtimeTruth.state, runtimeTruth.source || '', runtimeTruth.confidence ?? '', runtimeTruthSummary(runtimeTruth), issue?.label || '', issue?.message || '', s._isMeeting ? '' : decisionOf(s.id)?.question || ''] : null;
+    if (memoKey) memoSeen.add(s.id);
+    const memo = memoKey ? rowMemo.get(s.id) : null;
+    if (memo && memo.key.length === memoKey.length && memo.key.every((v, i) => v === memoKey[i])) {
+      const same = doc.createElement('div');
+      same.dataset.sidebarRenderKey = 'session:' + s.id;
+      same.dataset.sidebarRenderSame = 'true';
+      // 点选会话时 renderer.js 会先直接改界面行的 selected 样式；整理时核对 className，不一致就换成兜底副本。
+      same._sidebarExpectClass = memo.node.className;
+      // 万一这一行换了父节点（比如从「零碎」挪进项目），旧行不在本层：按上次建好的那一行复制一份，补上右键菜单。
+      same._sidebarFallback = () => {
+        const copy = memo.node.cloneNode(true);
+        copy.addEventListener('contextmenu', (e) => { e.preventDefault(); openContextMenu(s.id, e.clientX, e.clientY); });
+        return copy;
+      };
+      if (detailsEnabled) detailSessionIds.add(s.id);
+      target.appendChild(same);
+      return;
+    }
     div.className = 'session-item slim' + (isActive ? ' selected' : '')
       + (showWaiting ? ' need-wait' : '') + (showUnread ? ' need-unread' : '') + dormantCls
       + (showRunning ? ' running' : '')
@@ -1332,15 +1640,30 @@ sessionListEl.addEventListener('keydown', event => {
     // 进展卡状态点 / 待拍板标签（2026-10-27，renderer/progress-view.js）：没有进展卡的会话不显示。悬停标题能看到白话现状。
     const progress = typeof window !== 'undefined' && typeof window.__progressBadgeFor === 'function' ? window.__progressBadgeFor(s.id) : null;
     const bridgeHtml = bridge && bridge.role === 'restart' ? `<span class="bt-badge" data-state="${escapeHtml(bridge.state)}" data-role="${escapeHtml(bridge.role || '')}" title="${escapeHtml(bridge.sub)}">${escapeHtml(bridge.chip)}</span>` : '';
-    div.innerHTML = _sessionKindHtml(s.kind, modelTxt, isDormant && !isResumePending && !issue ? 'dorm' : dotCls, dormantStateTip || (issue?.label === '上轮未完成' ? `${issue.label}：${issue.message}` : runtimeTruthSummary(runtimeTruth)), require('../core/codeagent-models').iconModelId(s), '', subscriptionAccount(s))
+    // U4 单行雷达：右侧时间槽状态感知——运行「● 3:20」/ 待批 / 等你 / 出错「!」；其余行照旧显示「3m」，行高不变。
+    const radar = radarFor(s, dotCls, runtimeTruth, issue, renderNow);
+    const decision = s._isMeeting ? null : decisionOf(s.id);
+    // 红标放进时间格里面（时间格是行尾唯一的一格，拆成两格会把标题挤歪、时间掉到第二行）。
+    const slot = decision ? (project ? timeHtml(s, 0, teamActivityTime(s)) : timeHtml(s, 0)).replace(/^<span class="sl-time/, '<span class="sl-time has-decide').replace(/^(<span[^>]*>)/, open => open + decisionMarkHtml(decision))
+      : radar ? sidebarRadar.slotHtml(radar, { escapeHtml, sessionId: s.id, now: renderNow }) : '';
+    // 五态点（2026-12-07）：图标外圈按五态配色；文件夹标题行显示整棵子树最要紧的状态。悬停仍是原来的细分原因。
+    const shown5 = project ? tree.top : tree.own;
+    const baseTip = dormantStateTip || (issue?.label === '上轮未完成' ? `${issue.label}：${issue.message}` : runtimeTruthSummary(runtimeTruth));
+    // 悬停：在树上的会话先写五态，再写后端细分（detail）和一句话；不在树上的照旧。
+    // 只有进了树的会话（树里的文件夹标题行、第 2 / 3 层成员）才画五态外圈；不用多级树的会话保持原样（界面复审 #43）。
+    const inTree = project ? level >= 1 : level >= 2;
+    // 等你确认超时（waitNote）单列一条原因，不并进「卡住」。
+    const tip5 = inTree && tree.remote ? [STATE5_LABELS[shown5] + (project && shown5 !== tree.own ? '（子树）' : ''), STATUS_LABELS[tree.remote.detail] || baseTip, tree.remote.waitNote, tree.remote.oneLine].filter(Boolean).join(' · ') : baseTip;
+    div.innerHTML = _sessionKindHtml(s.kind, modelTxt, isDormant && !isResumePending && !issue ? 'dorm' : dotCls, tip5, require('../core/codeagent-models').iconModelId(s), '', subscriptionAccount(s)).replace(' data-state="', inTree ? ` data-state5="${shown5}" data-state="` : ' data-state="')
       + '<span class="sl-title" title="' + escapeHtml(displayTitle + (progress ? '\n' + progress.tip : '')) + '">' + _warningHtml(anyWarning) + (progress ? progress.html : '') + accountHtml + bridgeHtml + escapeHtml(displayTitle) + '</span>'
-      + (project ? projectChipsHtml(s, project, showUnread) : timeHtml(s, showUnread ? Math.max(1, unreadCount) : 0));
-    const teamTag = typeof window === 'undefined' ? '' : project ? projectTagHtml(s.id) : window.__teamUi?.rowTagHtml(s.id, sessionMap, getMeetings());
+      + (project ? projectChipsHtml(s, project, showUnread, slot, tree) : (slot || timeHtml(s, showUnread ? Math.max(1, unreadCount) : 0)));
+    const teamTag = typeof window === 'undefined' ? '' : project ? (child ? window.__teamUi?.memberTagHtml?.(s.id) || '' : '') + projectTagHtml(s.id) : window.__teamUi?.rowTagHtml(s.id, sessionMap, getMeetings());
     if (project) {
       div.className += ' project-head' + (project.collapsed ? '' : ' is-open');
       div.draggable = false;
       const n = project.members.length;
-      div.insertAdjacentHTML?.('afterbegin', `<button type="button" class="project-caret" data-team-toggle="${escapeHtml(s.id)}" data-sidebar-control="team:${escapeHtml(s.id)}" aria-expanded="${!project.collapsed}" aria-label="${project.collapsed ? '展开' : '收起'} ${n} 个成员" title="${project.collapsed ? '展开' : '收起'} ${n} 个成员（不打开会话）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>`);
+      const pc = projectCount(s, project);
+      div.insertAdjacentHTML?.('afterbegin', `<button type="button" class="project-caret" data-team-toggle="${escapeHtml(s.id)}" data-sidebar-control="team:${escapeHtml(s.id)}" aria-expanded="${!project.collapsed}" aria-label="${project.collapsed ? '展开' : '收起'} ${n} 个成员" title="${project.collapsed ? '展开' : '收起'} ${n} 个成员（不打开会话）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><i class="pj-caret-n${pc.run ? ' running' : ''}${pc.red ? ' has-member-unread' : ''}" aria-hidden="true">${pc.n}</i></button>`);
       div.setAttribute('aria-label', '项目 · ' + accessibleSummary + ` · ${n} 个成员`);
     }
     if (teamTag) {
@@ -1348,6 +1671,7 @@ sessionListEl.addEventListener('keydown', event => {
       if (titleEl) titleEl.insertAdjacentHTML('afterbegin', teamTag); // 放标题前：长标题被省略号截断时标签仍看得见
     }
     if (child) div.className += ' child';
+    if (level) div.dataset.treeLevel = String(level);
     if (detailsEnabled) {
       div.className += ' has-details';
       div.innerHTML = '<div class="sl-line1">' + div.innerHTML + '</div>'
@@ -1355,25 +1679,62 @@ sessionListEl.addEventListener('keydown', event => {
         + (bridge ? `<div class="bt-badge-sub" data-state="${escapeHtml(bridge.state)}">⇄ ${escapeHtml(bridge.sub)}${bridge.pin ? ' · ' + escapeHtml(bridge.pin) : ''}</div>` : '');
       detailSessionIds.add(s.id);
     }
+    if (slot && radar && !decision) {
+      div.dataset.radarState = dotCls;
+      div.setAttribute('aria-label', (div.getAttribute?.('aria-label') || accessibleSummary) + ' · ' + [radar.label, radar.detail].filter(Boolean).join(' · '));
+    } else if (decision) {
+      // 待你定的行不登记雷达状态：雷达增量刷新（refreshRadarRows）不会把红标换回状态图标。
+      div.setAttribute('aria-label', (div.getAttribute?.('aria-label') || accessibleSummary) + ' · 等你决定');
+    }
     div.addEventListener('contextmenu', (e) => { e.preventDefault(); openContextMenu(s.id, e.clientX, e.clientY); });
+    if (memoKey) rowMemo.set(s.id, { key: memoKey, node: div }); else rowMemo.delete(s.id);
     target.appendChild(div);
   }
 
   // 项目文件夹标题行右侧（和原型一致只放两样）：成员里「N 等你」/「卡住」，再是成员数（不含负责人）。
   // 成员在跑时成员数变蓝、成员有新消息时右上角一个浅色小点，细节在悬停提示里；负责人自己的状态在它的图标上。
-  function projectChipsHtml(lead, project, leadUnread) {
+  // 成员里有人等你 / 卡住时，时间前面照旧挂「N 等你」「卡住」；成员在跑时角标变蓝、成员有新消息时角标带小点，细节在悬停提示里。
+  function projectCount(lead, project) {
     const states = project.members.map(id => sessionMap.get(id)).filter(Boolean).map(m => classify(m));
     const wait = states.filter(c => c.waiting && !c.error).length, bad = states.filter(c => c.error).length;
     const run = states.filter(c => c.working && !c.waiting && !c.error).length, red = states.filter(c => c.unread).length;
     // 数字只算在队的成员；离队的另注一句（2026-11-15：离队成员沉底折叠）。
-    const left = project.members.filter(id => window.__teamUi?.isDismissed?.(id, lead.id)).length;
-    const n = project.members.length - left, at = latestActivityTime(lead);
-    const tip = [`${n} 个在队成员（不含负责人）`, left ? `${left} 个已离队` : '', run ? `${run} 个在跑` : '', wait ? `${wait} 个等你` : '', bad ? `${bad} 个运行异常` : '', red ? `${red} 个成员有新消息` : '',
-      leadUnread ? '负责人有新消息' : '', `负责人最近活动 ${formatTime?.(at) || sidebarRelativeTime(at)}`].filter(Boolean).join(' · ');
-    return '<span class="pj-chips">'
-      + (wait ? `<span class="pj-chip wait" title="${wait} 个成员停在等你">${wait} 等你</span>` : '')
-      + (bad ? `<span class="pj-chip bad" title="${bad} 个成员运行异常">卡住</span>` : '')
-      + `<span class="pj-count${run ? ' running' : ''}${red ? ' has-member-unread' : ''}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${n}</span></span>`;
+    const left = project.members.filter(id => typeof window !== 'undefined' && window.__teamUi?.isDismissed?.(id, lead.id)).length;
+    return { n: project.members.length - left, left, wait, bad, run, red };
+  }
+  function teamActivityTime(item) {
+    if (!item || item._isMeeting) return latestActivityTime(item || {});
+    const members = projectLeadsOf(sessionMap)(item.id);
+    return Math.max(latestActivityTime(item), ...members.map(id => latestActivityTime(sessionMap.get(id) || {})));
+  }
+  function decisionOf(id) { try { return typeof window !== 'undefined' && window.__decisionFor ? window.__decisionFor(id) : null; } catch { return null; } }
+  // 红色实心圆带「!」：和未读（蓝点 / 时间高亮）、运行中（转圈）区分开；悬停说「等你决定」加一句概要。
+  function decisionMarkHtml(d) {
+    const q = String(d.question || '').replace(/\s+/g, ' ').trim();
+    const tip = '等你决定' + (q ? '：' + (q.length > 60 ? q.slice(0, 60) + '…' : q) : '');
+    return `<span class="sl-decide" data-decide-mark="1" role="img" aria-label="${escapeHtml(tip)}" title="${escapeHtml(tip)}">!</span>`;
+  }
+  function projectChipsHtml(lead, project, leadUnread, slot = '', tree = null) {
+    const c = projectCount(lead, project), at = teamActivityTime(lead);
+    // 三三制（2026-12-07）：折叠时冒出整棵子树的「卡住 N · 决策 N」角标（规格第 5 节），替代原来只算直属的「N 等你 / 卡住」。
+    // 展开时下级各自的状态点已经看得见，不再重复。
+    const roll = tree ? tree.roll : null;
+    if (roll) {
+      const chips = project.collapsed ? (roll.stuck ? `<span class="pj-chip bad" title="子树里 ${roll.stuck} 个会话卡住（额度、出错或闸门连续失败）">卡住 ${roll.stuck}</span>` : '')
+        + (roll.decision ? `<span class="pj-chip decision" title="子树里 ${roll.decision} 个会话等你拍板">决策 ${roll.decision}</span>` : '') : '';
+      const tip = [`${c.n} 个在队直属（不含负责人）`, c.left ? `${c.left} 个已离队` : '', roll.working ? `子树 ${roll.working} 个工作` : '', roll.waiting ? `${roll.waiting} 个等待` : '',
+        roll.decision ? `${roll.decision} 个等你决策` : '', roll.stuck ? `${roll.stuck} 个卡住` : '', c.red ? `${c.red} 个成员有新消息` : '',
+        leadUnread ? '负责人有新消息' : '', `全队最近回复 ${formatTime?.(at) || sidebarRelativeTime(at)}`].filter(Boolean).join(' · ');
+      // 中层文件夹缩进了一级，有角标时不再挂时间 / 运行计时（悬停提示里有，状态点也看得出），把宽度留给标题。
+      return '<span class="pj-chips" title="' + escapeHtml(tip) + '">' + (chips ? `<span class="tree-rollup">${chips}</span>` : '')
+        + (chips && project.level >= 2 ? '' : slot || timeHtml(lead, leadUnread ? Math.max(1, Number(lead.unreadCount) || 0) : 0, at)) + '</span>';
+    }
+    const tip = [`${c.n} 个在队成员（不含负责人）`, c.left ? `${c.left} 个已离队` : '', c.run ? `${c.run} 个在跑` : '', c.wait ? `${c.wait} 个等你` : '', c.bad ? `${c.bad} 个运行异常` : '', c.red ? `${c.red} 个成员有新消息` : '',
+      leadUnread ? '负责人有新消息' : '', `全队最近回复 ${formatTime?.(at) || sidebarRelativeTime(at)}`].filter(Boolean).join(' · ');
+    return '<span class="pj-chips" title="' + escapeHtml(tip) + '">'
+      + (c.wait ? `<span class="pj-chip wait" title="${c.wait} 个成员停在等你">${c.wait} 等你</span>` : '')
+      + (c.bad ? `<span class="pj-chip bad" title="${c.bad} 个成员运行异常">卡住</span>` : '')
+      + (slot || timeHtml(lead, leadUnread ? Math.max(1, Number(lead.unreadCount) || 0) : 0, at)) + '</span>';
   }
   function projectTagHtml(id) {
     const teamUi = window.__teamUi;
@@ -1400,19 +1761,26 @@ sessionListEl.addEventListener('keydown', event => {
       row.innerHTML = '<span class="fp-avatar" data-state="idle">前</span><span class="fp-main"><span class="fp-line1"><b class="fp-title">前台</b><span class="fp-pin">置顶</span></span><span class="fp-sub">还没打开 · 点一下启动前台</span></span>';
       row.title = '启动 Hub 助理的前台会话';
       row.addEventListener('click', async () => {
+        // 前台按需启动（2026-12-03 轻量化后久不用会休眠）：点下立刻显示「启动中」和已用秒数，CLI 冷启动通常 5–15 秒。
+        if (row.dataset.starting === '1') return;
+        row.dataset.starting = '1'; row.setAttribute('aria-busy', 'true');
+        const sub = row.querySelector('.fp-sub'), before = sub ? sub.textContent : '', t0 = Date.now();
+        const paint = () => { const sec = Math.round((Date.now() - t0) / 1000); if (sub) sub.textContent = sec < 60 ? '启动中… 已用 ' + sec + ' 秒（通常 5–15 秒）' : '启动比平时慢（已 ' + sec + ' 秒），仍在后台启动，好了会自动打开'; };
+        paint(); const ticker = setInterval(paint, 1000); let started = false;
         try {
           const r = await homeIpc?.invoke?.('assistant:ensure-session');
           if (!r?.sessionId) throw new Error(r?.error || '没有拿到前台会话');
-          boundFrontSid = r.sessionId;
+          boundFrontSid = r.sessionId; started = true;
           await selectSession?.(r.sessionId, { forceScrollBottom: true });
-        } catch (error) { require('./ui-feedback').showHubAlert('前台没能启动：' + error.message + '。可以稍后再点一次前台。', { document: doc }); }
+        } catch (error) { require('./ui-feedback').showHubErrorNotice('前台没能启动：' + error.message + '。可以稍后再点一次前台。', { document: doc, key: 'front-session-start-failed' }); }
+        finally { clearInterval(ticker); delete row.dataset.starting; row.removeAttribute('aria-busy'); if (sub && sub.isConnected) sub.textContent = started ? '已启动' : before; }
       });
       wrap.appendChild(row);
       return;
     }
     const c = classify(front);
-    const state = c.error ? 'error' : c.waiting ? 'wait' : c.working ? 'run' : c.unread ? 'unread' : c.dormant ? 'dorm' : 'idle';
-    const own = { error: '运行异常', wait: '等你回复', run: '在跑', unread: '有新消息', dorm: '休眠中，点击唤醒', idle: '' }[state];
+    const state = c.error ? 'error' : c.waiting ? 'wait' : c.state === 'bg' ? 'bg' : c.working ? 'run' : c.unread ? 'unread' : c.dormant ? 'dorm' : 'idle';
+    const own = { error: '运行异常', wait: '等你回复', run: '在跑', bg: '等后台任务', unread: '有新消息', dorm: '休眠中，点击唤醒', idle: '' }[state];
     const unreadCount = c.unread ? Math.max(1, Number(front.unreadCount) || 0) : 0;
     row.className = 'session-item front-pin' + (front.id === getActiveSessionId() ? ' selected' : '')
       + (state === 'run' ? ' running' : '') + (state === 'wait' ? ' need-wait' : '') + (c.unread ? ' need-unread' : '') + (state === 'error' ? ' runtime-error' : '');
@@ -1438,28 +1806,6 @@ sessionListEl.addEventListener('keydown', event => {
     wrap.appendChild(children);
     appendTeamMembers(front.id, members, children);
   }
-  function appendSecHeader(label, items, cls, action, onAction) {
-    const collapsed = collapsedSections.has(cls);
-    const h = doc.createElement('div');
-    h.className = 'session-sec-header ' + cls;
-    h.dataset.sidebarRenderKey='section:'+cls;
-    h.innerHTML = '<button type="button" class="sec-collapse" data-sidebar-control="' + cls + '" aria-label="' + (collapsed ? '展开' : '折叠') + label + '" aria-expanded="' + !collapsed + '">' + (collapsed ? '▸' : '▾') + '</button><span>' + label + '</span><span class="sec-count">' + items.length + '</span><span class="sec-rule"></span>'
-      + (action ? '<button type="button" class="sec-action ' + (cls === 'sec-unread' ? 'sec-mark-all-read' : '') + '">' + action + '</button>' : '');
-    h.addEventListener('click', event => {
-      if (event.target?.closest?.('.sec-collapse') || /sec-collapse/.test(event.target?.className || '')) {
-        event.preventDefault(); event.stopPropagation();
-        if (collapsedSections.has(cls)) collapsedSections.delete(cls); else collapsedSections.add(cls);
-        savePreference('hubSidebarCollapsedSections', JSON.stringify([...collapsedSections]));
-        renderSessionList();
-        return;
-      }
-      if (!event.target?.closest?.('.sec-action') && !/sec-action|sec-mark-all-read/.test(event.target?.className || '')) return;
-      event.preventDefault(); event.stopPropagation();
-      return onAction?.();
-    });
-    renderTarget.appendChild(h);
-    if (!collapsed) for (const item of items) appendItem(item);
-  }
   // 「助理」一栏：常驻最上面，不受筛选影响；会话还没打开时放一行「点击打开」。
   if (assistantOn) {
     const h = doc.createElement('div');
@@ -1479,14 +1825,66 @@ sessionListEl.addEventListener('keydown', event => {
       renderTarget.appendChild(row);
     }
   }
-  if (front || frontEnabled()) appendFrontPin(front);
-  if (home.projects.length) appendSecHeader('项目', home.projects, 'sec-projects');
-  appendSecHeader('零碎', home.scraps, 'sec-scraps', !pinnedOnly && home.scraps.length ? '休眠' : '', archiveToday);
-  if (!home.scraps.length && !collapsedSections.has('sec-scraps')) {
+  if (front || frontEnabled()) {
+    appendFrontPin(front);
+    // 概览条节点由 assistant-overview-strip.js 自己维护，这里只放一个占位，重画时不动它的内容（foreign）。
+    const slot = doc.createElement('div');
+    slot.className = 'ov-strip-slot';
+    slot.dataset.sidebarRenderKey = 'ov-strip-slot';
+    slot.dataset.sidebarRenderForeign = 'true';
+    renderTarget.appendChild(slot);
+  }
+  // 中间插「1 小时内 / 今天 / 3 天内 / 更早」几条浅色分隔，代替原来的「今天 / 3 天」页签。
+  const timeline = [...home.projects, ...home.scraps].map(item => ({ item, at: teamActivityTime(item) }))
+    .sort((x, y) => (Number(!!x.item.bottomed) - Number(!!y.item.bottomed)) || (Number(!!y.item.pinned) - Number(!!x.item.pinned)) || (y.at - x.at) || (latestActivityTime(y.item) - latestActivityTime(x.item)));
+  const midnight = new Date(renderNow); midnight.setHours(0, 0, 0, 0);
+  // 右键「置底」的照旧排在最后，单独一段；「置顶」的排在最前，单独一段（2026-12-02 修：方案 B 改版时漏了置顶排序）。
+  const bucketOf = (at, item) => item?.bottomed ? '置底' : item?.pinned ? '置顶' : renderNow - at < 3600000 ? '1 小时内' : at >= midnight.getTime() ? '今天' : renderNow - at < 3 * 86400000 ? '3 天内' : '更早';
+  let lastBucket = null;
+  // 雷达计数：每次重画都数一遍（与行状态同一套归类）；点了某个计数时列表平铺只显示这一类。
+  // 按组队名册认成员（同「当前概览 · 完成待阅读」）：负责人在群聊里、或负责人会话已关掉，成员行回到顶层，也仍不算待读。
+  const radarRoster = (typeof window !== 'undefined' && window.__teamUi?.rosterIdSet?.()) || new Set();
+  // 2026-12-06 白等消除（C3 / 审查 P1-3）：空闲但行上显示「等回执」的负责人，计数和筛选也归「后台」，
+  // 与行图标同一口径（sidebarWait 同一份判定）；「待验收」不转圈，不进后台计数。
+  const radarClassify = item => {
+    const state = radarInput(item).state;
+    if (state === 'idle') {
+      let w = null;
+      try { w = require('./session-waits').sidebarWait(item, renderNow); } catch {}
+      if (w && w.count) return 'bg';
+    }
+    return state === 'unread' && radarRoster.has(item.id) ? 'idle' : state;
+  };
+  const radarPool = radarCandidates(sessionMap, classify);
+  paintRadarBar(sidebarRadar.radarCounts(radarPool, item => ({ state: radarClassify(item) })));
+  const radarHits = radarFilter ? radarPool.filter(item => sidebarRadar.bucketOfState(radarClassify(item)) === radarFilter)
+    .sort((x, y) => latestActivityTime(y) - latestActivityTime(x)) : null;
+  if (radarHits) {
+    const label = (sidebarRadar.RADAR_BUCKETS.find(b => b.key === radarFilter) || {}).label || '';
+    const h = doc.createElement('div');
+    h.className = 'session-time-group-header sidebar-radar-filter-head';
+    h.dataset.sidebarRenderKey = 'radar-filter:' + radarFilter;
+    h.innerHTML = `<span>只看「${escapeHtml(label)}」· ${radarHits.length} 个</span><button type="button" class="sidebar-radar-clear" data-radar-clear="1" title="回到全部会话">看全部</button>`;
+    renderTarget.appendChild(h);
+    for (const item of radarHits) appendItem(item, false, renderTarget, true);
+  }
+  for (const { item, at } of (radarHits ? [] : timeline)) {
+    const bucket = bucketOf(at, item);
+    if (bucket !== lastBucket) {
+      const h = doc.createElement('div');
+      h.className = 'session-time-group-header';
+      h.dataset.sidebarRenderKey = 'time-group:' + bucket;
+      h.innerHTML = bucket;
+      renderTarget.appendChild(h);
+      lastBucket = bucket;
+    }
+    appendItem(item);
+  }
+  if (radarHits ? !radarHits.length : !timeline.length) {
     const empty = doc.createElement('div');
     empty.className = 'sidebar-empty-hint';
-    empty.dataset.sidebarRenderKey = 'scraps-empty';
-    empty.textContent = pinnedOnly ? '没有置顶的零碎会话' : '没有零碎会话';
+    empty.dataset.sidebarRenderKey = 'list-empty';
+    empty.textContent = radarHits ? '现在没有这类会话' : '近 3 天没有会话';
     renderTarget.appendChild(empty);
   }
   if (markAllSessionsRead && visible.some(item => classify(item).unread)) {
@@ -1505,19 +1903,27 @@ sessionListEl.addEventListener('keydown', event => {
   renderTarget.appendChild(archive);
 
   if (fragment) {
-    if (typeof sessionListEl.replaceChildren === 'function') reconcileSidebarDom(sessionListEl,fragment);
+    if (typeof sessionListEl.replaceChildren === 'function') {
+      reconcileSidebarDom(sessionListEl,fragment);
+      if (memoOk) for (const id of rowMemo.keys()) if (!memoSeen.has(id)) rowMemo.delete(id);
+    }
     else {
       sessionListEl.innerHTML = '';
       sessionListEl.appendChild(fragment);
     }
   }
 
+  { const slot = sessionListEl.querySelector?.('.ov-strip-slot'), strip = doc.getElementById?.('ov-strip');
+    if (slot && strip && strip.parentNode !== slot) slot.appendChild(strip); }
+
   renderSidebarStrip(sessionMap);
 
   if (afterRender) afterRender();
   if (detailsEnabled && options.requestSessionUsage) options.requestSessionUsage([...detailSessionIds]);
 
-  previousPresentation = presentation ? { ...presentation, html: sessionListEl.innerHTML, detailSessionIds: [...detailSessionIds] } : null;
+  previousPresentation = presentation ? { ...presentation, html: sidebarRadar.stripRadarClocks(sessionListEl.innerHTML), detailSessionIds: [...detailSessionIds] } : null;
+  try { syncRadarTicker(); } catch {}
+  try { syncOffscreenMotion(); } catch {}
 
   sessionListEl.scrollTop = savedScrollTop;
   // Whole-list updates must preserve a stationary pointer's expanded group.
@@ -1591,7 +1997,18 @@ sessionListEl.addEventListener('mousedown', (e) => {
     renderSessionList,
     revealSearchItem,
     renderSidebarStrip,
-    getRenderStats: () => ({ ...renderStats }),
+    queueRadarRefresh,
+    // W-C「协作」浮层：某个会话的雷达状态（与子会话行同一套归类：partitionSidebarSessions + 运行异常优先）。
+    radarStatusOf(id) {
+      const sessionMap = getSessions(), s = sessionMap.get(id);
+      if (!s) return null;
+      const now = Date.now(), truth = getSessionRuntimeTruth(s, { now }), issue = sessionRuntimeIssue(s, truth);
+      const state = issue ? 'error' : s._resumePending ? 'start'
+        : partitionSidebarSessions([s], { sessionMap, activeSessionId: getActiveSessionId(), groupMemberIds: new Set([s.id]) }).states.get(s.id) || 'idle';
+      const model = radarFor(s, state, truth, issue, now);
+      return model ? { state, label: model.label, detail: model.detail, bucket: model.bucket } : { state, label: '', detail: '' };
+    },
+    getRenderStats: () => ({ ...renderStats, radarTickerActive: !!radarTicker }),
     // 「会话详情」打开时每行显示累计用量与上下文，触发端据此判断用量变化算不算可见（renderer/surface-change-gate.js）。
     isDetailsEnabled: () => detailsEnabled,
   };
@@ -1602,7 +2019,6 @@ module.exports = {
   isAssistantSession,
   isSideSession,
   createSessionListRenderer,
-  showDomesticRoute,
   compareLatestActivityDesc,
   compareSidebarPlacement,
   isPinnedToBottom,

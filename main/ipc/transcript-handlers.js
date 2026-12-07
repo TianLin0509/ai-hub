@@ -135,6 +135,58 @@ async function withInheritedBranchTurns(args, deps, liveSession, childTurns, par
   return applyTailLimit(merged, limit, parseOpts && parseOpts.fromTail);
 }
 
+// 落盘回退与在线读同一套卡片投影（P1-4）：直接借 AcpSession.readTranscript，按库里 meta.kind 填 kind，
+// 头像不再变成 Codex，工具标题 / 预览 / 改动 diff / 模型 / 上下文用量都和连上时一致。只读，不建会话对象、不起进程。
+function projectSavedAcpCards({ hubSessionId, threadId, kind, turns, opts = {} }) {
+  const { AcpSession } = require('../../core/acp-session');
+  const view = { history: new Map(turns.map(turn => [turn.id, turn])), threadId, active: null, items: new Map(),
+    options: { id: hubSessionId, kind: kind || opts.kind || null }, liveCard: () => ({}) };
+  return AcpSession.prototype.readTranscript.call(view, { ...opts, toolPreviews: opts.toolPreviews !== false });
+}
+
+// 只读打开 ACP（Antigravity 结构化）本地历史库，不经会话对象、不启动进程：交接中结构化对象已撤下、
+// 终端还没绑上原生记录的那一刻，卡片仍有东西可看（m5 压测：收起真实终端第 1 步整屏「原生记录尚未绑定」）。
+function readSavedAcpTurns(hubSessionId, opts = {}) {
+  if (!hubSessionId) return [];
+  return require('../../core/acp-history-readonly').withSavedAcpHistory(hubSessionId, (db, meta) => {
+    const threadId = meta.sessionId || null;
+    const limit = Number.isFinite(Number(opts.limit)) && Number(opts.limit) > 0 ? Number(opts.limit) : 50;
+    const rows = db.prepare('SELECT * FROM turns ORDER BY ordinal DESC LIMIT ?').all(limit).reverse();
+    const turns = rows.map(row => ({ ...JSON.parse(row.value),
+      items: db.prepare('SELECT value FROM items WHERE turn_id=? ORDER BY ordinal').all(row.id).map(item => JSON.parse(item.value)) }));
+    return projectSavedAcpCards({ hubSessionId, threadId, kind: meta.kind, turns, opts });
+  }, []);
+}
+
+// 结构化会话暂时连不上（交接中 / 进程没起来 / 连接失败）时的「最后已知内容」：只读、不拉起进程。
+// 先读会话对象内存里的历史（ACP 没加载过时只读本地历史库），没有再按原生记录文件解析（Antigravity 的 brain 记录）。
+// 都没有也不报错：返回空历史 + connectionError，界面只显示一行灰色小字并稍后自动刷新。
+async function lastKnownNativeHistory(nativeSession, session, opts, deps, error) {
+  const reason = String(error?.message || error || '');
+  const base = { transcriptPath: session?.transcriptPath || null, error: null, connectionError: reason || 'unavailable', lastKnown: true };
+  const limitOpts = { limit: 50, fromTail: true, ...(opts || {}), toolPreviews: true };
+  try {
+    const turns = typeof nativeSession?.peekTranscript === 'function' ? nativeSession.peekTranscript(limitOpts) : [];
+    if (Array.isArray(turns) && turns.length) return { ...base, turns, source: 'last-known-memory' };
+  } catch {}
+  try {
+    const saved = readSavedAcpTurns(session?.id || nativeSession?.options?.id, { ...limitOpts, kind: session?.kind || nativeSession?.options?.kind });
+    if (saved.length) return { ...base, turns: saved, source: 'last-known-acp-store' };
+  } catch {}
+  const file = session?.transcriptPath;
+  if (file && /^gemini(?:-resume)?$/.test(String(session?.transcriptKind || session?.kind || ''))) {
+    try {
+      if (require('fs').existsSync(file)) {
+        const parseOpts = { limit: 50, fromTail: true, ...(opts || {}), expectedSessionId: session?.geminiChatId };
+        const parsed = await runTranscriptParser(deps, 'gemini', file, parseOpts,
+          require('../../core/gemini-transcript-parser').parseGeminiTranscriptToTurns);
+        if (parsed.turns?.length) return { ...base, turns: parsed.turns, source: 'last-known-disk' };
+      }
+    } catch {}
+  }
+  return { ...base, turns: [], source: 'last-known-empty' };
+}
+
 async function parseProviderTranscript(args = {}, deps) {
   const {
     defaultCodexSessionsRoot,
@@ -167,14 +219,30 @@ async function parseProviderTranscript(args = {}, deps) {
     const nativeCodex = hubSessionId && (sessionManager.getNativeSession?.(hubSessionId) || sessionManager.getNativeCodex?.(hubSessionId));
     if (nativeCodex) {
       try {
+        const channelBusy = require('../../core/channel-collab').channelHold(sessionManager, hubSessionId)
+          || sessionManager.getChannelController?.()?.isBusy?.(hubSessionId);
+        if (channelBusy) throw new Error('channel-busy');
         if (!require('../../core/codex-native-runtime').isUnstartedRuntime(nativeCodex.runtime)) await nativeCodex.start();
       } catch (error) {
         // A failed connection must not hide saved Codex history. Only read the
         // bound, identity-checked file; this is not a reconnect or turn replay.
         const sid=session?.codexSid || nativeCodex.runtime?.threadId;
         const saved=session?.transcriptPath || nativeCodex.options?.resumePath;
-        if (session?.runtimeBackend !== 'codex-app-server' || !sid || !saved
-            || !validateCodexRolloutPath(saved,sid)) throw error;
+        // The public attached view intentionally hides runtimeBackend while the
+        // owned Codex driver remains alive. Read its bound rollout, not its stale
+        // structured cache; never reconnect a writer just to display history.
+        const managedCodex = session?.channelPrimary === 'structured'
+          && /^codex(?:-resume)?$/.test(session.kind || '') && !nativeCodex.isCliProvider;
+        if ((session?.runtimeBackend !== 'codex-app-server' && !managedCodex) || !sid || !saved
+            || !validateCodexRolloutPath(saved,sid)) {
+          // 交接鲁棒化（2026-12-02，Antigravity 现场「加载历史失败：channel-busy」整屏空白）：
+          // 交接中、进程没起来、连接失败时一律显示最后已知内容（内存 → 本地历史库 → 磁盘原生记录），不把错误顶替历史。
+          let soft = error?.message === 'channel-busy';
+          try { soft = soft || !!sessionManager.isChannelManaged?.(hubSessionId); } catch {}
+          try { soft = soft || require('../../core/acp-profiles').isAcpKind(nativeCodex.options?.kind || session?.kind); } catch {}
+          if (soft) return lastKnownNativeHistory(nativeCodex, session, opts, deps, error);
+          throw error;
+        }
         transcriptPath=saved;
         const parseOpts={limit:50,fromTail:true,...opts};
         const parsed=await runTranscriptParser(deps,'codex',saved,parseOpts,parseCodexRolloutToTurns);
@@ -192,9 +260,15 @@ async function parseProviderTranscript(args = {}, deps) {
           const messages=turn.displayMessages.filter(m=>displayIds.has(m.id)||m===final);
           return messages.length || displayIds.has(turn.id+':activity') ? [{...turn,displayMessages:messages}] : [];
         });
-      return {turns:nativeCodex.readTranscript({...opts,toolPreviews:true}),
+      // ACP 会话还没启动时内存是空的：只读本地历史库（peekTranscript），不必等进程起来才有历史。
+      const readNative=typeof nativeCodex.peekTranscript==='function'?nativeCodex.peekTranscript.bind(nativeCodex):nativeCodex.readTranscript.bind(nativeCodex);
+      const LT=require('../../core/latency-trace');
+      if (LT.enabled) { const t0=performance.now(); const turns=readNative({...opts,toolPreviews:true});
+        LT.trace('ipc-native-transcript',{sid:hubSessionId,ms:+(performance.now()-t0).toFixed(1),cards:turns.length,live:!!opts?.latestTurn,peek:!nativeCodex.history?.size});
+        return {turns,refreshedTurns,transcriptPath:session?.transcriptPath || null,error:null,source:nativeCodex.isCliProvider ? 'provider-cli' : (nativeCodex.runtimeBackend === 'agy-acp' || (nativeCodex.options?.kind && require('../../core/acp-profiles').isAcpKind(nativeCodex.options.kind))) ? 'acp' : 'codex-app-server'}; }
+      return {turns:readNative({...opts,toolPreviews:true}),
         refreshedTurns,transcriptPath:session?.transcriptPath || null,
-        error:null,source:nativeCodex.isCliProvider ? 'provider-cli' : nativeCodex.options?.kind && require('../../core/acp-profiles').isAcpKind(nativeCodex.options.kind) ? 'acp' : 'codex-app-server'};
+        error:null,source:nativeCodex.isCliProvider ? 'provider-cli' : (nativeCodex.runtimeBackend === 'agy-acp' || (nativeCodex.options?.kind && require('../../core/acp-profiles').isAcpKind(nativeCodex.options.kind))) ? 'acp' : 'codex-app-server'};
     }
     const native = hubSessionId && sessionManager.getNativeClaude?.(hubSessionId);
     if (native) {
@@ -203,7 +277,7 @@ async function parseProviderTranscript(args = {}, deps) {
       const turns = native.transcript(opts?.nativeLive ? { tailRecords: 4 }
         : Number.isFinite(parseOpts.limit) && parseOpts.fromTail !== false ? { tailRecords: Math.max(4, parseOpts.limit) } : {});
       if (!opts?.nativeLive) {
-        const file = native.historyPath();
+        const file = typeof native.displayHistoryPath === 'function' ? native.displayHistoryPath() : native.historyPath();
         if (file) {
           const parsed = await runTranscriptParser(deps, 'claude', file, { ...native.historyExclusions(), ...parseOpts }, parseClaudeTranscriptToTurns);
           history = parsed.turns || [];
@@ -227,8 +301,15 @@ async function parseProviderTranscript(args = {}, deps) {
     if(/^gemini(?:-resume)?$/.test(String(runtimeKind||''))){
       const bound=session||(hubSessionId?lookupSessionRecord(hubSessionId,deps)?.record:null);
       transcriptPath=bound?.transcriptPath||inPath||null;
-      if(!transcriptPath)return {turns:[],transcriptPath:null,
-        error:isFreshSession(bound)?null:'Antigravity 原生记录尚未绑定，请等待 CLI 启动'};
+      if(!transcriptPath){
+        // 交接鲁棒化：终端还没绑上原生记录（刚开 / 正在交回卡片）时，先给结构化留下的本地历史，不报错顶替历史区。
+        const saved=readSavedAcpTurns(hubSessionId,{limit:50,...opts,kind:'gemini'});
+        let managed=false;try{managed=!!sessionManager.isChannelManaged?.(hubSessionId);}catch{}
+        if(saved.length||managed)return {turns:saved,transcriptPath:null,error:null,lastKnown:true,
+          connectionError:'Antigravity 原生记录尚未绑定',source:saved.length?'last-known-acp-store':'last-known-empty'};
+        return {turns:[],transcriptPath:null,
+          error:isFreshSession(bound)?null:'Antigravity 原生记录尚未绑定，请等待 CLI 启动'};
+      }
       const parseOpts={limit:50,fromTail:true,...opts,expectedSessionId:bound?.geminiChatId};
       const parsed=await runTranscriptParser(deps,'gemini',transcriptPath,parseOpts,
         require('../../core/gemini-transcript-parser').parseGeminiTranscriptToTurns);
@@ -378,7 +459,11 @@ async function parseProviderTranscript(args = {}, deps) {
         && isFreshSession(hubSessionId ? sessionManager.getSession(hubSessionId) : null, { allowMissingTranscript: true })) {
       return { turns: [], transcriptPath, error: null };
     }
-    return { turns: [], transcriptPath, error: err && err.message ? err.message : String(err) };
+    const message = err && err.message ? err.message : String(err);
+    let managed = false;
+    try { managed = !!(hubSessionId && sessionManager.isChannelManaged?.(hubSessionId)); } catch {}
+    if (managed) return { turns: [], transcriptPath, error: null, connectionError: message, lastKnown: true, source: 'last-known-empty' };
+    return { turns: [], transcriptPath, error: message };
   }
 }
 
@@ -415,6 +500,39 @@ async function parseSessionTranscript(args = {}, deps) {
   return { ...result, turns: mergeCommandTurns(result.turns || [], commands, args.opts || {}) };
 }
 
+// 卡片 Ctrl+F 搜整个会话：和卡片同一条解析路径读全部回合，按正文检索，只回命中的回合 id 与位置。
+const transcriptSearchCache = require('../../core/transcript-search-index').createTranscriptSearchCache();
+// 整段会话的索引（Ctrl+F 与问题目录共用一份缓存）。
+async function loadTranscriptIndex(args, deps) {
+  const { buildSearchIndex } = require('../../core/transcript-search-index');
+  const key = String(args.hubSessionId || args.transcriptPath || '');
+  let index = transcriptSearchCache.get(key, args.transcriptPath || null);
+  if (index) return { index, cached: true };
+  const printBefore = args.transcriptPath ? transcriptSearchCache.fingerprint(args.transcriptPath) : null;
+  const result = await parseSessionTranscript({ ...args, query: undefined,
+    opts: { limit: 1e9, fromTail: true, includeBranchHistory: true } }, deps);
+  if (result?.error) return { error: result.error };
+  index = buildSearchIndex(result?.turns || []);
+  const file = result?.transcriptPath || args.transcriptPath || null;
+  transcriptSearchCache.set(key, file, index, file && file === args.transcriptPath && printBefore ? printBefore : undefined);
+  return { index, cached: false };
+}
+async function searchSessionTranscript(args = {}, deps) {
+  const { searchIndex } = require('../../core/transcript-search-index');
+  const query = String(args.query || '');
+  if (!query.trim()) return { totalTurns: 0, totalMatches: 0, hits: [], truncated: false };
+  const started = Date.now();
+  const loaded = await loadTranscriptIndex(args, deps);
+  if (loaded.error) return { error: loaded.error, totalTurns: 0, totalMatches: 0, hits: [] };
+  return { ...searchIndex(loaded.index, query), cached: loaded.cached, searchMs: Date.now() - started };
+}
+// 问题目录：重启后卡片只挂最近几页，早期提问从整段索引里列出（2026-12-03 走查第 5 条）。
+async function sessionQuestionIndex(args = {}, deps) {
+  const loaded = await loadTranscriptIndex(args, deps);
+  if (loaded.error) return { error: loaded.error, totalTurns: 0, questions: [] };
+  return require('../../core/transcript-search-index').questionList(loaded.index);
+}
+
 function registerTranscriptIpc(ipcMain, deps) {
   const {
     transcriptTap,
@@ -429,23 +547,33 @@ function registerTranscriptIpc(ipcMain, deps) {
     if(!native)throw Error('Claude 工具来源不可用，请重新载入会话');
     return require('../../core/claude-tool-details').readClaudeToolResult(native,reference);
   });
+  ipcMain.handle('claude-native:tool-input', (_event, reference = {}) => {
+    const native=deps.sessionManager.getNativeClaude?.(reference.hubSessionId);
+    if(!native)throw Error('Claude 工具来源不可用，请重新载入会话');
+    return require('../../core/claude-tool-details').readClaudeToolInput(native,reference);
+  });
 
   ipcMain.handle('get-last-assistant-text', (_e, sessionId) => {
     const nativeCodex = (deps.sessionManager.getNativeSession?.(sessionId) || deps.sessionManager.getNativeCodex?.(sessionId));
     if (nativeCodex) return nativeCodex.finalText();
     const native = deps.sessionManager?.getNativeClaude?.(sessionId);
-    if (native) return native.transcript().filter(turn => turn.role === 'assistant').at(-1)?.text || null;
+    // 最后一条答复几乎总在最近几组里；先只投影最近 4 组，没有再退回全量（2026-12-03 主进程内存）。
+    if (native) { const last = turns => turns.filter(turn => turn.role === 'assistant').at(-1); return (last(native.transcript({ tailRecords: 4 })) || last(native.transcript()))?.text || null; }
     return transcriptTap.getLastAssistantText(sessionId);
   });
 
   ipcMain.handle('parse-session-transcript', async (_e, args = {}) => {
     return parseSessionTranscript(args, deps);
   });
+  ipcMain.handle('search-session-transcript', async (_e, args = {}) => searchSessionTranscript(args, deps));
+  ipcMain.handle('session-question-index', async (_e, args = {}) => sessionQuestionIndex(args, deps));
   ipcMain.handle('claude-transcript:tool-result', (_event, reference = {}) => readCompactedToolResult(reference));
 }
 
 module.exports = {
   parseSessionTranscript,
+  searchSessionTranscript,
+  sessionQuestionIndex,
   readCompactedToolResult,
   registerTranscriptIpc,
   runTranscriptParser,

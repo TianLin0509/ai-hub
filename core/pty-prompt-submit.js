@@ -78,9 +78,16 @@ function safeSliceEnd(text, end) {
 function splitChunks(payload, chunkSize) {
   const size = Math.max(1, Number(chunkSize) || CHUNK_SIZE);
   const chunks = [];
+  const endMarkerAt = payload.endsWith(BP_END) ? payload.length - BP_END.length : -1;
   let cursor = 0;
   while (cursor < payload.length) {
-    const end = safeSliceEnd(payload, Math.min(payload.length, cursor + size));
+    let end = Math.min(payload.length, cursor + size);
+    // 不把结尾的 BP_END（\x1b[201~）劈成两片：中间隔 15–25ms 时终端可能把孤立 ESC 当按键，
+    // 导致粘贴态无法正常闭合。回退到 BP_END 之前，把完整结束标记放到最后一片。
+    if (endMarkerAt > cursor && end > endMarkerAt && end < payload.length) {
+      end = endMarkerAt;
+    }
+    end = safeSliceEnd(payload, end);
     chunks.push(payload.slice(cursor, end));
     cursor = end;
   }
@@ -124,20 +131,26 @@ function splitInlinePastes(text, maxChars = INLINE_PASTE_MAX_CHARS, maxNewlines 
 //   分块的意义不是"更快"，而是让 socket 队列在最后一片写完时几乎是空的 ——
 //   这样调用方随后发的 \r 才可能独立成一个 stdin chunk，而不是被并进 BP_END 那块。
 //   options.inlinePieces：拆成多段小粘贴（Claude 用，见 splitInlinePastes），每段一次写入。
+//   options.crNewlines：括号粘贴正文里的换行统一写成 \r（Antigravity 用）。Windows 新版
+//     ConPTY（OpenConsole 1.25+）在子进程开启 Kitty 键盘协议（\x1b[>1u）时，会把输入里的
+//     \n（0x0A）映射成 Ctrl+Enter 并编码为 \x1b[13;5u；括号粘贴里 ESC 被编辑器过滤后，
+//     每个换行都会变成字面 [13;5u。\r（0x0D）按标准终端粘贴行为原样通过，agy 识别为换行。
 // 返回实际写出的分片数（1 表示走了不分块的快路径）。
 async function writeBracketedPaste(sessionManager, sid, text, options = {}) {
   const gapMs = Number.isFinite(options.gapMs) ? options.gapMs : CHUNK_GAP_MS;
-  if (options.inlinePieces && String(text == null ? '' : text).length <= INLINE_PASTE_MAX_TOTAL_CHARS) {
-    const pieces = splitInlinePastes(text);
+  const raw = String(text == null ? '' : text);
+  const encode = options.crNewlines ? s => s.replace(/\r\n?|\n/g, '\r') : s => s;
+  if (options.inlinePieces && raw.length <= INLINE_PASTE_MAX_TOTAL_CHARS) {
+    const pieces = splitInlinePastes(raw);
     if (pieces.length > 1 && pieces.length <= INLINE_PASTE_MAX_PIECES) {
       for (let i = 0; i < pieces.length; i += 1) {
-        sessionManager.writeToSession(sid, BP_START + pieces[i] + BP_END);
+        sessionManager.writeToSession(sid, BP_START + encode(pieces[i]) + BP_END);
         if (i < pieces.length - 1) await sleep(gapMs);
       }
       return pieces.length;
     }
   }
-  const payload = BP_START + String(text == null ? '' : text) + BP_END;
+  const payload = BP_START + encode(raw) + BP_END;
   const chunkSize = Number.isFinite(options.chunkSize) ? options.chunkSize : CHUNK_SIZE;
   if (payload.length <= chunkSize) {
     sessionManager.writeToSession(sid, payload);

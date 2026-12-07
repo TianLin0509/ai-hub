@@ -80,8 +80,10 @@ const BLOCKERS = {
 const STALEABLE_BLOCKERS = {
   // agy 1.3.3 prints "You are currently not signed in. ⣷ Signing in..." on every
   // launch while it refreshes the hourly token, then draws the input frame. A real
-  // logout ends on "Select login method" / "sign in to continue", which stay absolute.
-  gemini: [/not signed in/i, /Do you trust the contents of this project/i, /esc to dismiss/i, ...AGY_DIALOG_BLOCKERS, ...CHOICE_DIALOG_BLOCKERS],
+  // logout ends on "Select login method" / "sign in to continue".
+  // 2026-12-02（生产 cli-start-timeouts 81619947 等 2 会话 4 次）：启动刷新令牌时也会闪出「Select login method」，
+  // 随后自动登录并画出输入框——输入框标记出现在它之后就算过期；真退出登录停在这一页（后面没有输入框）仍然拦。
+  gemini: [/not signed in/i, /Select login method/i, /Do you trust the contents of this project/i, /esc to dismiss/i, ...AGY_DIALOG_BLOCKERS, ...CHOICE_DIALOG_BLOCKERS],
   // 选择框答完就消失：之后出现的输入行标记说明它已被新画面盖掉。
   claude: [...CHOICE_DIALOG_BLOCKERS],
   codeagent: [...CODEAGENT_DIALOG_BLOCKERS, ...CHOICE_DIALOG_BLOCKERS],
@@ -97,6 +99,10 @@ function terminalText(buf) {
     // cannot become attached to the preceding splash-screen artwork.
     .replace(/\x1b\[(?:\d+;)?1[Hf]/g, '\n')
     .replace(/\x1b\[(\d*)C/g, (_m, n) => ' '.repeat(Math.min(Number(n) || 1, 200)))
+    // Claude Code 2.1.32x 的底栏改用「跳到第 N 列」（ESC[nG）隔开单词：⏸ ESC[5G manual ESC[12G mode ESC[17G on。
+    //   直接剥掉会拼成「manualmodeon」，手动审批档永远认不出就绪，新会话 60 秒内每条消息白等 20 秒（2026-12-03 负责人 #176）。
+    //   跳到第 1 列（ESC[G / ESC[1G）是重画一行的行首定位，不是单词间隔：丢掉，免得行首多出空格（agy 的输入框正则要求行首紧贴）。
+    .replace(/\x1b\[(\d*)G/g, (_m, n) => (Number(n) > 1 ? ' ' : ''))
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '')
     .replace(/\x1b[@-_]/g, '')
@@ -150,12 +156,13 @@ function isReady(sessionId, kind, buf, options = {}) {
   const markerHit = markerAt >= 0;
   const noMarker = need.length === 0;
   if (!(markerHit || noMarker)) return false;
-  if (buf.length < MIN_BUF_LEN) return false;
-  // gemini 强信号 marker fast-path：marker 命中 + buf ≥ MIN 立即 ready
+  // gemini 强信号 marker fast-path：整个空输入框（上下横线 + 「? for shortcuts」）命中即 ready，不看缓冲长短。
+  // 第二轮 B：agy 改为直接启动后没有 PowerShell 回显垫底，短屏（压测假 agy 257 字）也必须能判就绪。
   if (markerHit && _STRONG_MARKER_KINDS.has(kind)) {
     _onceTrue.add(sessionId);
     return true;
   }
+  if (buf.length < MIN_BUF_LEN) return false;
   // 稳定 = 画面末尾的文字不再变化。TUI 空闲时也会重画同一屏（光标闪烁、同步刷新），
   // 字节长度一直在涨，用长度判稳定对 Claude / Codex 永远不成立。
   const signature = buf.slice(-240).replace(/\s+/g, ' ');

@@ -72,30 +72,82 @@ class NativeAgentJournal {
     this.filePath = path.join(directory, sessionId + '.jsonl');
     this.failure = null;
     this.bytes = 0;
-    this.entries = this.read();
+    // 每个提交 / 活动在文件里的字节位置：较早的已结束提交可以把消息帧从内存拿掉，要用时只读这几段回来
+    // （2026-12-03 主进程内存：24 个活跃结构化会话的消息帧常驻约 200MB）。原始条目不再常驻，只记条数。
+    this.locations = new Map();
+    this.evicted = new Set();
+    const entries = this.read();
     this.records = new Map();
     this.activities = new Map();
-    for (const entry of this.entries) this.project(entry);
+    for (const entry of entries) this.project(entry);
+    this.entryCount = entries.length;
     this.compactIfOversized();
   }
-
-  read() {
-    let raw;
+  locationKey(type, data) { return type === 'activity' ? 'activity:' + data.userMessageId : 'submission:' + (data.submissionId || data.clientSubmissionId); }
+  locate(entry, start, length) {
+    const key = this.locationKey(entry.type, entry.data), spans = this.locations.get(key);
+    if (spans) spans.push([start, length]); else this.locations.set(key, [[start, length]]);
+  }
+  // 按与 project() 完全相同的规则，只重放这一个提交的条目，得到它的 transcriptMessages。
+  loadTranscript(id) {
+    const spans = this.locations.get('submission:' + id);
+    if (!spans) return undefined;
+    let size;
+    try { size = fs.statSync(this.filePath).size; } catch (error) { throw new Error('Native journal unavailable while reloading history: ' + error.message); }
+    // 只要求每段都还在文件里：写失败留下的半行在已记录位置之后，不影响读回；条目身份下面逐条核对。
+    if (spans.some(([start, length]) => start + length > size)) throw new Error('Native journal shorter than recorded; reload required');
+    const fd = fs.openSync(this.filePath, 'r');
+    let frames;
     try {
-      const bytes = fs.readFileSync(this.filePath);
-      raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      this.bytes = bytes.length;
-    }
-    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-    if (raw && !raw.endsWith('\n')) throw new Error('Native journal has an incomplete final record: ' + this.filePath);
-    return raw.split('\n').filter(Boolean).map((line, index) => {
-      const entry = JSON.parse(line);
-      if (entry.version !== 1 || entry.sequence !== index + 1 || entry.sessionId !== this.sessionId
-          || !['submission', 'lifecycle', 'activity'].includes(entry.type) || !entry.data) {
-        throw new Error('Invalid native journal record ' + (index + 1));
+      for (const [start, length] of spans) {
+        const buffer = Buffer.alloc(length); let offset = 0;
+        while (offset < length) { const read = fs.readSync(fd, buffer, offset, length - offset, start + offset); if (!read) break; offset += read; }
+        const entry = JSON.parse(buffer.subarray(0, offset).toString('utf8'));
+        if (entry.sessionId !== this.sessionId || this.locationKey(entry.type, entry.data) !== 'submission:' + id) throw new Error('Native journal location mismatch while reloading history');
+        const { transcriptAppend, ...data } = entry.data, previous = frames;
+        if ('transcriptMessages' in data) frames = data.transcriptMessages;
+        if (transcriptAppend) frames = mergeFrames(previous, transcriptAppend);
       }
-      return entry;
-    });
+    } finally { fs.closeSync(fd); }
+    return frames;
+  }
+  // 把已结束的较早提交的消息帧从内存拿掉（只在磁盘上有位置可读回时）。
+  evict(id) {
+    if (this.evicted.has(id)) return true;
+    const record = this.records.get(id);
+    if (!record || !('transcriptMessages' in record) || !this.locations.has('submission:' + id)) return false;
+    delete record.transcriptMessages; this.evicted.add(id);
+    return true;
+  }
+  restore(id) {
+    if (!this.evicted.has(id)) return;
+    const record = this.records.get(id), frames = this.loadTranscript(id);
+    if (record && frames !== undefined) record.transcriptMessages = frames;
+    this.evicted.delete(id);
+  }
+  restoreAll() { for (const id of [...this.evicted]) this.restore(id); }
+
+  // 按字节逐行读（换行字节不会出现在 UTF-8 多字节序列里，逐行严格解码与整份严格解码等价），顺手记下每条的位置。
+  read() {
+    let bytes;
+    try { bytes = fs.readFileSync(this.filePath); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    if (bytes.length && bytes[bytes.length - 1] !== 0x0a) throw new Error('Native journal has an incomplete final record: ' + this.filePath);
+    const decoder = new TextDecoder('utf-8', { fatal: true }), entries = [];
+    for (let start = 0; start < bytes.length;) {
+      const nl = bytes.indexOf(0x0a, start);
+      if (nl > start) {
+        const entry = JSON.parse(decoder.decode(bytes.subarray(start, nl))), index = entries.length;
+        if (entry.version !== 1 || entry.sequence !== index + 1 || entry.sessionId !== this.sessionId
+            || !['submission', 'lifecycle', 'activity'].includes(entry.type) || !entry.data) {
+          throw new Error('Invalid native journal record ' + (index + 1));
+        }
+        entries.push(entry); this.locate(entry, start, nl - start);
+      }
+      start = nl + 1;
+    }
+    this.bytes = bytes.length;
+    return entries;
   }
 
   project(entry) {
@@ -141,11 +193,13 @@ class NativeAgentJournal {
     // Validate before writing. A failed append must not update in-memory truth.
     const target = type === 'activity' ? this.activities : this.records;
     const id = type === 'activity' ? data.userMessageId : data.submissionId || data.clientSubmissionId;
+    // 已被拿掉帧的旧提交又有新写入（迟到的帧）：先读回，差分和合并都按完整的旧帧算。
+    if (type !== 'activity' && this.evicted.has(id)) this.restore(id);
     const old = target.get(id);
     // Trim before diffing: the stored form is what a later delta compares
     // against, so diffing the untrimmed frames would never match.
     const stored = trimRecordForJournal(data);
-    const entry = { version: 1, sequence: this.entries.length + 1,
+    const entry = { version: 1, sequence: this.entryCount + 1,
       sessionId: this.sessionId, type, at: Date.now(), data: this.asDelta(stored, old) };
     this.project(entry);
     if (old) target.set(id, old); else target.delete(id);
@@ -165,8 +219,10 @@ class NativeAgentJournal {
       this.failure = error;
       throw error;
     } finally { fs.closeSync(fd); }
+    const start = this.bytes;
     this.bytes += Buffer.byteLength(line, 'utf8');
-    this.entries.push(entry);
+    this.entryCount++;
+    this.locate(entry, start, this.bytes - start - 1);
     this.project(entry);
     return entry;
   }
@@ -177,7 +233,8 @@ class NativeAgentJournal {
   // rewrite is atomic (temp file + rename); on any failure the original file
   // stays authoritative and the next open simply tries again.
   compactIfOversized({ minBytes = COMPACT_MIN_BYTES } = {}) {
-    if (this.bytes < minBytes || this.entries.length <= this.records.size + this.activities.size) return false;
+    if (this.bytes < minBytes || this.entryCount <= this.records.size + this.activities.size) return false;
+    this.restoreAll();
     const compact = [];
     for (const record of this.records.values()) {
       const { lifecycleType, ...data } = record;
@@ -196,10 +253,11 @@ class NativeAgentJournal {
       try { fs.rmSync(temp, { force: true }); } catch { /* best effort */ }
       return false;
     }
-    this.entries = entries;
+    this.entryCount = entries.length;
     this.bytes = Buffer.byteLength(body, 'utf8');
-    this.records = new Map(); this.activities = new Map();
-    for (const entry of entries) this.project(entry);
+    this.records = new Map(); this.activities = new Map(); this.locations = new Map();
+    let offset = 0;
+    for (const entry of entries) { const length = Buffer.byteLength(JSON.stringify(entry), 'utf8'); this.locate(entry, offset, length); offset += length + 1; this.project(entry); }
     return true;
   }
 
@@ -207,7 +265,7 @@ class NativeAgentJournal {
   saveLifecycle(data) { return this.append('lifecycle', data); }
   saveActivity(data) { return this.append('activity', data); }
   listActivities() { return [...this.activities.values()].map(record => ({ ...record })); }
-  list() { return [...this.records.values()].map(record => ({ ...record })); }
+  list() { this.restoreAll(); return [...this.records.values()].map(record => ({ ...record })); }
 }
 
 module.exports = { NativeAgentJournal, mergeFrames, transcriptDelta };

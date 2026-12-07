@@ -5,14 +5,22 @@ const https = require('https');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { stripAnsi } = require('../core/ansi-utils.js');
 const {
   formatBranchSessionTitle,
   isGenericAutoSessionTitle: isGenericAutoSessionTitleForKinds,
 } = require('../core/session-title-guards.js');
 const { continuationTitle, parseReferenceLines } = require('../core/session-reference.js');
+const { controlPromptReason, looksLikeControlTitle } = require('../core/auto-title-control.js');
 
 // 自动起标题走 DeepSeek 官方 API 的 V4.1 Flash。
 const AUTO_TITLE_DEEPSEEK_MODEL = 'deepseek-flash';
+
+function cleanTitlePrompt(text) {
+  // Antigravity 的 Ctrl+Enter 有时只留下 CSI 的参数和终止字母。先清完整序列，再清缺了转义符的残片。
+  return stripAnsi(String(text || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''))
+    .replace(/(?:\[|(?<![\w\[]))\d+;\d+u(?![A-Za-z0-9])/g, ' ');
+}
 
 function postJsonForAutoTitle(endpoint, payload, headers, timeoutMs) {
   return new Promise((resolve, reject) => {
@@ -59,21 +67,21 @@ function createAutoTitleManager(deps) {
   const autoTitleMeetingRe = /^(?:通用|开发|AI 群聊) #\d+$/;
 
   function fallbackSessionTitleFromPrompt(text, kind) {
-    const clean = String(text || '')
-      .replace(/[#*_`>\[\](){}<>]/g, ' ')
+    const clean = cleanTitlePrompt(text)
+      .replace(/[#*_`>(){}<>]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     if (!clean) return '';
-    return clean.slice(0, 18);
+    return clean.slice(0, 54);
   }
 
   function fallbackMeetingTitleFromPrompt(text) {
-    const clean = String(text || '')
-      .replace(/[#*_`>\[\](){}<>]/g, ' ')
+    const clean = cleanTitlePrompt(text)
+      .replace(/[#*_`>(){}<>]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     if (!clean) return '';
-    return `群聊 · ${clean.slice(0, 18)}`;
+    return `群聊 · ${clean.slice(0, 54)}`;
   }
 
   async function generateSessionTitleFromPrompt(text, scope = 'session') {
@@ -214,22 +222,35 @@ function createAutoTitleManager(deps) {
     const { hubSessionId } = ev || {};
     // 标题只取用户自己的话。Hub 附带块（规则、工作区规则、记忆索引）2026-10-13 起放在正文前面，
     // 各 CLI 的 hook 上报的是整段原文，不剥掉标题会变成「Codex · ai-hub-rules ref=」。
-    const text = require('../core/synthetic-user-filter').splitHubEnvelopes(ev && ev.text).text;
+    const text = require('../core/synthetic-user-filter').splitHubEnvelopes(cleanTitlePrompt(ev?.text)).text;
     if (!hubSessionId || !text || autoTitleInFlight.has(hubSessionId)) return;
+    // 标题保持占位，等第一条有实际任务内容的消息（core/auto-title-control.js，纯规则、不调模型）。
+    if (controlPromptReason(text)) return;
     const session = sessionManager.getSession(hubSessionId);
     if (!session || session.meetingId || session.userRenamed) return;
     if (!isAutoTitleSessionKind(session.kind)) return;
+    // 兜底：以前按控制类消息起歪的名（如「提高最大努力等级设置」），第 1 条实质消息到来时重起一次，只一次。
+    const canRetitle = s => !!(s && s.autoTitleGenerated && !s.userRenamed && !s.autoTitleControlRechecked
+      && !s.branchSourceSessionId && !isGenericAutoSessionTitle(s.title) && looksLikeControlTitle(s.title));
+    const retitle = canRetitle(session);
+    // 「第 1 条实质消息」就是核对点：标题正常就记下已核对，之后的消息不再看（审查 12-03）。
+    if (!retitle && session.autoTitleGenerated && !session.autoTitleControlRechecked && !session.branchSourceSessionId
+        && !isGenericAutoSessionTitle(session.title)) {
+      sessionManager.updateSessionMeta(hubSessionId, { autoTitleControlRechecked: true });
+      return;
+    }
     // Older resume paths incorrectly marked harness placeholders as named.
-    if (session.autoTitleGenerated && !isGenericAutoSessionTitle(session.title)) return;
-    if (!session.branchAutoTitlePending && !isGenericAutoSessionTitle(session.title)) return;
+    if (!retitle && session.autoTitleGenerated && !isGenericAutoSessionTitle(session.title)) return;
+    if (!retitle && !session.branchAutoTitlePending && !isGenericAutoSessionTitle(session.title)) return;
     autoTitleInFlight.add(hubSessionId);
     setTimeout(async () => {
       try {
         const latest = sessionManager.getSession(hubSessionId);
         if (!latest || latest.userRenamed || latest.meetingId) return;
-        if (latest.autoTitleGenerated && !isGenericAutoSessionTitle(latest.title)) return;
+        const retitleNow = retitle && canRetitle(latest);
+        if (!retitleNow && latest.autoTitleGenerated && !isGenericAutoSessionTitle(latest.title)) return;
         if (!isAutoTitleSessionKind(latest.kind)
-            || (!latest.branchAutoTitlePending && !isGenericAutoSessionTitle(latest.title))) return;
+            || (!retitleNow && !latest.branchAutoTitlePending && !isGenericAutoSessionTitle(latest.title))) return;
         const originalTitle = latest.title;
         const originalKind = latest.kind;
         // 用【引用会话】新开的会话（2026-10-20）：不让模型照着引用行把旧标题抄一遍，直接起「旧标题（续）」，已有（续）就递增。
@@ -246,7 +267,11 @@ function createAutoTitleManager(deps) {
             || current.title !== originalTitle || current.kind !== originalKind) return;
         const usedFallback = !title;
         if (!title) title = fallbackSessionTitleFromPrompt(text, (latest.kind || '').replace(/-resume$/, ''));
-        if (!title) return;
+        if (!title) {
+          // 重起名放弃也算核对过，不让后面每条消息都再起一次（审查 12-03）
+          if (retitleNow) sessionManager.updateSessionMeta(hubSessionId, { autoTitleControlRechecked: true });
+          return;
+        }
         const wasPendingBranch = !!latest.branchAutoTitlePending;
         const finalTitle = wasPendingBranch
           ? formatBranchSessionTitle(title, '会话', latest.branchIndex)
@@ -255,6 +280,7 @@ function createAutoTitleManager(deps) {
           title: finalTitle,
           autoTitleGenerated: true,
           ...(wasPendingBranch ? { branchAutoTitlePending: false } : {}),
+          ...(retitleNow ? { autoTitleControlRechecked: true } : {}),
         });
         if (updated) {
           sendToRenderer('session-updated', { session: updated });
@@ -268,7 +294,14 @@ function createAutoTitleManager(deps) {
           }
           // A branch shares the parent's cwd. Renaming that workspace from a
           // child prompt would unexpectedly relabel the parent and siblings.
-          if (workspaceService && updated.cwd && !updated.branchSourceSessionId) {
+          // 兜底重起名时，只在工作区名还是那个起歪的旧标题时才跟着改：用户手动改过的、或别的会话起的名不动（审查 12-03）。
+          const workspaceStillBent = () => {
+            try {
+              const w = workspaceService.getWorkspace(updated.cwd);
+              return !!w && String(w.label || '').trim() === String(originalTitle).trim().slice(0, 60);
+            } catch { return false; }
+          };
+          if (workspaceService && updated.cwd && !updated.branchSourceSessionId && (!retitleNow || workspaceStillBent())) {
             const workspace = workspaceService.updateSuggestedName(updated.cwd, finalTitle);
             if (workspace) {
               const relabeled = sessionManager.updateSessionMeta(hubSessionId, { workspaceLabel: workspace.label });
@@ -283,7 +316,8 @@ function createAutoTitleManager(deps) {
     }, 0);
   }
 
-  function maybeAutoTitleMeetingFromPrompt(meetingId, text) {
+  function maybeAutoTitleMeetingFromPrompt(meetingId, rawText) {
+    const text = cleanTitlePrompt(rawText).trim();
     if (!meetingId || !text || autoMeetingTitleInFlight.has(meetingId)) return;
     const meeting = meetingManager.getMeeting(meetingId);
     if (!meeting || meeting.userRenamed || meeting.autoTitleGenerated) return;

@@ -35,8 +35,13 @@ function normalizeTurnId(value) {
   return normalized || null;
 }
 
+function channelNeedsUser(session) {
+  return !!require('./channel-collab').sessionChannelAttention(session);
+}
+
 function attentionStateOf(session) {
   if (!session || typeof session !== 'object') return ATTENTION_NONE;
+  if (channelNeedsUser(session)) return ATTENTION_NEEDS_INPUT;
   if (nativeRuntime.isNativeAgent(session)) {
     if (nativeRuntime.nativeRuntimeTruth(session).state === 'waiting') return ATTENTION_NEEDS_INPUT;
     return session.replyReady === true ? ATTENTION_REPLY_READY : ATTENTION_NONE;
@@ -55,6 +60,7 @@ function attentionStateOf(session) {
 }
 
 function sessionNeedsUserInput(session) {
+  if (session && typeof session === 'object' && channelNeedsUser(session)) return true;
   if (nativeRuntime.isNativeAgent(session)) {
     return nativeRuntime.nativeRuntimeTruth(session).state === 'waiting';
   }

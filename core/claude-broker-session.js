@@ -26,7 +26,8 @@ class ClaudeBrokerSession extends EventEmitter {
     this.native=new ClaudeNativeSession({...options,
       restoredRecords:journal.list(),restoredActivities:journal.listActivities(),
       persistSubmission:data=>journal.saveSubmission(data),persistLifecycle:event=>journal.saveLifecycle(event),
-      persistActivity:data=>journal.saveActivity(data)});
+      persistActivity:data=>journal.saveActivity(data),
+      loadSubmissionFrames:id=>journal.loadTranscript(id),evictSubmissionFrames:id=>journal.evict(id)});
     this.usageService=new (require('../main/usage/session-token-usage-service').SessionTokenUsageService)({
       publish:(_id,usage)=>{this.sessionUsage=usage;this.emit('session-usage',usage);},logger:console});
     for(const event of ['data','diagnostic','action-error','migration-draft','usage','exit']) {

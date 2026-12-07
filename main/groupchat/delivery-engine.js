@@ -234,9 +234,15 @@ function createDeliveryEngine({meetingManager,sessionManager,getHubDataDir,getDi
     // The workflow assigns each step's members; lit avatars never pick who starts.
     void recipientSids;
     if(!String(goal || '').trim())throw new Error('请输入本次任务');
+    const cfg=meeting(id).serialWorkflow;
+    const slots=meeting(id).slotSpecs || [];
+    for(const stage of cfg.deliveryStages || []){
+      if(!Array.isArray(stage?.members) || !stage.members.length || stage.members.some(member=>slots.findIndex((s,i)=>(s.memberId || `m${i+1}`)===member)<0)){
+        throw new Error('工作流成员缺失，请核对成员设置');
+      }
+    }
     own(id);const old=read(id);if(old && !terminal(old))throw new Error('本次任务尚未交付，请继续或结束当前任务');
     if(old)fs.writeFileSync(path.join(base(id),old.id,'已结束运行.json'),JSON.stringify(old,null,2),'utf8');
-    const cfg=meeting(id).serialWorkflow;
     const r={id:crypto.randomUUID(),goal:String(goal),workspace:meeting(id).workspace,projectLocator:cfg.projectLocator || '',kind:cfg.deliveryKind,
       stages:JSON.parse(JSON.stringify(cfg.deliveryStages)),steps:[],status:'running',budgetStart:0,createdAt:Date.now(),error:''};
     r.steps.push(D.newStep(r,0));D.prepare(base(id),r,r.steps[0]);

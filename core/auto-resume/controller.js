@@ -141,6 +141,21 @@ class AutoResume {
     return count;
   }
 
+  // 重启续跑闸门（core/boot-resume-gate.js）用：bootScan 放行后会在后台拉起并续跑的会话（预判，真正发送前仍逐个复判）。
+  bootCandidates() {
+    const out = [];
+    for (const snap of this.store.all()) {
+      if (snap.hubPid === this.d.hubPid || snap.suspendedReason) continue;
+      const where = this.interruptionOf(snap);
+      if (where.trigger !== 'hub-restart') continue;
+      try {
+        const { verdict, session } = this.decide({ sessionId: snap.sessionId, ...where, origin: 'background', wake: true, snapAt: snap.at, cliGen: null });
+        if (verdict.send) out.push({ id: snap.sessionId, title: session?.title || '未命名会话', reason: '后台任务随重启丢失' });
+      } catch {}
+    }
+    return out;
+  }
+
   enqueue(item) {
     const key = `${item.sessionId}|${item.interruption}`;
     if (this.handled.has(key) || [...this.running].some(q => q.sessionId === item.sessionId) || this.queue.some(q => q.sessionId === item.sessionId)) return false;
@@ -459,6 +474,51 @@ class AutoResume {
     if (outcome === 'uncertain') { this.record(item, session, 'uncertain', 'patrol-auto', `${what}：${r.label}，送达结果不明（${receiptText(receipt) || '没有拿到开工确认'}），未重发`); return { outcome: 'uncertain', reason: receiptText(receipt) }; }
     this._safe(() => releaseSession(this.d.dataDir, sid, token)); this._safe(() => releaseClaim(this.d.dataDir, sid, key, owner));
     return { outcome: 'not-sent', reason: receiptText(receipt) || '没发出去' };
+  }
+
+  // 而那一回合随旧进程丢了——不等巡逻判停（默认只提醒），Hub 亲眼看到的故障直接续一次。
+  // 与巡逻、按钮、软压缩共用同一套认领（每次断线一个认领键）与会话租约、发送名额与错峰；发的是巡逻续跑语（先自查、已完成的不重做）。
+  // 总开关关、这个会话关了自动续跑 → 不发；重连后已经在跑（待发箱补发了原消息等）→ 不发；同一会话 30 分钟内最多 2 次，防崩溃循环。
+  async resumeAfterCut({ sessionId, at = this.d.now(), reason = '进程中途退出' } = {}) {
+    const item = { sessionId, batch: `cut-${sessionId}-${at}`, trigger: 'cut', interruption: `cut-${at}`, key: `${sessionId}|cut|${at}`, attempts: 0, by: 'cut-resume' };
+    const session = () => this.sessionInfo(sessionId);
+    const skip = reason => { this.record(item, session(), 'skipped', 'cut-resume', reason); return { outcome: 'skipped', reason }; };
+    if (this.closed) return { outcome: 'skipped', reason: 'Hub 正在退出' };
+    if (!this.d.enabled()) return skip('自动续跑总开关已关');
+    const meta = session();
+    if (!meta) return { outcome: 'skipped', reason: '会话已删除' };
+    if (meta.autoResumeDisabled === true) return skip('这个会话关了自动续跑');
+    if (meta.meetingId) return skip('群聊成员由群聊自己接续');
+    // 用户这一轮按过停止 / 主动关闭或休眠（停止记录还在，亲手再发消息才清）：是他要停，不续（#234 必改 2）。
+    const intent = this._safe(() => this.store.intent(sessionId));
+    if (intent) return skip(intent.reason === 'esc' ? '这一轮你按过停止，不自动续' : '你主动关闭或休眠过它，不自动续');
+    const recent = (this.cutTimes = this.cutTimes || new Map()).get(sessionId) || [];
+    const fresh = recent.filter(t => this.d.now() - t < 30 * 60_000);
+    if (fresh.length >= 2) return skip('30 分钟内已断线续跑 2 次，疑似反复崩溃，停下等你看');
+    await sleep(this.settleMs);
+    if (!this.d.getLive(sessionId)) return skip('会话不在运行');
+    if (this.d.isTurnActive(sessionId)) return skip('重连后已经在干活（原消息已补发或别的通道已续），不重复发');
+    const claim = claimResume(this.d.dataDir, sessionId, item.interruption, 'cut-resume', { now: this.d.now() });
+    if (!claim.ok) return skip(`${ownerLabel(claim.by)}已经接手`);
+    const lease = claimSession(this.d.dataDir, sessionId, 'cut-resume', { now: this.d.now(), note: 'cut' });
+    if (!lease.ok) { this._safe(() => releaseClaim(this.d.dataDir, sessionId, item.interruption, 'cut-resume')); return skip(`${ownerLabel(lease.by)}正在给它发，没有重复发`); }
+    item.attempts = 1;
+    this.cutTimes.set(sessionId, [...fresh, this.d.now()]);
+    let receipt;
+    await this.takeSlot();
+    try {
+      receipt = await this.d.sendPrompt(sessionId, patrolResumeText(reason), `auto-resume:cut:${sessionId}:${at}`.slice(0, 160), {
+        shouldWrite: () => holdsSession(this.d.dataDir, sessionId, lease.token, { now: this.d.now() }) && !this.d.isTurnActive(sessionId),
+      });
+    } catch (error) { receipt = { ok: false, notSent: !!error.notSent, message: error.message }; }
+    finally { this.releaseSlot(); }
+    const outcome = classifyReceipt(receipt);
+    if (outcome === 'sent') { this.record(item, session(), 'resumed', 'cut-resume', `回合中途断线（${reason}），重连后已自动续一次，已收到开工确认`); return { outcome }; }
+    if (outcome === 'uncertain') { this.record(item, session(), 'uncertain', 'cut-resume', `回合中途断线，重连后自动续送达结果不明（${receiptText(receipt) || '没有拿到开工确认'}），未重发`); return { outcome }; }
+    this._safe(() => releaseClaim(this.d.dataDir, sessionId, item.interruption, 'cut-resume'));
+    this._safe(() => releaseSession(this.d.dataDir, sessionId, lease.token));
+    this.record(item, session(), 'failed', 'cut-resume', `回合中途断线，重连后自动续没发出去（${receiptText(receipt) || '未知原因'}），巡逻会接着提醒`);
+    return { outcome: 'not-sent', reason: receiptText(receipt) };
   }
 
   close() { this.closed = true; clearTimeout(this.timer); clearTimeout(this.rescanTimer); this.timer = null; try { this.patrol?.stop(); } catch {} }

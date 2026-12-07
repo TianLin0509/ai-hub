@@ -8,10 +8,20 @@ function validateValue(value, schema, name) {
     return;
   }
   if (schema.anyOf) {
-    if (!schema.anyOf.some(s => Object.hasOwn(s, 'const') && s.const === value)) throw new Error('请选择有效答案：' + name);
+    if (schema.anyOf.every(s => s && Object.hasOwn(s, 'const'))) {
+      if (!schema.anyOf.some(s => s.const === value)) throw new Error('请选择有效答案：' + name);
+      return;
+    }
+    for (const branch of schema.anyOf) {
+      if (branch?.type === 'null') { if (value === null) return; continue; }
+      try { validateValue(value, branch, name); return; } catch {}
+    }
+    throw new Error('请选择有效答案：' + name);
+  }
+  if (schema.enum) {
+    if (!schema.enum.includes(value)) throw new Error('请选择有效答案：' + name);
     return;
   }
-  if (schema.enum && !schema.enum.includes(value)) throw new Error('请选择有效答案：' + name);
   switch (schema.type) {
     case 'string':
       if (typeof value !== 'string') throw new Error('请填写文字：' + name);
@@ -45,4 +55,14 @@ function validateElicitation(result, schema) {
   }
   return { action:'accept', content };
 }
-module.exports = { validateElicitation };
+// 模型向用户提问（千问 _meta.qwenQuestions、ask_question 工具、kind=ask、带 questions 负载）：
+// 全自动档也必须交给用户回答，不能按「允许」静默放行（P0-7）。
+function isQuestionRequest(params) {
+  const tool = params?.toolCall || {};
+  const meta = tool._meta || {};
+  // 只认工具名 / 元数据 / kind / questions 负载；标题是给人看的描述（命令、文件名里可能恰好带 ask_question），不参与判断。
+  const name = String(tool.name || tool.toolName || meta.toolName || '').toLowerCase();
+  return !!(meta.qwenQuestions || meta.questions || tool.kind === 'ask' || /(^|[^a-z])ask[ _]?(user[ _]?)?question/.test(name)
+    || Array.isArray(tool.rawInput?.questions) || Array.isArray(params?.questions));
+}
+module.exports = { validateElicitation, isQuestionRequest };

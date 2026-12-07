@@ -2,16 +2,94 @@
 const { displayUserText, hubAttachedFields } = require('./synthetic-user-filter');
 const END = new Set(['completed', 'failed', 'interrupted']);
 
+// Hook 起止与子 Agent 任务帧（--include-hook-events / task_*）由 Hub 归一成一条按 hook / task 编号的
+// 系统帧存进本轮记录：同一个 Hook 的开始帧被结果帧替换，同一子 Agent 的进度帧合并成一条。
+// 正常放行且没有任何输出的 Hook 结果直接丢掉，本轮记录里只留「运行中」和「拦截 / 出错 / 有话说」的。
+const HOOK_TEXT_LIMIT = 2000;
+const clip = (value, limit = HOOK_TEXT_LIMIT) => typeof value === 'string' ? value.slice(0, limit) : '';
+function hubSystemFrame(frame) {
+  if (!frame || frame.type !== 'system') return null;
+  const at = Date.now();
+  if ((frame.subtype === 'hook_started' || frame.subtype === 'hook_response') && frame.hook_id) {
+    const base = { type: 'system', subtype: 'hub_hook', uuid: 'hook:' + frame.hook_id, hookId: frame.hook_id,
+      hookName: clip(frame.hook_name, 200), hookEvent: clip(frame.hook_event, 80), providerUuid: frame.uuid || null };
+    if (frame.subtype === 'hook_started') return { ...base, status: 'running', startedAt: at };
+    const exitCode = Number.isInteger(frame.exit_code) ? frame.exit_code : null;
+    const text = [frame.stderr, frame.stdout, frame.output].find(v => typeof v === 'string' && v.trim()) || '';
+    // 退出码 2 是 Claude Hook 约定的「拦截」；其余非成功是 Hook 自己出错。
+    const ok = frame.outcome === 'success' && (exitCode === 0 || exitCode === null);
+    const status = exitCode === 2 ? 'blocked' : ok ? 'completed' : 'failed';
+    return { ...base, status, outcome: clip(frame.outcome, 40), exitCode, message: clip(text), completedAt: at };
+  }
+  if (/^task_(started|progress|updated|notification)$/.test(frame.subtype || '') && frame.task_id) {
+    const status = frame.subtype === 'task_started' ? 'running'
+      : frame.subtype === 'task_notification' ? frame.status
+        : frame.subtype === 'task_updated' ? frame.patch?.status : null;
+    const usage = frame.usage && typeof frame.usage === 'object' ? { totalTokens: Number(frame.usage.total_tokens) || 0,
+      toolUses: Number(frame.usage.tool_uses) || 0, durationMs: Number(frame.usage.duration_ms) || 0 } : null;
+    return { type: 'system', subtype: 'hub_task', uuid: 'task:' + frame.task_id, taskId: frame.task_id,
+      ...(frame.tool_use_id ? { toolUseId: frame.tool_use_id } : {}),
+      ...(typeof status === 'string' && status ? { status: status.slice(0, 32) } : {}),
+      ...(frame.subtype === 'task_started' ? { description: clip(frame.description, 500), startedAt: at,
+        subagentType: clip(frame.subagent_type, 120), taskType: clip(frame.task_type, 60),
+        backgrounded: frame.is_backgrounded === true } : {}),
+      ...(frame.subtype === 'task_progress' ? { progress: clip(frame.description, 500),
+        lastToolName: clip(frame.last_tool_name, 120) } : {}),
+      ...(usage ? { usage } : {}),
+      ...(frame.subtype === 'task_notification' ? { summary: clip(frame.summary, 4000), completedAt: at } : {}),
+      updatedAt: at };
+  }
+  return null;
+}
+const trivialHook = frame => frame.status === 'completed' && !frame.message;
+
 function captureClaudeMessage(record, frame) {
   if (!record.messages) record.messages = new Map();
   if (!record.streams) record.streams = new Map();
+  if (frame.subtype === 'hub_hook' || frame.subtype === 'hub_task') {
+    const previous = record.messages.get(frame.uuid);
+    const merged = { ...(previous || {}), ...frame, ...(previous?.startedAt ? { startedAt: previous.startedAt } : {}) };
+    // 静默成功的 Hook：之前没记过就不记；记过「运行中」的要留一条已完成记录覆盖它，
+    // 否则已落盘的「运行中」在重启后会变成「结果不明」。卡片投影不显示这类静默完成的 Hook。
+    if (frame.subtype === 'hub_hook' && trivialHook(merged) && !previous) return;
+    record.messages.set(frame.uuid, merged);
+    return;
+  }
   if (frame.type === 'stream_event') {
     const event = frame.event || {};
     const key = frame.parent_tool_use_id || 'root';
+    // W-C「思考 12s」：主回合思考块从开始到结束的真实时长（子 Agent 的思考不算）。记在回合上、按块序号配对：
+    // 实测（CLI 2.1.322）每个块的完整 assistant 帧先于它的 content_block_stop 到达，那时流式草稿已被清掉，不能挂在草稿块上。
+    if (key === 'root') {
+      if (event.type === 'message_start') record.thinkingOpen = {};
+      else if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
+        if (!record.thinkingOpen) record.thinkingOpen = {};
+        record.thinkingOpen[event.index] = Date.now();
+      } else if (event.type === 'content_block_stop' && record.thinkingOpen && record.thinkingOpen[event.index]) {
+        record.thinkingMs = (record.thinkingMs || 0) + Math.max(0, Date.now() - record.thinkingOpen[event.index]);
+        delete record.thinkingOpen[event.index];
+      }
+    }
+    // 帧里的 output_tokens 只是 message_start 的占位值（实测 16，最终 74）。最终用量到了就写回同一调用的帧，
+    // 并记下最后一段输出的时刻，生成速度的分子分母都按真实调用算。换成新帧对象，增量同步才认得出变化。
+    if (event.type === 'message_start') (record.streamMessageIds ||= {})[key] = event.message?.id;
+    if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens)) {
+      const id = record.streamMessageIds?.[key], at = Date.now();
+      for (const [frameKey, saved] of record.messages) {
+        if (saved.type !== 'assistant' || !id || saved.message?.id !== id) continue;
+        record.messages.set(frameKey, { ...saved, hubCallEndedAt: at,
+          message: { ...saved.message, usage: { ...(saved.message.usage || {}), output_tokens: event.usage.output_tokens } } });
+      }
+      // 万一用量先于完整帧到达，留给随后的完整帧补上。
+      if (id) (record.callFinalUsage ||= {})[id] = { outputTokens: event.usage.output_tokens, at };
+    }
     if (event.type === 'message_start') {
       record.streams.set(key, { type: 'assistant', partial: true, uuid: event.message.id,
         parent_tool_use_id: frame.parent_tool_use_id, message: { ...event.message, content: [] } });
     }
+    // 整条消息流完才收掉草稿。块级的完整帧到达时只摘掉那一块（见下方 assistant 分支），
+    // 同一条消息后面的块（思考之后的正文、正文之后的工具）照样逐字流。
+    if (event.type === 'message_stop') { record.streams.delete(key); return; }
     const stream = record.streams.get(key);
     if (!stream) return;
     if (event.type === 'content_block_start') stream.message.content[event.index] = { ...event.content_block };
@@ -28,13 +106,33 @@ function captureClaudeMessage(record, frame) {
     // stamps most frames; anything unstamped is timed on arrival rather than
     // inheriting the turn's start, which would make every row read alike.
     if (!frame.hubObservedAt) frame.hubObservedAt = Date.parse(frame.timestamp || '') || Date.now();
+    const final = frame.type === 'assistant' && record.callFinalUsage?.[frame.message?.id];
+    if (final) frame = { ...frame, hubCallEndedAt: final.at,
+      message: { ...frame.message, usage: { ...(frame.message.usage || {}), output_tokens: final.outputTokens } } };
     record.messages.set(frame.uuid || frame.message?.id, frame);
     if (frame.type === 'assistant') {
-      for (const [key, stream] of record.streams) {
-        if (stream.message.id === frame.message?.id) record.streams.delete(key);
+      for (const stream of record.streams.values()) {
+        if (stream.message.id !== frame.message?.id) continue;
+        // CLI 按块发完整帧（实测先于该块的 content_block_stop）：草稿里摘掉已交付的那一块，留着后面还在流的块。
+        // 帧里的块与草稿里第一个同类（工具按 id）的未交付块配对；整帧一次给全时就全部摘掉。
+        const content = stream.message.content;
+        for (const done of frame.message?.content || []) {
+          const i = content.findIndex(b => b && b.type === done?.type && (done.type !== 'tool_use' || b.id === done.id));
+          if (i >= 0) content[i] = null;
+        }
       }
     }
   }
+}
+
+// 卡片「改过的文件」标签的差异（u-02）。实时转录给界面的工具参数只留白名单字段（core/claude-tool-details.js），
+// 这里附一份有上限的行差异；按工具块缓存，同一次修改在每 150 ms 的刷新里只算一次，也不重复传改动原文。
+const editDiffCache = new WeakMap();
+function editDiffField(block) {
+  if (block.partialInput || !block.input || typeof block.input !== 'object') return {};
+  if (!editDiffCache.has(block)) editDiffCache.set(block, require('./claude-edit-diff').editDiff(block.name, block.input));
+  const diff = editDiffCache.get(block);
+  return diff ? { editDiff: diff } : {};
 }
 
 // A task-notification turn is the engine resuming work for a background task
@@ -49,6 +147,8 @@ function groupClaudeRecords(records) {
   const groups = [];
   let human = null;
   for (const record of records) {
+    // 回合中途的插话（steerOf = 被插话那一轮的 userMessageId）并进那一轮，不单开一张卡。
+    if (record.steerOf && human && human.record.userMessageId === record.steerOf) { (human.supplements ||= []).push(record); continue; }
     if (!record.nativeActivity) { human = { record, continuations: [] }; groups.push(human); continue; }
     const settledBefore = human && END.has(human.record.status)
       && (human.record.completedAt || 0) <= (record.createdAt || 0);
@@ -60,7 +160,7 @@ function groupClaudeRecords(records) {
 // The live refresh reads a bounded tail. Slicing raw records could cut a
 // continuation from its human turn and make it flicker into a standalone card.
 function tailClaudeRecords(records, count) {
-  return groupClaudeRecords(records).slice(-count).flatMap(group => [group.record, ...group.continuations]);
+  return groupClaudeRecords(records).slice(-count).flatMap(group => [group.record, ...(group.supplements || []), ...group.continuations]);
 }
 
 function projectClaudeRecord(record) {
@@ -75,7 +175,35 @@ function projectClaudeRecord(record) {
   const text = []; const thinking = [];
   const displayByMessage = new Map();
   const thinkingCount = new Map();
+  const subagents = new Map();
+  const hooks = [];
+  // 流式观感（2026-12-02）：本轮已收到的输出（正文 + 思考 + 工具参数原文），进行中给实况条估「约 N token」。
+  const outputParts = [];
+  const subagentEntry = id => {
+    if (!subagents.has(id)) subagents.set(id, { text: [], lastAt: null, task: null });
+    return subagents.get(id);
+  };
   for (const frame of frames) {
+    if (frame.subtype === 'hub_hook') {
+      if (trivialHook(frame)) continue;
+      hooks.push({ id: frame.hookId, name: frame.hookName, event: frame.hookEvent,
+        status: frame.status === 'running' && END.has(record.status) ? 'unknown' : frame.status,
+        exitCode: frame.exitCode ?? null, message: frame.message || '',
+        startedAt: frame.startedAt || null, completedAt: frame.completedAt || null });
+      continue;
+    }
+    if (frame.subtype === 'hub_task') {
+      if (frame.toolUseId) subagentEntry(frame.toolUseId).task = frame;
+      continue;
+    }
+    // 子 Agent 自己的正文（--forward-subagent-text）归到发起它的那次工具调用，不混进主回答和主思考。
+    if (frame.type === 'assistant' && frame.parent_tool_use_id) {
+      const entry = subagentEntry(frame.parent_tool_use_id);
+      for (const block of frame.message?.content || []) {
+        if (block?.type === 'text' && block.text) entry.text.push(block.text);
+      }
+      entry.lastAt = frame.hubObservedAt || entry.lastAt;
+    }
     if (frame.type === 'assistant' && !frame.parent_tool_use_id) {
       const messageId = frame.message?.id || frame.uuid;
       // Claude writes its running commentary as short thinking summaries
@@ -88,6 +216,7 @@ function projectClaudeRecord(record) {
         displayByMessage.set(`${messageId}:thinking:${n}`, { id: `${id}:thinking:${messageId}:${n}`,
           itemId: messageId, clientSubmissionId: record.submissionId, userMessageId: id, providerTurnId: null,
           text: block.thinking.trim(), phase: 'commentary', displayVisibility: 'process', fromThinking: true,
+          ...(frame.partial ? { streaming: true } : {}),
           ts: frame.hubObservedAt || record.createdAt, tsEnd: frame.hubObservedAt || record.createdAt });
       }
       const body = (frame.message?.content || []).filter(b => b?.type === 'text').map(b => b.text || '').join('\n\n');
@@ -100,6 +229,7 @@ function projectClaudeRecord(record) {
           // 2026-10-20 用户要求所有 agent 都像 Codex：工具之间的说明是带时间的
           // 进展行，正文只放回合结束的答复。运行中最新一条进展仍临时顶在正文位置。
           displayVisibility: frame.message.stop_reason === 'end_turn' ? 'body' : 'process',
+          ...(frame.partial || previous?.streaming ? { streaming: true } : {}),
           // A message is an instant, not an interval: without its own end the
           // row would inherit the turn's and show a meaningless sub-second
           // duration next to the answer.
@@ -111,10 +241,14 @@ function projectClaudeRecord(record) {
       if (!block) continue;
       if (block.type === 'tool_result') results.set(block.tool_use_id, { block, at: frame.hubObservedAt || null });
       if (frame.type !== 'assistant') continue;
-      if (block.type === 'text' && !frame.parent_tool_use_id) text.push(block.text || '');
-      if (block.type === 'thinking') thinking.push(block.thinking || '');
+      if (block.type === 'text' && !frame.parent_tool_use_id) { text.push(block.text || ''); outputParts.push(block.text || ''); }
+      if (block.type === 'thinking' && !frame.parent_tool_use_id) { thinking.push(block.thinking || ''); outputParts.push(block.thinking || ''); }
+      if (block.type === 'tool_use' && !frame.parent_tool_use_id) outputParts.push(block.partialInput || (block.input ? JSON.stringify(block.input) : ''));
       if (block.type === 'tool_use') toolCalls.set(block.id, { id: block.id, callId: block.id,
         name: block.name, input: block.partialInput || block.input, startedAt: frame.hubObservedAt || null,
+        // 参数还在流：input 是半截 JSON 原文（渲染层尽力解析已到的字段前缀）。
+        ...(frame.partial && typeof block.partialInput === 'string' ? { inputStreaming: true } : {}),
+        ...editDiffField(block),
         parentToolUseId: frame.parent_tool_use_id || null, status: END.has(record.status) ? 'unknown' : 'running' });
     }
   }
@@ -126,8 +260,19 @@ function projectClaudeRecord(record) {
       status: result.is_error ? 'failed' : 'completed', completedAt: entry.at,
       ...(tool.startedAt && entry.at && entry.at >= tool.startedAt ? { durationMs: entry.at - tool.startedAt } : {}) });
   }
+  for (const [toolId, entry] of subagents) {
+    const tool = toolCalls.get(toolId);
+    if (!tool) continue;
+    const task = entry.task;
+    tool.subagent = { text: entry.text.join('\n\n'), lastAt: entry.lastAt,
+      ...(task ? { taskId: task.taskId, status: task.status || null, description: task.description || '',
+        subagentType: task.subagentType || '', progress: task.progress || '', lastToolName: task.lastToolName || '',
+        summary: task.summary || '', usage: task.usage || null, startedAt: task.startedAt || null,
+        completedAt: task.completedAt || null, backgrounded: task.backgrounded === true } : {}) };
+  }
   const terminal = END.has(record.status);
-  const answer = terminal ? record.finalText || '' : text.join('\n\n');
+  // 本地命令（/clear 等）没有模型回答时，用 Hub 记下的命令结果说明（record.localNote），卡片不显示「没有回答正文」。
+  const answer = terminal ? record.finalText || record.localNote || '' : text.join('\n\n');
   const displayMessages = [...displayByMessage.values()];
   const finalMessage = terminal && displayMessages.findLast(m => !m.fromThinking && m.text === answer);
   // Each native end_turn reply remains a visible answer, including when the
@@ -141,13 +286,26 @@ function projectClaudeRecord(record) {
       clientSubmissionId: record.submissionId, userMessageId: id, providerTurnId: null,
       ts: record.completedAt || record.createdAt, tsEnd: record.completedAt || record.createdAt });
   }
+  // 卡片实况条（2026-11-30 U2）：正在流式输出的那一块是什么（回答正文 / 思考 / 工具参数），回合结束后为 null。
+  const rootStream = !terminal ? record.streams?.get('root') : null;
+  const liveContent = rootStream?.message?.content || [];
+  const liveIndex = liveContent.findLastIndex(Boolean);
+  const liveBlock = liveIndex >= 0 ? liveContent[liveIndex].type : null;
+  const liveStream = liveBlock === 'text' || liveBlock === 'thinking' || liveBlock === 'tool_use' ? liveBlock : null;
+  const live = terminal ? {} : require('./stream-live-fields').liveStreamFields({ outputParts,
+    thinkingText: liveStream === 'thinking' ? liveContent[liveIndex].thinking || '' : null,
+    thinkingStartedAt: liveStream === 'thinking' ? record.thinkingOpen?.[liveIndex] || null : null });
+  // 本轮费用：total_cost_usd 是 Claude 进程累计，本轮取 model_usage_since_last_result（core/claude-turn-details.js）。
+  const costUsd = Number(require('./claude-turn-details').turnCostUsd(record.result));
+  const metrics = require('./claude-turn-metrics').claudeTurnMetrics(record, frames);
   const assistant = (answer || thinking.length || toolCalls.size || terminal) ? { id: id + ':assistant',
     role: 'assistant', kind: 'claude', text: answer, thinking: thinking.join('\n\n'),
     toolCalls: [...toolCalls.values()], ts: record.createdAt, tsEnd: record.completedAt || null,
     source, displayMessages, clientSubmissionId: record.submissionId, userMessageId: id,
-    ...require('./claude-turn-metrics').claudeTurnMetrics(record, frames),
+    ...metrics, claudeDetails: require('./claude-turn-details').claudeTurnDetails(record, frames, metrics),
     nativeActivity: record.nativeActivity || false, nativeOrigin: record.origin || null,
-    stopReason: terminal ? record.status : null, nativeOutcome: terminal ? record.status : null } : null;
+    stopReason: terminal ? record.status : null, nativeOutcome: terminal ? record.status : null,
+    liveStream, ...live, ...(hooks.length ? { hooks } : {}), ...(Number.isFinite(costUsd) && costUsd > 0 ? { costUsd } : {}) } : null;
   return { user, assistant };
 }
 
@@ -162,6 +320,8 @@ function mergeContinuations(head, continuations) {
     if (!assistant) continue;
     merged.displayMessages.push(...assistant.displayMessages);
     merged.toolCalls.push(...assistant.toolCalls);
+    // 续跑轮次的 Hook（拦截、出错、运行中）也并进这张卡片。
+    if (assistant.hooks?.length) merged.hooks = [...(merged.hooks || []), ...assistant.hooks];
     if (assistant.thinking) thinking.push(assistant.thinking);
     if (assistant.model) merged.model = assistant.model;
     if (assistant.usage) {
@@ -172,6 +332,12 @@ function mergeContinuations(head, continuations) {
     merged.outputUsageComplete = merged.outputUsageComplete && assistant.outputUsageComplete;
     merged.generation = require('./turn-speed-metrics').sumGenerations(merged.generation, assistant.generation);
     if (merged.speedTier !== assistant.speedTier) merged.speedTier = null;
+    merged.liveStream = assistant.liveStream;
+    for (const key of require('./stream-live-fields').LIVE_FIELDS) {
+      if (key in assistant) merged[key] = assistant[key]; else delete merged[key];
+    }
+    if (assistant.costUsd) merged.costUsd = (merged.costUsd || 0) + assistant.costUsd;
+    merged.claudeDetails = require('./claude-turn-details').mergeTurnDetails(merged.claudeDetails, assistant.claudeDetails);
     // A continuation is part of this displayed turn; preserve the elapsed
     // interval rather than retaining only the first query's engine duration.
     delete merged.durationMs;
@@ -192,7 +358,14 @@ function claudeTranscriptTurns(records) {
     if (head.user) cards.push(head.user);
     // Mid-turn human commands belong to this answer without creating a second
     // model turn. Persist their own cards while preserving tool/result pairing.
-    for (const record of [group.record, ...group.continuations]) {
+    for (const record of [group.record, ...(group.supplements || []), ...group.continuations]) {
+      if (record.steerOf) {
+        const user = projectClaudeRecord(record).user;
+        // 排在这一轮的回答之前（回答已照顾到它）：时间取被插话那一轮的开始时刻，按时间排序时与回答并列、保持本投影顺序；
+        // 真实发出时刻留在 sentAt。
+        if (user) cards.push({ ...user, steer: true, sentAt: user.ts, ts: group.record.createdAt || user.ts });
+        continue;
+      }
       for (const supplement of record.userSupplements || []) {
         const user = projectClaudeRecord(supplement).user;
         if (user) cards.push(user);
@@ -211,4 +384,4 @@ function claudeDisplayMessages(record) {
     .filter(m => m.role === 'assistant' && !m.fromThinking && (m.text || m.toolCalls?.length || m.thinking)) : [];
 }
 
-module.exports = { CONTINUATION_ORIGINS, captureClaudeMessage, claudeTranscriptTurns, claudeDisplayMessages, groupClaudeRecords, tailClaudeRecords };
+module.exports = { CONTINUATION_ORIGINS, hubSystemFrame, captureClaudeMessage, claudeTranscriptTurns, claudeDisplayMessages, groupClaudeRecords, tailClaudeRecords };

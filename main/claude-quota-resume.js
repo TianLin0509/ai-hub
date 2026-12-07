@@ -127,7 +127,8 @@ function createClaudeQuotaResume(deps = {}) {
   function runtimeSnapshot(sessionId) {
     const session = sessionManager.getSession?.(sessionId);
     const native = sessionManager.getNativeClaude?.(sessionId);
-    if (!session || session.runtimeBackend !== 'claude-stream-json') return { present: false };
+    if (!session) return { present: false };
+    if (session.runtimeBackend !== 'claude-stream-json') return session.channelPrimary === 'structured' ? { present: true, dormant: true, channelPty: true } : { present: false };
     // A dormant seat has no driver. That is a reason to park the wait, not to
     // drop it, so report presence from the session and dormancy separately.
     if (!native) return { present: true, dormant: true };
@@ -183,7 +184,10 @@ function createClaudeQuotaResume(deps = {}) {
     let lease = null;
     const release = () => { if (lease?.token && typeof deps.releaseContinue === 'function') { try { deps.releaseContinue(sessionId, lease.token); } catch {} } };
     try {
-      await native.prepareForNewPrompt?.();
+      // 评审 N7：受管会话的恢复走控制器串行锁（交接 / 兜底进行中会抛 channel-busy，按失败的一次尝试处理）
+      const controller = sessionManager.isChannelManaged?.(sessionId) ? sessionManager.getChannelController?.() : null;
+      const prepare = () => native.prepareForNewPrompt?.();
+      await (typeof controller?.prepareStructuredSend === 'function' ? controller.prepareStructuredSend(sessionId, prepare) : prepare());
       if (sessionManager.getNativeClaude?.(sessionId) !== native) throw Object.assign(new Error('会话已变化，未发送'), { code: 'CLAUDE_CLOSED' });
       // 记录保留为待续（不计发送次数），对方租约到期后再看——会话已开出新回合就收口，否则自己发。
       lease = typeof deps.claimContinue === 'function' ? deps.claimContinue(sessionId) : null;
@@ -265,7 +269,7 @@ function createClaudeQuotaResume(deps = {}) {
   // A failed turn is the only thing that arms a wait, and it arms one only on a
   // reading taken *after* the failure -- a cached number from minutes ago may
   // predate the wall we just hit.
-  async function onTurnComplete({ sessionId, status }) {
+  async function onTurnComplete({ sessionId, status, failureReason }) {
     if (status === 'completed') { episodes.delete(sessionId); notQuotaUntil.delete(sessionId); return; }
     if (status !== 'failed' || !isEnabled()) return;
     const existing = records.get(sessionId);
@@ -276,7 +280,7 @@ function createClaudeQuotaResume(deps = {}) {
     // one `get_usage` control per failure. Quota does not move that fast, so a
     // recent "not a quota wall" answer is reused for a short while.
     if (Number(notQuotaUntil.get(sessionId)) > now()) return;
-    const reason = native.runtime?.reason || '';
+    const reason = failureReason || native.runtime?.reason || '';
     // Stamped before the await, not after. Reading the account takes real time,
     // and a prompt the user sends inside that window would otherwise start a
     // turn *earlier* than `armedAt` -- which is exactly the comparison

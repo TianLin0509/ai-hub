@@ -98,7 +98,7 @@ function buildReading({ sessions = [], teams = [], cards = [], tasks = [], entri
   const said = new Map();
   for (const e of entries || []) if (e?.sessionId && !/^\s*(\[\[hub:[\w-]+\]\]\s*)+$/.test(String(e.text || '')) && !(said.get(e.sessionId)?.at >= e.at)) said.set(e.sessionId, e);
   const viewed = state.viewed || {}, handoffs = state.handoffs || {}, since = state.since || 0;
-  const BUSY = ['run', 'wait', 'error'];
+  const BUSY = ['run', 'bg', 'quota', 'timer', 'wait', 'error'];
   // 状态和未读都用 service.sessions() 投影过的 hubState：它核对过原生身份，会话换了身份时不会拿旧快照（审查第 1 项）。
   const liveState = s => rowOf.get(s.id)?.state || s.hubState?.state || null;
   const { classify } = require('./handoff-feed');

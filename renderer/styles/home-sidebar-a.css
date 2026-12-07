@@ -17,10 +17,10 @@
 #session-list .front-pin .fp-avatar {
   position: relative; flex: 0 0 26px; width: 26px; height: 26px; border-radius: 50%;
   display: inline-flex; align-items: center; justify-content: center;
-  background: var(--brand, #3478f6); color: #fff; font-size: 12px; font-weight: 600; line-height: 1;
+  background: var(--brand, #3478f6); color: var(--brand-ink, #fff); font-size: 12px; font-weight: 600; line-height: 1;
 }
-#session-list .front-pin .fp-avatar[data-state='dorm'] { background: #9aa6b5; }
-#session-list .front-pin .fp-avatar[data-state='error'] { background: #d64545; }
+#session-list .front-pin .fp-avatar[data-state='dorm'] { background: #526072; color: #fff; }
+#session-list .front-pin .fp-avatar[data-state='error'] { background: #d64545; color: #fff; }
 #session-list .front-pin .fp-avatar[data-state='run']::after {
   content: ''; position: absolute; inset: -3px; border-radius: 50%;
   border: 2px solid transparent; border-top-color: var(--brand, #3478f6); border-right-color: var(--brand, #3478f6);
@@ -46,7 +46,7 @@
 }
 #session-list .front-pin .fp-badge.unread { background: #fdf0d5; color: #9a6400; }
 #session-list .front-pin .fp-badge.wait { background: #fdf0d5; color: #9a6400; }
-#session-list .front-pin.is-empty .fp-avatar { background: #b8c4d4; }
+#session-list .front-pin.is-empty .fp-avatar { background: #58677a; color: #fff; }
 #session-list .front-group > .sidebar-group-children { margin: 2px 0 0 14px; }
 
 /* —— 项目文件夹标题行：箭头 + 负责人（加粗）+ 等你/卡住 + 成员数 —— */

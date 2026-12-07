@@ -11,6 +11,7 @@ function recordPtySpawn(pty) {
   return pty;
 }
 function ptyProcessOwner(pty) {
-  return owners.get(pty?.isCliProvider ? pty.pty : pty);
+  // 直接起 agy 的终端（core/agy-pty-launch）会重开子进程：归属按当前子进程查。
+  return owners.get(pty?.isCliProvider ? pty.pty : (pty?.hubLaunchInner || pty));
 }
 module.exports = { recordPtySpawn, ptyProcessOwner };

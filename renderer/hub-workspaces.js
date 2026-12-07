@@ -83,7 +83,7 @@ function createHubWorkspaces({ document, window, memory, capabilities, memo, sea
       mount(name);
       // Each controller guards its own stale requests. Report genuine errors in
       // the existing feedback UI, without routing an old response to a new page.
-      if (pending?.catch) pending.catch(error => require('./ui-feedback').showHubAlert(error.message || String(error)));
+      if (pending?.catch) pending.catch(error => require('./ui-feedback').showHubErrorNotice(error.message || String(error), { key: 'workspace-error:' + name }));
     } finally { changing = false; }
   }
   function close() {
@@ -126,6 +126,7 @@ function createHubWorkspaces({ document, window, memory, capabilities, memo, sea
     } else if (!button.dataset.railGroupTrigger && !['rail-pin', 'rail-edge-trigger', 'nav-edit-done'].includes(button.id)) close();
   }, true);
   document.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
     // Search owns Escape while reading history; dialogs and editors keep their
     // native key handling. Context/library controllers notify panelClosed.
     if (event.key === 'Escape' && !root.hidden && current === 'memo' && !document.querySelector('dialog[open], .hub-feedback-overlay')) close();

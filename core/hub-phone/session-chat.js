@@ -109,6 +109,7 @@ class SessionChat {
       if (hasVoice && m.pcm.length > Math.ceil(16000 * 2 * 120 / 3) * 4 + 4) throw Error('语音无效');
     }
   }
+  // 收到时：订阅直接生效（不进收件箱）；其余进收件箱，由 process 按顺序处理并回执。
   watch(m) {
     if (!m.on) { this.watches.delete(m.sessionId); return; }
     const w = this.watches.get(m.sessionId) || { sig: null, last: 0 };

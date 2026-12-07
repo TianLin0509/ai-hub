@@ -124,7 +124,7 @@ function writingBody(scene) {
 /** 拼出某个场景实际发给 AI 的系统提示全文。编程场景返回空串。 */
 function composeScenePrompt(scene, { env = process.env, dataDir } = {}) {
   if (!scene || scene.id === DEFAULT_SCENE) return '';
-  const base = baseSection(env, dataDir);
+  const base = String(scene.skip_base || '').toLowerCase() === 'true' ? '' : baseSection(env, dataDir);
   let text;
   if (scene.id === 'writing') {
     const { pack, format } = writingBody(scene);
@@ -216,7 +216,8 @@ function applySceneLaunch(kind, opts = {}, { env = process.env, dataDir, hub } =
     next.claudeOutputStyle = 'default';
     next.disableSlashCommands = true;
     next.claudeNoChrome = true;
-    next.claudeTools = [...CLAUDE_TOOLS];
+    const customTools = String(scene.claude_tools || '').split(/[,，\s]+/).filter(t => CLAUDE_TOOLS.includes(t));
+    next.claudeTools = customTools.length ? customTools : [...CLAUDE_TOOLS];
     next.systemPromptFile = file;
     if (Object.keys(servers).length) next.mcpConfigFile = writeSceneMcpFile(servers, scene.id, dataDir);
     next.addDirs = [...new Set([...(Array.isArray(opts.addDirs) ? opts.addDirs : []), ...readable.filter(d => fs.existsSync(d))])];

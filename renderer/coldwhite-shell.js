@@ -23,7 +23,7 @@ function installColdwhiteShell(doc = globalThis.document) {
   require('./status-footer-layout').installStatusFooterLayout(doc);
   const panelIds = ['team-page', 'cloud-page', 'hub-workspace', 'rules-panel', 'writing-panel', 'account-page', 'xresearch-panel', 'study-panel', 'progress-panel'];
   const watched = new Set();
-    const navigation = ['btn-home','btn-rules','btn-assistant','btn-profile','btn-progress','btn-rail-memo','btn-rail-capabilities','btn-cloud','btn-team','btn-rail-accounts','btn-writing'];
+    const navigation = ['btn-home','btn-rules','btn-assistant','btn-profile','btn-progress','btn-rail-memo','btn-rail-capabilities','btn-cloud','btn-timer','btn-team','btn-rail-accounts','btn-writing'];
   let scheduled = false;
   const sync = () => {
     scheduled = false;
@@ -55,6 +55,7 @@ function installColdwhiteShell(doc = globalThis.document) {
       if (current === 'btn-home' && doc.body.classList.contains('company-forum-page-open')) current = 'btn-company-forum';
       // 「个人」页（renderer/profile-page.js，2026-11-14 迁入）
       if (current === 'btn-home' && doc.body.classList.contains('profile-page-open')) current = 'btn-profile';
+      if (current === 'btn-home' && doc.body.classList.contains('timer-page-open')) current = 'btn-timer';
     }
     for (const id of navigation) {
       const button = doc.getElementById(id);

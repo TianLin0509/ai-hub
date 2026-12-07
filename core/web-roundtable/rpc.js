@@ -1,4 +1,6 @@
 'use strict';
+// 子 MCP 单次应答上限，默认 30 秒；测试可用环境变量放宽（闸门并发时子进程启动加 initialize 超过 30 秒，12-03）。
+const RPC_TIMEOUT_MS = () => Number(process.env.HUB_WEB_ROUNDTABLE_RPC_TIMEOUT_MS) || 30000;
 const { spawn } = require('child_process');
 const readline = require('readline');
 const path = require('path');
@@ -46,7 +48,7 @@ class Client {
   fail(e) { for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(e); } this.pending.clear(); this.error = e; }
   request(method, params={}) {
     if (this.error) return Promise.reject(this.error);
-    return new Promise((resolve,reject) => { const id = ++this.next; const timer = setTimeout(() => { this.pending.delete(id); reject(Error('MCP response timeout: ' + method)); }, 30000); this.pending.set(id,{ resolve,reject,timer }); this.child.stdin.write(JSON.stringify({ jsonrpc:'2.0',id,method,params })+'\n'); });
+    return new Promise((resolve,reject) => { const id = ++this.next; const timer = setTimeout(() => { this.pending.delete(id); reject(Error('MCP response timeout: ' + method)); }, RPC_TIMEOUT_MS()); this.pending.set(id,{ resolve,reject,timer }); this.child.stdin.write(JSON.stringify({ jsonrpc:'2.0',id,method,params })+'\n'); });
   }
   async init() { await this.request('initialize',{ protocolVersion:'2024-11-05', capabilities:{}, clientInfo:{name:'ai-hub-roundtable',version:'1.0.0'} }); this.child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n'); return this; }
   async call(name, args={}) { const result = await this.request('tools/call',{name,arguments:args}); if (result.isError) throw Error(result.content?.[0]?.text || 'MCP tool failed'); return result.structuredContent || JSON.parse(result.content[0].text); }

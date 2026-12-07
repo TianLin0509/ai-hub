@@ -41,6 +41,7 @@ const DEFAULTS = {
   models_defaults: {},
   ui_tool_fold_threshold: 15,
   ui_code_fold_threshold: 30,
+  ui_thought_keep: 3,
   ui_card_font_size: DEFAULT_CARD_FONT_SIZE,
   ui_card_font_family: DEFAULT_CARD_FONT_FAMILY,
   // Native Claude quota auto-resume (core/claude-quota-watchdog.js). Defaults on
@@ -142,6 +143,28 @@ function normalizeCodexSubscriptionProfiles(profiles) {
   return rows.filter(p => p.id !== 'second' || declared || fs.existsSync(path.join(p.home, 'auth.json')));
 }
 
+// runtime.structuredPrimaryByKind（修订 6 K1 按家分）：对象 {claude,codex,gemini}（兼容 agy 别名与旧 runtime.structuredPrimary 布尔）；
+// 缺的那家取 core/channel/registry.js 的 structuredDefaults()（优先发行版覆盖，否则 STRUCTURED_DEFAULTS）。
+function normalizeStructuredPrimary(value) {
+  const { structuredDefaults } = require('./channel/registry');
+  const flag = v => {
+    if (typeof v === 'boolean') return v;
+    if (v === 0 || v === 1) return v === 1;
+    const text = String(v ?? '').trim().toLowerCase();
+    if (['true', '1', 'on', 'yes'].includes(text)) return true;
+    if (['false', '0', 'off', 'no'].includes(text)) return false;
+    return undefined;
+  };
+  const out = structuredDefaults();
+  if (value && typeof value === 'object') {
+    for (const key of Object.keys(out)) { const f = flag(value[key] ?? (key === 'gemini' ? value.agy : undefined)); if (f !== undefined) out[key] = f; }
+  } else {
+    const f = flag(value);
+    if (f !== undefined) for (const key of Object.keys(out)) out[key] = f;
+  }
+  return out;
+}
+
 // 导出配置值（惰性求值，首次访问时计算）
 let _cachedConfig = null;
 
@@ -179,11 +202,23 @@ function getConfig() {
     uiToolFoldThreshold: parseInt(getConfigValue('uiToolFoldThreshold', 'HUB_UI_TOOL_FOLD', 'ui.tool_fold_threshold', DEFAULTS.ui_tool_fold_threshold), 10),
     // 内嵌 AI 网页（main/web-sessions.js）用的时区：system（默认，与电脑一致，不随 Hub 北京时间）| hub（跟 Hub 一样按北京时间）。
     webSessionsTimeZone: String(getConfigValue('webSessionsTimeZone', 'HUB_WEB_SESSIONS_TZ', 'ui.web_sessions_timezone', 'system')).trim().toLowerCase() === 'hub' ? 'hub' : 'system',
+    uiThoughtKeep: parseInt(getConfigValue('uiThoughtKeep', 'HUB_UI_THOUGHT_KEEP', 'ui.thought_keep', DEFAULTS.ui_thought_keep), 10),
     uiCodeFoldThreshold: parseInt(getConfigValue('uiCodeFoldThreshold', 'HUB_UI_CODE_FOLD', 'ui.code_fold_threshold', DEFAULTS.ui_code_fold_threshold), 10),
     cardFontSize: normalizeCardFontSize(getConfigValue('cardFontSize', 'HUB_UI_CARD_FONT_SIZE', 'ui.card_font_size', DEFAULTS.ui_card_font_size)),
     cardFontFamily: normalizeCardFontFamily(getConfigValue('cardFontFamily', 'HUB_UI_CARD_FONT_FAMILY', 'ui.card_font_family', DEFAULTS.ui_card_font_family)),
+    cardOpenAt: require('./card-display-config').normalizeCardOpenAt(getConfigValue('cardOpenAt', 'HUB_UI_CARD_OPEN_AT', 'ui.card_open_at', 'question')),
     // Claude / Codex 的会话后端。默认 pty（真实 CLI + 卡片旁读）；native 只是回退开关。
     agentRuntime: getConfigValue('agentRuntime', 'CLAUDE_HUB_AGENT_RUNTIME', 'runtime.agent', 'pty'),
+    // Claude 终端启动方式（2026-12-03 负责人 #132 定 A'）：inline = claude 命令直接放进 PowerShell 启动参数，
+    // 不等提示符、不粘贴；paste = 原来的「等提示符 → 粘贴 → 核对回显」。一键回退：runtime.claudePtyLaunch=paste 或 HUB_CLAUDE_PTY_LAUNCH=paste。
+    claudePtyLaunch: String(getConfigValue('claudePtyLaunch', 'HUB_CLAUDE_PTY_LAUNCH', 'runtime.claudePtyLaunch', 'inline')) === 'paste' ? 'paste' : 'inline',
+    // 关掉以后已建好的结构化会话下次启动也走终端。默认值见 core/channel/registry.js STRUCTURED_DEFAULTS（J2）。
+    // 环境变量 HUB_STRUCTURED_PRIMARY=1/0 三家一起开 / 关。
+    structuredPrimary: normalizeStructuredPrimary(getConfigValue('structuredPrimary', 'HUB_STRUCTURED_PRIMARY', 'runtime.structuredPrimaryByKind', null) ?? loadConfigJson()?.runtime?.structuredPrimary),
+    // handoff = 原来的交接流程（等回合结束、核对记录、待发箱判定），留作回退。环境变量 HUB_CHANNEL_SWITCH。
+    channelSwitch: String(getConfigValue('channelSwitch', 'HUB_CHANNEL_SWITCH', 'runtime.channelSwitch', 'direct')).trim().toLowerCase() === 'handoff' ? 'handoff' : 'direct',
+    // m8 设置页沿用的名字：与 structuredPrimary 同一份对象（只读别名，不另存默认值）。
+    get structuredPrimaryByKind() { return this.structuredPrimary; },
     // 自动续跑必须由用户显式开启；缺省和无效配置一律关闭。
     claudeQuotaAutoResume: String(getConfigValue('claudeQuotaAutoResume', 'HUB_CLAUDE_QUOTA_AUTO_RESUME',
       'providers.claude.quota_auto_resume', DEFAULTS.claude_quota_auto_resume)) === 'true',
@@ -196,6 +231,8 @@ function getConfig() {
     // 负责人组队（main/team/service.js）：leadSettleSeconds、leadInboxChars、maxWorkingMembers、maxWorkingTotal、maxMembers。
     // 2026-11-09 之前这一段没映射进来，组队服务读到的永远是空，config.json 里改了也不生效。
     team: rawConfig.team && typeof rawConfig.team === 'object' && !Array.isArray(rawConfig.team) ? { ...rawConfig.team } : {},
+    // 自动休眠时限（main/session-auto-suspend.js readAutoSuspendSettings 解析与兜底）。
+    autoSuspend: rawConfig.autoSuspend && typeof rawConfig.autoSuspend === 'object' && !Array.isArray(rawConfig.autoSuspend) ? { ...rawConfig.autoSuspend } : {},
     // hub 命令护栏（core/hub-cli/service.js）：maxDepth、createsPerHour。不在白名单里时 config 写了也读不到（m5 实测 2026-11-22）。
     hubCli: rawConfig.hubCli && typeof rawConfig.hubCli === 'object' && !Array.isArray(rawConfig.hubCli) ? { ...rawConfig.hubCli } : {},
     // 默认开；config.json 写 "autoResume": { "enabled": false } 或环境变量 HUB_AUTO_RESUME=0 关闭。
@@ -249,8 +286,15 @@ function checkMissingConfig() {
   return missing;
 }
 
+// m8 补丁用的判断函数名：某一家的结构化开关是否打开（默认值仍只在 registry.STRUCTURED_DEFAULTS）。
+function structuredPrimaryFor(config, kind) {
+  return require('./channel/registry').structuredEnabledFor(kind, config?.structuredPrimaryByKind || config?.structuredPrimary);
+}
+
 module.exports = {
   normalizeCodexSubscriptionProfiles,
+  normalizeStructuredPrimary,
+  structuredPrimaryFor,
   getConfig,
   clearConfigCache,
   saveConfig,

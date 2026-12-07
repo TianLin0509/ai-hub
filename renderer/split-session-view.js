@@ -8,7 +8,7 @@ const STATUS_ONLY_EVENTS = new Set(['status-event', 'session-usage-updated', 'ag
 function createSplitSessionView({ document: doc, window: win, sessionId, panel, services: s, rendererOptions }) {
   const state = { _sessionTurns: new Map() };
   let disposed = false, visible = true, busy = false, dirty = false, timer = null, statusTimer = null;
-  let mode = s.initialMode(), limit = 8, hydrated = false;
+  let mode = s.initialMode(), limit = 8, hydrated = false, forceFull = false;
   let historyRetryNeeded = false;
   let savedReading = null;
   const overlay = doc.createElement('div'); overlay.className = 'msg-overlay';
@@ -52,14 +52,17 @@ function createSplitSessionView({ document: doc, window: win, sessionId, panel, 
   }
   function notice(message) { historyRetryNeeded = !!message; status.textContent = message; status.hidden = !message; }
   async function refresh(older = false) {
-    if (disposed || !visible || doc.hidden || mode !== 'card') { dirty = true; return; }
+    if (disposed || !visible || doc.hidden || mode !== 'card') { forceFull = true; dirty = true; return; }
     if (busy) { dirty = true; return; }
     busy = true; dirty = false;
     const capture = follow.capture();
     const requestedLimit = older ? limit + 24 : limit;
+    const hadFull = forceFull;
+    forceFull = false;
     try {
       const session = s.session();
-      const live = hydrated && !older && ['codex-app-server','claude-stream-json'].includes(session.runtimeBackend);
+      const full = hadFull || historyRetryNeeded;
+      const live = hydrated && !older && !full && ['codex-app-server', 'acp', 'agy-acp', 'claude-stream-json'].includes(session.runtimeBackend);
       const opts = live ? session.runtimeBackend === 'claude-stream-json' ? {nativeLive:true}
         : {latestTurn:true,turnId:session.nativeRuntime?.turnId,limit:Infinity}
         : {limit:requestedLimit+1,fromTail:true,includeBranchHistory:true};
@@ -67,26 +70,50 @@ function createSplitSessionView({ document: doc, window: win, sessionId, panel, 
         ccSessionId: session.ccSessionId, transcriptPath: session.transcriptPath,
         opts });
       if (disposed) return;
+      if (result?.error && hadFull) forceFull = true;
       const turns = displayTurns(result?.turns || []);
       if (result?.error && !turns.length) {
-        // Keep all previously rendered records on transient source failures.
+        // Keep all previously rendered records on transient source failures, and preserve forceFull for retry.
         notice('历史读取失败：' + result.error);
         return;
       }
       notice(result?.error ? '历史读取不完整：' + result.error : '');
       if (!hydrated) overlay.replaceChildren();
       const shown = live ? turns : turns.slice(-requestedLimit);
-      const staging = doc.createElement('div');
       for (const turn of shown) {
-        const exists = state._sessionTurns.has(turn.id);
-        renderer.mountSessionTurnCard(sessionId, turn, { kind: session.kind, container: older && !exists ? staging : overlay });
+        renderer.mountSessionTurnCard(sessionId, turn, { kind: session.kind, container: overlay });
       }
-      if (staging.children.length) overlay.prepend(...staging.children);
-      if (!live) overlay.querySelector(':scope > .split-load-older')?.remove();
-      if (!live && (turns.length > requestedLimit || (result?.turns?.length || 0) > requestedLimit)) {
-        const more = doc.createElement('button'); more.className = 'split-load-older'; more.textContent = '↑ 加载更早对话';
-        more.addEventListener('click', () => { more.disabled = true; void refresh(true).finally(() => { more.disabled = false; }); });
-        overlay.prepend(more);
+      if (!live && shown.length > 0) {
+        if (shown.length > 1 && typeof overlay.insertBefore === 'function') {
+          const cardById = new Map();
+          for (const el of [...overlay.children]) {
+            if (el.dataset?.turnId && !cardById.has(el.dataset.turnId)) cardById.set(el.dataset.turnId, el);
+          }
+          let cursor = null;
+          for (let i = shown.length - 1; i >= 0; i--) {
+            const card = cardById.get(String(shown[i].id));
+            if (!card) continue;
+            if (cursor && card.nextElementSibling !== cursor) overlay.insertBefore(card, cursor);
+            cursor = card;
+          }
+        }
+        // 待落盘认领的乐观用户气泡始终排在历史记录末尾，不被整页重排挤到历史顶部。
+        if (typeof overlay.append === 'function') {
+          for (const opt of [...overlay.children].filter(el => el.dataset?.optimistic === 'true')) overlay.append(opt);
+        }
+      }
+      if (!live) {
+        const hasMore = turns.length > requestedLimit || (result?.turns?.length || 0) > requestedLimit;
+        let more = overlay.querySelector(':scope > .split-load-older');
+        if (hasMore) {
+          if (!more) {
+            more = doc.createElement('button'); more.className = 'split-load-older'; more.textContent = '↑ 加载更早对话';
+            more.addEventListener('click', () => { more.disabled = true; void refresh(true).finally(() => { more.disabled = false; }); });
+          }
+          if (overlay.firstElementChild !== more) overlay.prepend(more);
+        } else if (more) {
+          more.remove();
+        }
       }
       if (!turns.length && !hydrated) overlay.innerHTML = s.welcome(session);
       else if (turns.length) overlay.querySelector('.session-welcome, .split-empty')?.remove();
@@ -103,6 +130,7 @@ function createSplitSessionView({ document: doc, window: win, sessionId, panel, 
       }
       follow.request();
     } catch (error) {
+      if (hadFull) forceFull = true;
       if (!disposed) notice('历史读取失败：' + error.message);
     } finally {
       busy = false;
@@ -112,7 +140,8 @@ function createSplitSessionView({ document: doc, window: win, sessionId, panel, 
   function schedule() {
     if (disposed) return;
     dirty = true; updateStatus();
-    if (timer || busy || !visible || doc.hidden || mode !== 'card') return;
+    if (!visible || doc.hidden || mode !== 'card') { forceFull = true; return; }
+    if (timer || busy) return;
     timer = setTimeout(() => { timer = null; void refresh(); }, 150);
   }
   function applyMode() {
@@ -122,7 +151,7 @@ function createSplitSessionView({ document: doc, window: win, sessionId, panel, 
     overlay.classList.toggle('hidden', mode !== 'card');
     if (mode !== 'card') { jump.hidden = true; status.hidden = true; }
     terminal.setMode(mode, visible);
-    if (mode === 'card') schedule();
+    if (mode === 'card') { if (hydrated) forceFull = true; schedule(); }
   }
   const events = ['codex-content-updated', 'native-agent-item', 'terminal-data', 'turn-complete-event',
     'turn-started-event', 'turn-failed-event', 'turn-aborted-event', 'session-updated', 'session-meta-updated',
@@ -152,6 +181,7 @@ function createSplitSessionView({ document: doc, window: win, sessionId, panel, 
     focus: () => panel.querySelector('.floating-input-box')?.focus(),
     resize: () => terminal.resize(), updateStatus,
     schedule,
+    refreshFull() { forceFull = true; schedule(); },
     mode: () => mode,
     toggleMode() { mode = mode === 'card' ? 'pty' : 'card'; applyMode(); },
     setVisible(value) {

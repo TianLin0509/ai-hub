@@ -31,7 +31,8 @@ function runtimeKindForSession(session) {
 
 function sessionProviderFamily(session) {
   if (session?.agentRuntime === 'pty' && require('./acp-profiles').isAcpKind(session.kind)) return 'acp';
-  if (session?.runtimeBackend === 'acp') return 'acp';
+  if (require('./agent-runtime-mode').isQwenLikeAcp(session)) return 'acp';
+  if (require('./agent-runtime-mode').isAgyAcp(session)) return 'gemini';
   const runtimeKind = runtimeKindForSession(session);
   if (isClaudeFamily(runtimeKind)) return 'claude';
   if (isCodexCliKind(runtimeKind)) return 'codex';
@@ -63,14 +64,14 @@ function nativeSessionIdentity(session) {
 function supportsRecoverableSession(session) {
   if (!session) return false;
   if (session.agentRuntime === 'pty' && sessionProviderFamily(session) === 'acp') return true;
-  if (session.runtimeBackend === 'acp') return !!(session.acpCapabilities?.loadSession || session.acpCapabilities?.sessionCapabilities?.resume);
+  if (require('./agent-runtime-mode').isAcpFamily(session)) return !!(session.acpCapabilities?.loadSession || session.acpCapabilities?.sessionCapabilities?.resume);
   return ['claude', 'codex', 'gemini', 'kimi'].includes(sessionProviderFamily(session));
 }
 
 function supportsForkSession(session) {
   if (!session || session.purpose === 'xresearch-research') return false;
   if (session.agentRuntime === 'pty' && sessionProviderFamily(session) === 'acp') return ['qwen', 'deepseek-acp'].includes(session.kind.replace(/-resume$/, ''));
-  if (session.runtimeBackend === 'acp') return session.kind === 'qwen' || !!session.acpCapabilities?.sessionCapabilities?.fork;
+  if (require('./agent-runtime-mode').isQwenLikeAcp(session)) return session.kind === 'qwen' || !!session.acpCapabilities?.sessionCapabilities?.fork;
   // Antigravity clones its native conversation (core/antigravity-fork.js); old
   // Gemini CLI history has no conversation store to clone.
   if (sessionProviderFamily(session) === 'gemini') return require('./antigravity-config').isAntigravity(session);
@@ -159,7 +160,7 @@ function buildSessionResumeMeta(session, overrides = {}) {
     pinned: !!session.pinned,
     bottomed: !!session.bottomed && !session.pinned,
     ccSessionId: session.ccSessionId || null,
-    ...(session.runtimeBackend === 'claude-stream-json' ? {
+    ...(session.runtimeBackend === 'claude-stream-json' || session.channelPrimary === 'structured' ? {
       nativeConfig: session.nativeConfig || null,
     } : {}),
     transcriptPath: session.transcriptPath || null,
@@ -172,6 +173,9 @@ function buildSessionResumeMeta(session, overrides = {}) {
     ...(session.codeagentForkSourceSessionId ? { codeagentForkSourceSessionId: session.codeagentForkSourceSessionId } : {}),
     ...(session.codeagentPoolAccount ? { codeagentPoolAccount: session.codeagentPoolAccount, codeagentPoolLabel: session.codeagentPoolLabel || '' } : {}),
     effort: session.effort || null,
+    ...(session.channelPrimary ? { channelPrimary: session.channelPrimary, channel: session.channel || null,
+      channelFence: session.channelFence || null, channelManual: session.channelManual === true,
+      channelEpoch: session.channelEpoch || null, channelHandoff: session.channelHandoff || null } : {}),
     codexSid: session.codexSid || null,
     acpSid: session.acpSid || null,
     acpProfileId: session.acpProfileId || null,
@@ -221,6 +225,9 @@ function buildSessionResumeMeta(session, overrides = {}) {
     ...(typeof session.scene === 'string' && session.scene ? { scene: session.scene } : {}),
     researchSessionId: session.researchSessionId || null,
     hiddenFromSidebar: !!session.hiddenFromSidebar,
+    // 只剩这两项决定终端按哪一档启动，漏了就静默回全自动。
+    ...(typeof session.agyPermissionMode === 'string' && session.agyPermissionMode ? { agyPermissionMode: session.agyPermissionMode } : {}),
+    ...(session.aiTerminalOnly ? { aiTerminalOnly: true } : {}),
   };
   return { ...meta, ...(overrides || {}) };
 }

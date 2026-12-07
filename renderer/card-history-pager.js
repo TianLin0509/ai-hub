@@ -16,11 +16,12 @@ function createCardHistoryPager({ document: doc, activeId, load }) {
     button.disabled = state.busy;
     button.textContent = state.busy ? '正在读取更早对话…' : '↑ 加载更早对话';
   }
-  async function more(id, container) {
+  // limitTo：Ctrl+F 命中在更早的部分时，一次加载到至少包含最近 limitTo 条（不用一页页点）。
+  async function more(id, container, limitTo = 0) {
     const state = get(id);
     if (!state.more || state.busy || id !== activeId()) return;
     state.busy = true; render(id, container);
-    try { await load(id, { incremental: true, older: true }); }
+    try { await load(id, { incremental: true, older: true, limitTo }); }
     catch (error) { console.warn('[card-history] older page failed:', error); }
     finally { state.busy = false; render(id, container); }
   }
@@ -30,6 +31,6 @@ function createCardHistoryPager({ document: doc, activeId, load }) {
           && !event.target.closest?.('pre,textarea,input,[contenteditable="true"]')) void more(activeId(), container);
     }, { passive: true });
   }
-  return { get, render, bind, reset(id) { states.delete(id); }, INITIAL_CARDS, PAGE_CARDS };
+  return { get, render, bind, more, reset(id) { states.delete(id); }, INITIAL_CARDS, PAGE_CARDS };
 }
 module.exports = { createCardHistoryPager, INITIAL_CARDS, PAGE_CARDS };

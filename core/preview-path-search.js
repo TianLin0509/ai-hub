@@ -19,7 +19,35 @@ const IGNORED_DIRECTORIES = new Set([
 const indexCache = new Map();
 const indexBuilds = new Map();
 
-function cleanPathQuery(value, env = process.env, homeDir = os.homedir()) {
+const LINE_ANCHOR_SUFFIX_RE = /#L(\d+)(?:-L?(\d+))?$/i;
+const LINE_COLON_SUFFIX_RE = /:(\d+)(?::\d+|-(\d+))?$/;
+
+function splitLineSuffix(value, { anchorOnly = false } = {}) {
+  const raw = String(value == null ? '' : value);
+  const anchor = LINE_ANCHOR_SUFFIX_RE.exec(raw);
+  if (anchor) {
+    const base = raw.slice(0, anchor.index).trim();
+    const line = Number(anchor[1] || 0);
+    const endLine = Number(anchor[2] || 0);
+    if (base && line > 0) {
+      return { path: base, lines: { line, ...(endLine >= line ? { endLine } : {}) } };
+    }
+  }
+  if (!anchorOnly) {
+    const colon = LINE_COLON_SUFFIX_RE.exec(raw);
+    if (colon) {
+      const base = raw.slice(0, colon.index).trim();
+      const line = Number(colon[1] || 0);
+      const endLine = Number(colon[2] || 0);
+      if (base && !/^[\\/]?[A-Za-z]$/.test(base) && line > 0) {
+        return { path: base, lines: { line, ...(endLine >= line ? { endLine } : {}) } };
+      }
+    }
+  }
+  return { path: raw, lines: null };
+}
+
+function cleanPathQueryWithLines(value, env = process.env, homeDir = os.homedir()) {
   let query = String(value == null ? '' : value)
     .replace(/[\0\r\n]+/g, '')
     .trim();
@@ -33,10 +61,27 @@ function cleanPathQuery(value, env = process.env, homeDir = os.homedir()) {
   });
   if (query === '~') query = homeDir;
   else if (/^~[\\/]/.test(query)) query = path.join(homeDir, query.slice(2));
+  let lines = null;
+  let fromFileUrl = false;
   if (/^file:/i.test(query)) {
+    fromFileUrl = true;
+    const hashIdx = query.indexOf('#');
+    if (hashIdx >= 0) {
+      const frag = query.slice(hashIdx);
+      const m = /^#L(\d+)(?:-L?(\d+))?$/i.exec(frag);
+      if (m) {
+        const line = Number(m[1] || 0);
+        const endLine = Number(m[2] || 0);
+        if (line > 0) lines = { line, ...(endLine >= line ? { endLine } : {}) };
+      }
+    }
     try { query = fileURLToPath(query); } catch (_) {}
   }
-  return query;
+  return { query, lines, fromFileUrl };
+}
+
+function cleanPathQuery(value, env = process.env, homeDir = os.homedir()) {
+  return cleanPathQueryWithLines(value, env, homeDir).query;
 }
 
 function normalizedKey(value) {
@@ -59,16 +104,31 @@ async function statPath(candidate, fsImpl = fs, onError = null) {
 
 async function resolveExactPath(query, cwd, options = {}) {
   const fsImpl = options.fsImpl || fs;
-  const cleaned = cleanPathQuery(query, options.env, options.homeDir);
+  const parsed = cleanPathQueryWithLines(query, options.env, options.homeDir);
+  const cleaned = parsed.query;
   if (!cleaned) return null;
-  let candidate = cleaned;
-  if (!path.isAbsolute(candidate)) {
-    if (!cwd || !path.isAbsolute(cwd)) return null;
-    candidate = path.resolve(cwd, candidate);
-  } else {
-    candidate = path.resolve(candidate);
+  const resolveCandidate = candidateRaw => {
+    if (!path.isAbsolute(candidateRaw)) {
+      if (!cwd || !path.isAbsolute(cwd)) return null;
+      return path.resolve(cwd, candidateRaw);
+    }
+    return path.resolve(candidateRaw);
+  };
+  let candidate = resolveCandidate(cleaned);
+  let stat = candidate ? await statPath(candidate, fsImpl, options.onStatError) : null;
+  let lines = parsed.lines;
+  if (!stat && !parsed.fromFileUrl) {
+    const split = splitLineSuffix(cleaned);
+    if (split.lines) {
+      const fallbackCandidate = resolveCandidate(split.path);
+      const fallbackStat = fallbackCandidate ? await statPath(fallbackCandidate, fsImpl, options.onStatError) : null;
+      if (fallbackStat) {
+        candidate = fallbackCandidate;
+        stat = fallbackStat;
+        lines = split.lines;
+      }
+    }
   }
-  const stat = await statPath(candidate, fsImpl, options.onStatError);
   if (!stat) return null;
   return {
     path: candidate,
@@ -77,6 +137,7 @@ async function resolveExactPath(query, cwd, options = {}) {
     isDirectory: stat.isDirectory(),
     source: 'exact',
     score: Number.MAX_SAFE_INTEGER,
+    ...(lines && !stat.isDirectory() ? lines : {}),
   };
 }
 
@@ -223,19 +284,27 @@ async function searchPreviewPaths(payload = {}, options = {}) {
     ? path.resolve(payload.cwd)
     : null;
   const limit = Math.max(1, Math.min(100, Number(payload.limit) || DEFAULT_LIMIT));
-  const query = cleanPathQuery(rawQuery, options.env, options.homeDir);
+  const parsedQuery = cleanPathQueryWithLines(rawQuery, options.env, options.homeDir);
+  const query = parsedQuery.query;
   if (!query) return { results: [], source: 'empty', truncated: false, indexedCount: 0 };
 
   let exactStatError = null;
-  const exact = await resolveExactPath(query, cwd, {
+  const exact = await resolveExactPath(rawQuery, cwd, {
     ...options,
     onStatError(error, candidate) {
-      if (!error || !['ENOENT', 'ENOTDIR'].includes(error.code)) {
+      if (!error || !['ENOENT', 'ENOTDIR', 'EINVAL'].includes(error.code)) {
         exactStatError = { error, candidate };
       }
       if (typeof options.onStatError === 'function') options.onStatError(error, candidate);
     },
   });
+  const suffixSplit = (!exact && !parsedQuery.fromFileUrl) ? splitLineSuffix(query) : { path: query, lines: null };
+  const effectiveLines = (exact && exact.line ? { line: exact.line, ...(exact.endLine ? { endLine: exact.endLine } : {}) } : null)
+    || parsedQuery.lines
+    || suffixSplit.lines;
+  const workspaceQuery = parsedQuery.fromFileUrl
+    ? query
+    : (suffixSplit.lines ? suffixSplit.path : query).replace(/^(?![\\/]?[A-Za-z]:$)(.+):$/, '$1');
   if (!exact && exactStatError && (!cwd || path.isAbsolute(query))) {
     return {
       results: [],
@@ -268,7 +337,12 @@ async function searchPreviewPaths(payload = {}, options = {}) {
 
   const index = await getWorkspaceIndex(cwd, options);
   const scored = index.entries
-    .map(entry => ({ ...entry, source: 'workspace', score: scorePathEntry(entry, query) }))
+    .map(entry => ({
+      ...entry,
+      source: 'workspace',
+      score: scorePathEntry(entry, workspaceQuery || query),
+      ...(effectiveLines && !entry.isDirectory ? effectiveLines : {}),
+    }))
     .filter(entry => entry.score >= 0)
     .sort((a, b) => b.score - a.score
       || Number(a.isDirectory) - Number(b.isDirectory)

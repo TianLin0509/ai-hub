@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { writeFileDurableSync, writeFileDurable } = require('./durable-write');
 const path = require('path');
 const { getHubDataDir } = require('./data-dir');
 const { acquireLock, acquireLockAsync, releaseLock, releaseLockAsync } = require('./file-lock');
@@ -22,7 +23,19 @@ const _removedSessionIds = new Set();
 const { preserveLatestInteraction } = require('./session-recency');
 const _removedMeetingIds = new Set();
 
-function markRemovedSession(hubId) { if (hubId) { _removedSessionIds.add(hubId); _everRemoved(hubId); } }
+// explicit=false：只因界面保存清单里暂时少了它（启动早期、渲染层重载），它重新出现在清单里时撤销；
+// 关群聊、移除成员、分支回滚等主进程主动删除仍是永久标记（2026-11-27 休眠会话叫不醒）。
+const _explicitRemovedSessionIds = new Set();
+function markRemovedSession(hubId, { explicit = true } = {}) {
+  if (!hubId) return;
+  _removedSessionIds.add(hubId); _everRemoved(hubId);
+  if (explicit) _explicitRemovedSessionIds.add(hubId);
+}
+function reviveSession(hubId) {
+  if (!hubId || _explicitRemovedSessionIds.has(hubId) || !wasRemovedSession(hubId)) return false;
+  _removedSessionIds.delete(hubId); _everRemovedSessionIds.delete(hubId);
+  return true;
+}
 // 本进程里删过的会话（保存时不清空，上限 5000）：main.js 的 savedSessionMeta 据此不从旧总表 / 残留文件把已删会话找回来
 // （2026-11-26 重启续跑修复，Codex 复审 R3：_removedSessionIds 在保存时被清空，之后旧总表还能命中）。
 const _everRemovedSessionIds = new Set();
@@ -65,8 +78,8 @@ function _readDiskState() {
       return defaultState();
     }
     return _normalizeState(parsed);
-  } catch {
-    return defaultState();
+  } catch (error) {
+    return _recoverUnreadableState(error);
   }
 }
 
@@ -79,9 +92,26 @@ async function _readDiskStateAsync() {
       return defaultState();
     }
     return _normalizeState(parsed);
-  } catch {
-    return defaultState();
+  } catch (error) {
+    return _recoverUnreadableState(error);
   }
+}
+
+// 2026-12-05 断电事故：总表读不出来（断电留下的全零 / 半截 JSON）时照旧当空表，启动自愈从每会话文件把会话找回；
+// 只是先复制一份留证（同一份坏文件按修改时间只留一次），不改动原文件，避免挪走别的 Hub 刚换上的好文件。
+let _lastCorruptStamp = 0;
+function _recoverUnreadableState(error) {
+  if (!(error instanceof SyntaxError)) return defaultState();
+  try {
+    const stamp = fs.statSync(STATE_FILE).mtimeMs;
+    if (stamp !== _lastCorruptStamp) {
+      _lastCorruptStamp = stamp;
+      const kept = `${STATE_FILE}.corrupt-${Date.now()}`;
+      fs.copyFileSync(STATE_FILE, kept);
+      console.warn('[hub] state.json 读不出来，已复制留证：' + kept + '（' + String(error && error.message).replace(/[\u0000-\u001f\ufffd]+/g, '?').slice(0, 80) + '）');
+    }
+  } catch {}
+  return defaultState();
 }
 
 function _normalizeState(parsed) {
@@ -287,7 +317,7 @@ function _writeMergedToDisk(state) {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   const tmp = `${STATE_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   try {
-    fs.writeFileSync(tmp, _serializeState(state));
+    writeFileDurableSync(tmp, _serializeState(state));
     _renameWithRetrySync(tmp, STATE_FILE);
   } finally {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
@@ -298,7 +328,7 @@ async function _writeMergedToDiskAsync(state) {
   await fs.promises.mkdir(STATE_DIR, { recursive: true });
   const tmp = `${STATE_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
   try {
-    await fs.promises.writeFile(tmp, _serializeState(state));
+    await writeFileDurable(tmp, _serializeState(state));
     await _renameWithRetryAsync(tmp, STATE_FILE);
   } finally {
     try { await fs.promises.unlink(tmp); } catch {}
@@ -360,6 +390,26 @@ function _stampUpdatedAt(state) {
   }
 }
 
+// 冷热分离（core/session-cold-store.js，2026-12-03）：state.json 只写热会话。
+// 新冻结的先落冷文件再写 state.json；解冻的等 state.json 写好再从冷文件删，崩溃也不丢。
+let _coldStore = null;
+function setColdStore(store) { _coldStore = store || null; }
+// 返回 token：这次写进 state.json 里确实带着的「已解冻」会话；写好后只把这些从冷文件删掉。
+// removed：本轮被删除的会话 id，冷库里对应的待删条目一并丢掉，避免删掉的会话下次启动从冷文件复活。
+function _applyCold(merged, removed) {
+  if (!_coldStore) return { merged, token: null };
+  const { sessions, token } = _coldStore.filterForState(merged.sessions, removed?.sessions || []);
+  try {
+    _coldStore.beforeStateWrite();
+  } catch (error) {
+    // 冷文件写不进去（另一个 Hub 正在替换它等）：这次 state.json 照写全量（含冷会话），不卡存盘也不丢。
+    console.warn('[cold-store] 冷文件写入失败，本次 state.json 写全量：', error.message);
+    return { merged, token: null };
+  }
+  merged.sessions = sessions;
+  return { merged, token };
+}
+
 function _saveImpl(state) {
   _stampUpdatedAt(state);
 
@@ -374,8 +424,9 @@ function _saveImpl(state) {
   try {
     const disk = _readDiskState();
     const removed = _drainRemoved();
-    const merged = mergeState(disk, state, removed);
+    const { merged, token } = _applyCold(mergeState(disk, state, removed), removed);
     _writeMergedToDisk(merged);
+    _coldStore?.afterStateWrite(token);
   } catch (e) {
     console.warn('[hub] state save failed:', e.message);
   } finally {
@@ -398,8 +449,10 @@ async function _saveImplAsync(state, { strict = false } = {}) {
     const disk = cached && _sameDiskIdentity(cached.identity, await _statDiskAsync())
       ? cached.state
       : await _readDiskStateAsync();
-    const merged = mergeState(disk, state, _drainRemoved());
+    const removed = _drainRemoved();
+    const { merged, token } = _applyCold(mergeState(disk, state, removed), removed);
     await _writeMergedToDiskAsync(merged);
+    _coldStore?.afterStateWrite(token);
     // Still under the lock, so this identity is the file we just renamed in.
     const identity = await _statDiskAsync();
     if (identity) _diskCache = { identity, state: merged };
@@ -417,7 +470,9 @@ async function _saveImplAsync(state, { strict = false } = {}) {
 // 500 ms, rewrote the whole file on nearly every change. Each timer always
 // writes the newest pending state, and flushPending() bypasses the wait.
 const SAVE_DELAY_MS = 500;
-const SAVE_MIN_INTERVAL_MS = 2000;
+// 2026-11-27：总表 8.5 MB、3100 个会话，2 秒一写实测每分钟 26 次、约 220 MB。会话的最新资料 200 ms 内已落每会话文件，
+// 启动时按 updatedAt 合回总表，所以总表放宽到 15 秒一写不丢数据；退出时 flushPending 照旧立即写。
+const SAVE_MIN_INTERVAL_MS = 15000;
 let saveDebounceTimer = null;
 let _lastSaveStartedAt = 0;
 let _pendingState = null;
@@ -467,10 +522,12 @@ module.exports = {
   flushPending,
   saveForRestart: async state => { await flushPending(); await _saveImplAsync(state, { strict: true }); },
   mergeState,
+  setColdStore,
   markRemovedSession,
   markRemovedMeeting,
   isMarkedRemovedSession,
   wasRemovedSession,
+  reviveSession,
   isMarkedRemovedMeeting,
   STATE_FILE,
   LOCK_FILE,

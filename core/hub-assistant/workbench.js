@@ -12,13 +12,17 @@ const rank = s => (s.hasReply && !['wait', 'error', 'run'].includes(s.state) ? 3
 const text = (v, max) => typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : (() => { throw Error('内容为空或过长'); })();
 
 class AssistantWorkbench {
-  constructor({ assistant, now = Date.now }) {
-    this.a = assistant; this.store = assistant.store; this.now = now;
-    if (!this.store.get(TIMERS_OFF)) { this.store.set('workbench.config', { ...DEFAULTS, ...this.store.get('workbench.config'), enabled: false, memoDigest: false, checkpoint: false }); this.store.set(TIMERS_OFF, now()); }
+  constructor({ assistant, now = Date.now, personalTimers = require('../distribution').personalModules }) {
+    this.a = assistant; this.store = assistant.store; this.now = now; this.personalTimers = !!personalTimers;
+    if (this.personalTimers && !this.store.get(TIMERS_OFF)) { this.store.set('workbench.config', { ...DEFAULTS, ...this.store.get('workbench.config'), enabled: false, memoDigest: false, checkpoint: false }); this.store.set(TIMERS_OFF, now()); }
   }
-  config() { return { ...DEFAULTS, ...this.store.get('workbench.config') }; }
+  config() {
+    const c = { ...DEFAULTS, ...this.store.get('workbench.config') };
+    return this.personalTimers ? c : { ...c, enabled: false, memoDigest: false, checkpoint: false };
+  }
   changed() { this.store.set('workbench.revision', (this.store.get('workbench.revision') || 0) + 1); this.a.deps.onWorkbenchChanged?.(); }
   configure(input) {
+    if (!this.personalTimers) throw Error('当前版本不支持开启个人定时项');
     if (!input || typeof input !== 'object' || Object.keys(input).some(k => ![...SWITCHES, 'morning', 'evening'].includes(k))) throw Error('秘书设置无效');
     for (const k of ['morning', 'evening']) if (input[k] !== undefined && !/^([01]\d|2[0-3]):[0-5]\d$/.test(input[k])) throw Error('时间使用北京时间 HH:mm');
     for (const k of SWITCHES) if (input[k] !== undefined && typeof input[k] !== 'boolean') throw Error('开关无效');

@@ -81,7 +81,8 @@ async function previousIndex(){
 
 async function main(){
   const extra=[];
-  if(edition.update){
+  // 带签名的公开版由独立发布脚本生成清单，CI 仍负责构建和验证安装包。
+  if(edition.update && !(edition.target==='clean' && edition.update.signingKey)){
     const {packPayload}=require('../core/app-update/payload');
     const {currentRuntime}=require('../core/app-update/manifest');
     const resources=path.join(dist,'win-unpacked','resources');

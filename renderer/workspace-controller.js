@@ -4,6 +4,10 @@
   const { ipcRenderer } = require('electron');
   const accountRisk = require('./account-risk-state');
   const path = require('path');
+  const lastTuning = require('./launch-last-tuning');
+  const lastWorkspace = require('./launch-last-workspace');
+  // 单测的沙箱里没有 localStorage：拿不到就当没有记忆（各模块都容忍空存储）。
+  const launchStorage = () => (typeof localStorage !== 'undefined' ? localStorage : null);
   const {
     modelOptionsFor,
     DEFAULT_MODEL_BY_KIND,
@@ -131,7 +135,7 @@
     if (!normalized) return null;
     deepseekRoute = normalized;
     deepseekRouteTouched = true;
-    tuningTouchedByUser = true;
+    markTuningEdited();
     return normalized;
   }
   let accountSaving = false;
@@ -234,6 +238,13 @@
   // 本轮面板里用户有没有亲手调过配置。异步回读配置后靠它决定能不能覆盖
   // 当前选择，避免把用户刚选的值改掉。
   let tuningTouchedByUser = false;
+  // 本次打开里用户亲手改过配置的 AI 类型：模型清单异步到了以后，没改过的类型重新套用「上次的选择」，
+  // 免得清单还没到时被回落成默认、把记住的模型冲掉。
+  const editedKinds = new Set();
+  function markTuningEdited() {
+    tuningTouchedByUser = true;
+    editedKinds.add(selectedKind);
+  }
   // CodeAgent 只有本次明确选了具体模型才打开原生 /model 菜单；
   // 调思考强度或 MCP 不表示选过模型，切换 AI 类型时这份意图也分别记忆。
   let modelTouchedByUser = false;
@@ -321,7 +332,9 @@
       contextMax,
       codexProfile: codexAccountId,
       antigravityProfile: selection.antigravityProfile || antigravityAccountId,
-      deepseekRoute: selection.deepseekRoute || configuredDeepseekRoute,
+      // 记忆或旧配置里的路线 id 已不存在：回落到配置的路线，不让界面按非法 id 取文案出错。
+      // 路线存在但暂不可用（如套餐缺 Key）不自动换线——换到付费 API 会静默花钱，留给创建时如实提示。
+      deepseekRoute: deepseekProfile.normalizeRoute(selection.deepseekRoute) || configuredDeepseekRoute,
     };
   }
 
@@ -1053,7 +1066,7 @@
       : (EFFORT_PICKER ? '保存模型、思考强度、速度和 MCP 等配置；用量账号切换后立即保存' : '下次新建会话默认用这个模型');
     const status = document.getElementById('new-session-default-status');
     if (status) status.textContent = defaultsSaving ? '正在保存整组配置' : already
-      ? '新建会话将沿用这组配置' : '模型等配置仅用于本次 · 保存后下次沿用';
+      ? '新建会话将沿用这组配置' : '创建后记住这次的选择，下次沿用 · 设为默认可长期固定';
   }
 
   function paintCodeagentAccount() {
@@ -1494,6 +1507,9 @@
     claudeAccountTouched = false;
     loadClaudeRanking(revision);
     tuningMemory.clear();
+    // 上次建会话用的各类型配置（launch-last-tuning.js）：读回来当这次的初始选择。
+    for (const [kind, saved] of Object.entries(lastTuning.recallAll(launchStorage()))) tuningMemory.set(kind, saved);
+    editedKinds.clear();
     accountNotice = '';
     tuningTouchedByUser = false;
     modelTouchedByUser = false;
@@ -1506,11 +1522,21 @@
     const requestedWorkspace = options.workspace && typeof options.workspace.path === 'string'
       ? { ...options.workspace }
       : null;
-    workspaceMode = requestedWorkspace ? 'existing' : 'default';
-    existingWorkspace = requestedWorkspace;
+    // 没指定目录时接着用上次的（launch-last-workspace.js）；目录已经不在了就退回默认工作目录。
+    const remembered = requestedWorkspace ? null : lastWorkspace.recall(launchStorage());
+    workspaceMode = requestedWorkspace ? 'existing' : (remembered?.mode || 'default');
+    existingWorkspace = requestedWorkspace || remembered?.workspace || null;
+    if (remembered?.mode === 'existing') {
+      const rememberedPath = remembered.workspace.path;
+      require('fs').promises.access(rememberedPath).catch(() => {
+        lastWorkspace.forget(launchStorage());
+        if (existingWorkspace?.path === rememberedPath && workspaceMode === 'existing') { workspaceMode = 'default'; existingWorkspace = null; paint(); }
+      });
+    }
     void loadPreparedProjects();
     submitting = false;
     selectedModel = resolveDefaultModel(selectedKind, defaultModelConfig());
+    tuningTouchedByUser = tuningMemory.has(selectedKind);
     applyTuningMemory(selectedKind);
     // 配置可能在别处被改过（设置面板、手改 config.json）。重读一次再决定预选值。
     //
@@ -1524,7 +1550,7 @@
       prepareLaunchAuth();
       await loadModelCatalog(kind);
       if (revision !== modalRevision || kind !== selectedKind) return;
-      if (!tuningTouchedByUser) applyTuningMemory(selectedKind);
+      if (!editedKinds.has(kind)) applyTuningMemory(selectedKind);
       paint();
     }).catch(() => {});
     setError('');
@@ -1553,7 +1579,8 @@
   // 记住每个 kind 上次调过的档位：在 Claude / Codex 之间来回切时不用重选。
   // 键按 kind 存而不是全局一份 —— 两家的合法枚举和默认值都不一样。
   function rememberTuning(kind) {
-    if (!tuningTouchedByUser) { tuningMemory.delete(kind); return; }
+    // 这次打开里没亲手改过这个类型：保留已有记忆，不拿当前值（可能是清单未到时的回落默认）覆盖它。
+    if (!editedKinds.has(kind)) { if (!tuningTouchedByUser) tuningMemory.delete(kind); return; }
     tuningMemory.set(kind, {
       model: selectedModel,
       modelTouchedByUser,
@@ -1745,6 +1772,13 @@
       // 团队角色：加入负责人 → 作为成员挂到它名下；创建为负责人 → 登记进负责人名册（失败只提示，不影响已建好的会话）。用提交时的快照。
       if (leadChoice) { if (submit) submit.textContent = leadChoice.asLead ? '登记负责人…' : '加入负责人团队…'; await window.LaunchLeadPicker.attach(session, leadChoice); }
       require('./codeagent-preference').rememberKind(selectedKind);
+      // 记住这次的配置和工作目录，下次打开启动中心默认沿用（失败不影响已建好的会话）。
+      try {
+        rememberTuning(selectedKind);
+        const usedTuning = tuningMemory.get(selectedKind);
+        if (usedTuning) lastTuning.remember(launchStorage(), selectedKind, usedTuning);
+        lastWorkspace.remember(launchStorage(), { mode: workspaceMode, workspace });
+      } catch (error) { console.warn('[new-session] 记住上次选择失败：', error && error.message); }
       closeNewSessionModal();
       // 分享版首次使用：Claude Code 正停在自己的登录界面，直接把它显示出来。
       if (selectedKind === 'claude') void ipcRenderer.invoke('full:claude-needs-sign-in').then(needed => {
@@ -1827,7 +1861,12 @@
         setError('');
         paint();
         prepareLaunchAuth();
-        void loadModelCatalog(selectedKind).then(paint);
+        const kind = selectedKind;
+        void loadModelCatalog(kind).then(() => {
+          // 清单到了：这个类型本次没亲手改过、又有上次的记录，就按完整清单重新套用一次。
+          if (kind === selectedKind && !editedKinds.has(kind) && tuningMemory.has(kind)) applyTuningMemory(kind);
+          paint();
+        });
       });
     });
     menuEl.querySelectorAll('.session-workspace-choice').forEach(button => {
@@ -1873,7 +1912,7 @@
       modelSelect.addEventListener('change', () => {
         selectedModel = modelSelect.value;
         modelTouchedByUser = selectedKind !== 'codeagent' || !!selectedModel;
-        tuningTouchedByUser = true;
+        markTuningEdited();
         paint();
       });
     }
@@ -1900,6 +1939,10 @@
           hubDefaultModels = result.defaultModels || {};
           hubLaunchDefaults = readLaunchDefaults(result);
           configReadRevision++;
+          // 已存成默认：清掉这个类型的「上次记录」，之后跟着默认走。
+          lastTuning.forget(launchStorage(), kind);
+          tuningMemory.delete(kind);
+          if (kind === selectedKind) tuningTouchedByUser = false;
           setError('');
         } catch (error) {
           setError(`设为默认失败：${error && error.message ? error.message : error}`);
@@ -1911,7 +1954,7 @@
     const effortSelect = document.getElementById('new-session-effort');
     if (effortSelect) {
       effortSelect.addEventListener('change', () => {
-        tuningTouchedByUser = true;
+        markTuningEdited();
         selectedEffort = effortSelect.value;
         paint();
       });
@@ -1919,7 +1962,7 @@
     const mcpSelect = document.getElementById('new-session-mcp');
     if (mcpSelect) {
       mcpSelect.addEventListener('change', () => {
-        tuningTouchedByUser = true;
+        markTuningEdited();
         selectedMcpProfile = MCP_PROFILE_LABELS[mcpSelect.value] ? mcpSelect.value : defaultMcpFor(selectedKind);
         paint();
       });
@@ -1927,7 +1970,7 @@
     const fastCheckbox = document.getElementById('new-session-fast');
     if (fastCheckbox) {
       fastCheckbox.addEventListener('change', () => {
-        tuningTouchedByUser = true;
+        markTuningEdited();
         selectedFastMode = !!fastCheckbox.checked;
         paint();
       });
@@ -1935,7 +1978,7 @@
     const codexTierSelect = document.getElementById('new-session-codex-tier');
     if (codexTierSelect) {
       codexTierSelect.addEventListener('change', () => {
-        tuningTouchedByUser = true;
+        markTuningEdited();
         selectedCodexTier = codexTierSelect.value || 'inherit';
         paint();
       });

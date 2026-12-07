@@ -48,9 +48,24 @@ function normalizeActivityStatus(tool = {}) {
   return 'running';
 }
 
+const ACP_TOOL_KINDS = {
+  read: 'read',
+  edit: 'edit',
+  delete: 'delete',
+  move: 'move',
+  search: 'search',
+  execute: 'execute',
+  think: 'think',
+  fetch: 'fetch',
+};
+
 function activityKind(name, input = {}) {
   const normalized = String(name || '').replace(/[_\-\s]/g, '').toLowerCase();
   const rawInput = typeof input === 'string' ? input : '';
+  if (input && typeof input === 'object' && typeof input.kind === 'string') {
+    const mapped = ACP_TOOL_KINDS[input.kind.toLowerCase()];
+    if (mapped) return mapped;
+  }
   if (/tools\.apply_patch|\*\*\*\s+(?:Begin Patch|Add File|Update File|Delete File)/i.test(rawInput)) return 'edit';
   if (/(delete|remove|unlink)/.test(normalized)) return 'delete';
   if (/(move|rename)/.test(normalized)) return 'move';
@@ -109,6 +124,9 @@ function activityDetail(name, input = {}) {
     }
   }
   if (Array.isArray(input.command)) return cleanText(input.command.join(' '), 180);
+  if (Array.isArray(input.locations) && typeof input.locations[0]?.path === 'string' && input.locations[0].path.trim()) {
+    return cleanText(input.locations[0].path, 180);
+  }
   return cleanText(name, 180);
 }
 
@@ -128,6 +146,28 @@ function activityTitle(kind, name) {
   return `${labels[kind] || labels.other} · ${toolName}`;
 }
 
+const toolImageCache = new WeakMap();
+// 工具结果里的图片（差距清单 #7）：实时快照已经给了元数据（tool.images）就直接用；
+// 没压缩过的完整结果在这里认一次，base64 直接变成可显示的 data URL，文字里换成「[图片 N]」占位。
+function toolImageView(tool) {
+  const tools = require('./tool-images.js');
+  const value = tool?.result ?? tool?.output;
+  const input = tool?.input && typeof tool.input === 'object' && /^image(View|Generation)$/.test(tool.input.type || '') ? tool.input : null;
+  if (Array.isArray(tool?.images)) {
+    return { images: tool.images.slice(0, tools.MAX_IMAGES), text: typeof tool.resultDisplay === 'string' ? tool.resultDisplay : null };
+  }
+  if ((!value || typeof value !== 'object') && !input) return { images: [], text: null };
+  const key = value && typeof value === 'object' ? value : input;
+  if (toolImageCache.has(key)) return toolImageCache.get(key);
+  const found = tools.collectToolImages(value, input);
+  const view = { images: found.map((image, index) => ({ index, mimeType: image.mimeType,
+    ...(image.path ? { path: image.path } : image.url ? { url: image.url } : image.data ? { src: tools.dataUrl(image) } : { inline: true }) })),
+  text: found.some(image => image.data) && value && typeof value === 'object'
+    ? JSON.stringify(tools.withoutImageData(value), null, 2) : null };
+  toolImageCache.set(key, view);
+  return view;
+}
+
 function toolResultText(tool) {
   const value = tool?.result ?? tool?.output;
   if (value == null) return '';
@@ -138,6 +178,8 @@ function normalizeToolActivity(tool, index = 0) {
   const input = tool && Object.prototype.hasOwnProperty.call(tool, 'input') ? tool.input : {};
   const name = cleanText(tool && tool.name || 'Tool', 80) || 'Tool';
   const kind = activityKind(name, input);
+  const imageView = toolImageView(tool);
+  // result 保持原样（「查看全文」「复制全文」要原文）；卡片 <pre> 预览用去掉 base64 的 resultDisplay。
   const result = toolResultText(tool);
   return {
     id: cleanText(tool && (tool.id || tool.toolCallId || tool.callId) || `activity-${index}`, 160),
@@ -156,6 +198,8 @@ function normalizeToolActivity(tool, index = 0) {
     startedAt: optionalFiniteNumber(tool?.startedAt),
     completedAt: optionalFiniteNumber(tool?.completedAt),
     locations: Array.isArray(tool?.locations) ? tool.locations.slice(0, 12) : [],
+    images: imageView.images,
+    ...(imageView.text != null ? { resultDisplay: imageView.text } : {}),
     inferred: tool?.inferred === true,
   };
 }

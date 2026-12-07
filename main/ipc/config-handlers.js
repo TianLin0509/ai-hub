@@ -89,6 +89,12 @@ function toMaskedConfig(config) {
   };
 }
 
+const STRUCTURED_KINDS = ['claude', 'codex', 'gemini'];
+function pickStructuredKinds(value) {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(STRUCTURED_KINDS.filter(kind => typeof value[kind] === 'boolean').map(kind => [kind, value[kind]]));
+}
+
 function toEditableConfig(config) {
   const notifications = normalizeNotificationConfig(config.notifications || {});
   const operations = normalizeOperationsConfig(config.operations || {});
@@ -121,9 +127,13 @@ function toEditableConfig(config) {
     codexApiBaseUrl: config.codexApiBaseUrl,
     codexApiModel: config.codexApiModel,
     uiToolFoldThreshold: Number.isFinite(config.uiToolFoldThreshold) ? config.uiToolFoldThreshold : 15,
+    uiThoughtKeep: Number.isFinite(config.uiThoughtKeep) ? config.uiThoughtKeep : 3,
     uiCodeFoldThreshold: Number.isFinite(config.uiCodeFoldThreshold) ? config.uiCodeFoldThreshold : 30,
     cardFontSize: normalizeCardFontSize(config.cardFontSize),
     cardFontFamily: normalizeCardFontFamily(config.cardFontFamily),
+    cardOpenAt: require('../../core/card-display-config').normalizeCardOpenAt(config.cardOpenAt),
+    // core/hub-config.js 规范化后的 config.structuredPrimary 就是按家的对象 {claude, codex, gemini}（缺的取 registry 默认值）。
+    structuredPrimaryByKind: { ...require('../../core/hub-config').normalizeStructuredPrimary(config.structuredPrimary) },
     notificationEnabled: notifications.enabled,
     notificationIncludePreview: notifications.includePreview,
     notificationNotifyGroupChats: notifications.notifyGroupChats,
@@ -289,7 +299,19 @@ function buildConfigJsonUpdate(existing, newConfig) {
       card_font_family: H('cardFontFamily')
         ? normalizeCardFontFamily(newConfig.cardFontFamily)
         : normalizeCardFontFamily(existing.ui?.card_font_family),
+      card_open_at: require('../../core/card-display-config').normalizeCardOpenAt(
+        H('cardOpenAt') ? newConfig.cardOpenAt : existing.ui?.card_open_at),
     },
+    ...(H('structuredPrimaryByKind') ? {
+      runtime: (() => {
+        const { normalizeStructuredPrimary } = require('../../core/hub-config');
+        // 先把现有的（新键优先，否则旧的 structuredPrimary 布尔 / 对象）读成按家的完整值，再盖上这次提交的几家；
+        // 写回后去掉旧键，避免两处口径打架。
+        const current = normalizeStructuredPrimary(existing.runtime?.structuredPrimaryByKind ?? existing.runtime?.structuredPrimary);
+        const { structuredPrimary: _legacy, ...rest } = existing.runtime || {};
+        return { ...rest, structuredPrimaryByKind: { ...current, ...pickStructuredKinds(newConfig.structuredPrimaryByKind) } };
+      })(),
+    } : {}),
     ...(hasNotificationUpdate ? {
       notifications: buildNotificationJsonUpdate(existing.notifications, newConfig, H),
     } : {}),
@@ -447,8 +469,8 @@ function registerConfigIpc(ipcMain, deps) {
       const scope=currentCodexUsageScope();
       clearCodexJsonlCache();
       sendToRenderer('agent-usage',{codex:attachCodexUsageScope({usage5h:null,usage7d:null,unavailable:true},scope)});
-      sendToRenderer('codex-global-account-changed',{profileId:payload.profileId});
       const switchScope=require('../../core/codex-global-account').currentConfig().codexAccountSwitchScope;
+      sendToRenderer('codex-global-account-changed',{profileId:payload.profileId,scope:switchScope});
       const sessions=switchScope === 'launch' ? [] : await sessionManager.syncCodexAccounts();
       return {ok:true,profileId:payload.profileId,scope:switchScope,sessions};
     } catch(error) { return {ok:false,error:error.message}; }
@@ -597,7 +619,7 @@ function registerConfigIpc(ipcMain, deps) {
     }
 
     if (newConfig.codexSubscriptionProfile !== undefined || newConfig.codexSubscriptionProfiles !== undefined) {
-      sendToRenderer('codex-global-account-changed',{profileId:getConfig().codexSubscriptionProfile});
+      sendToRenderer('codex-global-account-changed',{profileId:getConfig().codexSubscriptionProfile,scope:require('../../core/codex-global-account').currentConfig().codexAccountSwitchScope});
       sessionManager?.syncCodexAccounts?.().catch(error=>console.error('[config] Codex account switch:',error.message));
     }
 

@@ -9,6 +9,7 @@ const ICON = {
   reload: '<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>',
   home: '<path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z"/>',
   external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  popin: '<path d="M11 13 4 20M4 14v6h6M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5"/>',
   sleep: '<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5Z"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   roundtable: '<circle cx="12" cy="12" r="4"/><circle cx="12" cy="3.5" r="1.6"/><circle cx="20.5" cy="12" r="1.6"/><circle cx="12" cy="20.5" r="1.6"/><circle cx="3.5" cy="12" r="1.6"/>',
@@ -53,20 +54,24 @@ function createWebSessionsUi({ document, window, ipcRenderer, beforeShow = () =>
       <button type="button" data-ws-nav="back" title="后退">${svg('back')}</button>
       <button type="button" data-ws-nav="reload" title="刷新">${svg('reload')}</button>
       <button type="button" data-ws-nav="home" title="回到首页（新对话）">${svg('home')}</button>
-      <button type="button" data-ws-nav="external" title="在系统浏览器中打开当前页">${svg('external')}</button>
+      <button type="button" class="ws-fifth" data-ws-nav="external" title="在系统浏览器中打开当前页">${svg('external')}</button>
       <button type="button" data-ws-act="suspend" title="休眠：释放内存，登录保留，点侧栏可唤醒">${svg('sleep')}</button>
       <button type="button" data-ws-act="close" title="关闭这个网页会话">${svg('close')}</button>
     </div></header>
     <div class="ws-status" role="status" hidden></div>
-    <div class="ws-slot"></div>`;
+    <div class="ws-slot"><div class="ws-dock-note" hidden></div></div>`;
   document.body.append(panel);
   const slot = panel.querySelector('.ws-slot');
   const statusEl = panel.querySelector('.ws-status');
+  const fifthBtn = panel.querySelector('.ws-fifth');
+  const dockNote = panel.querySelector('.ws-dock-note');
+  let noteKey = '';
 
   function rect() {
     const r = slot.getBoundingClientRect();
     if (r.width < 1 || r.height < 1) return null;
-    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+    // dpr：1 个 CSS 像素对应几个屏幕物理像素（含 Hub 界面缩放），停靠的浏览器窗口按它换算（main/web-dock.js）。
+    return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), dpr: window.devicePixelRatio || 1 };
   }
   function place() {
     if (panel.hidden) return;
@@ -101,7 +106,7 @@ function createWebSessionsUi({ document, window, ipcRenderer, beforeShow = () =>
     const item = data.items.find(i => i.id === id);
     if (!item) { report(new Error('这个网页会话已不存在')); return; }
     try { beforeShow(); } catch (e) { console.warn('[web-sessions] 关闭其他视图失败：', e.message); }
-    shownId = id; occluded = false; occludeStreak = 0; panelError = '';
+    shownId = id; occluded = false; occludeStreak = 0; panelError = ''; noteKey = '';
     panel.hidden = false;
     document.body.classList.add('web-session-open');
     place(); paintPanel(); paintList();
@@ -125,13 +130,40 @@ function createWebSessionsUi({ document, window, ipcRenderer, beforeShow = () =>
     if (notify) void call('web-sessions:hide').catch(() => {});
     paintList();
   }
+  // 停靠在真浏览器里的网页（main/web-sessions.js 的 dock）：浏览器窗口盖在网页区上；这里放的说明卡只在窗口不在时露出来。
+  function dockCard(item) {
+    const site = esc(item.siteName), browser = esc(item.engineName || '浏览器');
+    const btn = (nav, text) => `<button type="button" data-ws-nav="${nav}">${text}</button>`;
+    if (item.dockState === 'launching') return ['launching', `<strong>正在用 ${browser} 打开 ${site}…</strong><p>第一次打开要几秒钟。在这里登录一次，之后一直记住。</p>`];
+    if (item.dockState === 'failed') return ['failed:' + item.error, `<strong>没能打开 ${site}</strong><p>${esc(item.error)}</p><div>${btn('reopen', '重试')}</div>`];
+    if (item.dockState === 'closed') {
+      const why = item.closedReason === 'browser' ? `${browser} 意外退出了` : item.closedReason === 'helper' ? 'Hub 的停靠助手重启了' : `${browser} 窗口被关掉了`;
+      return ['closed:' + item.closedReason, `<strong>${why}</strong><p>登录还在。重新打开会回到 ${site} 首页。</p><div>${btn('reopen', '重新打开')}</div>`];
+    }
+    if (item.dockState === 'docked' && item.popped) return ['popped', `<strong>${site} 已弹出为独立窗口</strong><p>页面和登录都在那个窗口里，任务栏里能找到它。</p><div>${btn('popin', '收回到 Hub')}${btn('focus', '切到那个窗口')}</div>`];
+    // 正常停靠时这张卡被浏览器窗口盖住；过 1.5 秒还露着，说明窗口没盖上来（CSS 延时显示，切换时不闪字）。
+    if (item.dockState === 'docked') return ['docked', `<strong>${site} 应该显示在这里</strong><p>看到这段字，说明 ${browser} 窗口没有盖上来。</p><div>${btn('realign', '重新摆放')}</div>`, true];
+    return ['dormant', `<strong>${site} 已休眠</strong><p>登录还在，打开会回到网站首页。</p><div>${btn('reopen', '打开')}</div>`];
+  }
   function paintPanel() {
     const item = data.items.find(i => i.id === shownId);
     if (!item) return;
-    panel.querySelector('.ws-who').innerHTML = `${logoHtml(item)}<strong>${esc(item.displayTitle)}</strong><span>${esc(item.siteName)} · ${esc(item.identityLabel)}</span>`;
-    // notice：谷歌登录交给真 Chrome 时的进度或失败原因（main/web-sessions.js）。
-    const msg = panelError || (item.status === 'error' ? item.error : item.notice || (item.status === 'loading' ? '网页加载中…' : ''));
-    statusEl.hidden = !msg; statusEl.textContent = msg; statusEl.classList.toggle('bad', !!panelError || item.status === 'error' || (!!item.notice && !!item.noticeBad));
+    const dock = item.engine === 'dock';
+    const engine = dock ? (item.engineName ? item.engineName + ' 真浏览器' : '真浏览器') : '内嵌页';
+    panel.querySelector('.ws-who').innerHTML = `${logoHtml(item)}<strong>${esc(item.displayTitle)}</strong><span>${esc(item.siteName)} · ${esc(item.identityLabel)} · <b class="ws-engine${dock ? ' dock' : ''}" title="${dock ? '网页由你电脑上的浏览器显示，登录和平常用浏览器一样' : '网页内嵌在 Hub 里'}">${esc(engine)}</b></span>`;
+    // 第 5 个按钮：内嵌页 = 在系统浏览器中打开；停靠页 = 弹出成独立窗口 / 收回到 Hub。
+    const fifth = !dock ? ['external', '在系统浏览器中打开当前页', 'external'] : item.popped ? ['popin', '收回到 Hub', 'popin'] : ['popout', '弹出为独立窗口（页面和登录都在）', 'external'];
+    if (fifthBtn.dataset.wsNav !== fifth[0]) { fifthBtn.dataset.wsNav = fifth[0]; fifthBtn.title = fifth[1]; fifthBtn.innerHTML = svg(fifth[2]); }
+    // notice：谷歌登录交给真 Chrome 时的进度或失败原因（main/web-sessions.js）；停靠页的状态写在网页区的说明卡里。
+    const msg = panelError || (dock ? item.notice : item.status === 'error' ? item.error : item.notice || (item.status === 'loading' ? '网页加载中…' : ''));
+    statusEl.hidden = !msg; statusEl.textContent = msg || ''; statusEl.classList.toggle('bad', !!panelError || (!dock && item.status === 'error') || (!!item.notice && !!item.noticeBad));
+    const card = dock ? dockCard(item) : null, key = card ? item.id + ':' + card[0] : '';
+    if (key !== noteKey) {
+      noteKey = key;
+      dockNote.hidden = !card;
+      dockNote.classList.toggle('late', !!card?.[2]);
+      dockNote.innerHTML = card ? card[1] : '';
+    }
     syncBounds();
   }
   panel.addEventListener('click', event => {
@@ -190,13 +222,21 @@ function createWebSessionsUi({ document, window, ipcRenderer, beforeShow = () =>
     const row = event.target.closest('[data-ws-id]');
     if (row && !event.target.closest('[data-ws-row]')) { editingId = row.dataset.wsId; paintList(); }
   });
+  let wsComposing = false;
+  listEl?.addEventListener('compositionstart', event => { if (event.target.closest?.('.ws-rename')) wsComposing = true; });
+  listEl?.addEventListener('compositionend', event => { if (event.target.closest?.('.ws-rename')) wsComposing = false; });
   listEl?.addEventListener('keydown', event => {
     const input = event.target.closest('.ws-rename');
-    if (input) { if (event.key === 'Enter') finishRename(input, true); else if (event.key === 'Escape') finishRename(input, false); return; }
+    if (input) {
+      if (event.isComposing || event.keyCode === 229 || wsComposing) return;
+      if (event.key === 'Enter') finishRename(input, true);
+      else if (event.key === 'Escape') finishRename(input, false);
+      return;
+    }
     const row = event.target.closest('[data-ws-id]');
     if (row && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); void open(row.dataset.wsId); }
   });
-  listEl?.addEventListener('focusout', event => { const input = event.target.closest?.('.ws-rename'); if (input && editingId) finishRename(input, true); });
+  listEl?.addEventListener('focusout', event => { const input = event.target.closest?.('.ws-rename'); if (input) { wsComposing = false; if (editingId) finishRename(input, true); } });
 
   // ── 启动中心「AI 网页」页 ──
   function paintLaunch() {
@@ -207,9 +247,10 @@ function createWebSessionsUi({ document, window, ipcRenderer, beforeShow = () =>
       <small>每个网站的「主」「副」各存一份登录，同一网站可以同时登两个号。</small></div>
       <div class="ws-site-grid">${data.sites.map(s => {
         const count = data.items.filter(i => i.site === s.key && i.identity === identity).length;
-        return `<button type="button" class="ws-site" data-ws-site="${esc(s.key)}">${logoHtml({ logo: s.logo, siteName: s.name })}<span><strong>${esc(s.name)}</strong><small>${esc(new URL(s.url).hostname)}${s.account ? ' · 对应' + esc(s.account) : ''}</small></span>${count ? `<em>已开 ${count}</em>` : ''}</button>`;
+        const tag = s.engine === 'dock' ? '<i class="ws-engine-tag" title="用你电脑上的浏览器打开、停靠在 Hub 里，谷歌登录和平常用浏览器一样">真浏览器</i>' : '';
+        return `<button type="button" class="ws-site" data-ws-site="${esc(s.key)}">${logoHtml({ logo: s.logo, siteName: s.name })}<span><strong>${esc(s.name)}</strong><small>${esc(new URL(s.url).hostname)}${s.account ? ' · 对应' + esc(s.account) : ''}</small></span>${tag}${count ? `<em>已开 ${count}</em>` : ''}</button>`;
       }).join('')}</div>
-      <p class="ws-launch-note">首次打开需要在网页里登录一次，之后一直记住。打开后在侧栏「网页」分组里找到它；闲置 5 小时自动休眠，点一下即可唤醒。</p>`;
+      <p class="ws-launch-note">首次打开需要在网页里登录一次，之后一直记住。打开后在侧栏「网页」分组里找到它；闲置 5 小时自动休眠，点一下即可唤醒。${data.sites.some(s => s.engine === 'dock') ? '标「真浏览器」的网站由你电脑上的默认浏览器显示、停靠在 Hub 里（用 Hub 专用的一份浏览器资料，第一次要登录一次），谷歌登录和平常用浏览器一样。' : ''}</p>`;
   }
   launchHost?.addEventListener('click', async event => {
     const idBtn = event.target.closest('[data-ws-identity]');

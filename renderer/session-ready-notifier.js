@@ -47,7 +47,7 @@ function notificationPayload(session, readyCount, newCount) {
   };
 }
 
-function createSessionReadyNotifier({ ipcRenderer, getSessions } = {}) {
+function createSessionReadyNotifier({ ipcRenderer, getSessions, isChannelEcho = () => false } = {}) {
   if (!ipcRenderer || typeof ipcRenderer.send !== 'function') throw new Error('ipcRenderer.send is required');
   if (typeof getSessions !== 'function') throw new Error('getSessions is required');
   let armed = false;
@@ -86,6 +86,8 @@ function createSessionReadyNotifier({ ipcRenderer, getSessions } = {}) {
       ? !notifiedNativeTurns.has(nativeKey(session)) : !eligibleIds.has(String(session.id)));
     entered.forEach(rememberNative);
     eligibleIds = nextIds;
+    const fresh = entered.filter(session => !isChannelEcho(session));
+    if (fresh.length < entered.length) entered.splice(0, entered.length, ...fresh);
     if (entered.length === 0) return { armed, readyCount: eligible.length, notified: false };
 
     const latest = entered[entered.length - 1];

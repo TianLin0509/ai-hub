@@ -20,11 +20,16 @@ function quotaFailure(event) {
   const text = [event.error, event.errorDetails].map(value => typeof value === 'string' ? value : JSON.stringify(value || '')).join(' ');
   if (/unauthorized|authentication|invalid[_ -]?(?:grant|token)|\b40[13]\b|network|timeout|ECONN|overloaded|verification|banned|suspend/i.test(text)) return false;
   // A generic HTTP 429/rate_limit is not proof of a subscription quota wall.
-  return /quota[_ -]?(?:exceeded|exhausted)|usage[_ -]?limit|you(?:'ve| have) hit your usage limit|额度.*(?:耗尽|用完|上限)/i.test(text);
+  return /quota[_ -]?(?:exceeded|exhausted)|usage[_ -]?limit|you(?:'ve| have) hit your usage limit|额度.*(?:耗尽|用完|上限)/i.test(text)
+    || creditFailure(event);
+}
+function creditFailure(event) {
+  const text=[event.error,event.errorDetails].map(value=>typeof value==='string'?value:JSON.stringify(value || '')).join(' ');
+  return /\bout[_ -]of[_ -]credits\b/i.test(text);
 }
 
 function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchAccount, sendToPty,
-  prepareCredentials = null, saveSession = () => {}, now = Date.now, isRiskFlagged = () => false, manualBlock = () => '' }) {
+  prepareCredentials = null, saveSession = () => {}, now = Date.now, isRiskFlagged = () => false, manualBlock = () => '', rankOf = () => 0 }) {
   const blockReason = id => { try { return manualBlock(id) || ''; } catch { return ''; } };
   const pending = new Map(), requests = new Map(), epochs = new Map(), turns = new Map();
   const admissions = new Map(), deferred = new Map(), checked = new Set(), switchedAt = new Map();
@@ -33,10 +38,18 @@ function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchA
   const get = id => sessionManager.getSession(id);
   const epoch = id => epochs.get(id) || 0;
   const bump = id => epochs.set(id, epoch(id) + 1);
-  const managed = s => !!(s && /^codex(?:-resume)?$/.test(s.kind) && s.agentRuntime === 'pty'
-    && !s.runtimeBackend && s.codexProfile && s.codexProfile !== 'deepseek-api');
-  const switchable = s => managed(s) && s.codexAccountProcessOwned === true;
+  const managed = s => !!(s && /^codex(?:-resume)?$/.test(s.kind)
+    && (s.runtimeBackend === 'codex-app-server' || (s.agentRuntime === 'pty' && !s.runtimeBackend))
+    && s.codexProfile && s.codexProfile !== 'deepseek-api');
+  const switchable = s => {
+    if(!managed(s))return false;
+    if(s.runtimeBackend !== 'codex-app-server')return s.codexAccountProcessOwned === true;
+    const driver=sessionManager.getNativeSession?.(s.id);
+    return !!driver?.entry && driver.entry.refs===1 && driver.options?.sharedBroker!==true;
+  };
   const eligible = s => switchable(s) && s.codexAutoSwitch === true;
+  const manualSwitchable=s=>managed(s) && (s.runtimeBackend!=='codex-app-server' || switchable(s));
+  const nativeSwitchBlocked='原生进程尚未独占就绪，暂不能换号；请使用独占会话';
   function publish(id, status, message, details = {}) {
     const s = sessionManager.updateSessionMeta(id, { codexSwitchStatus: { status, message, at: now(), ...details } });
     if (s) saveSession(s);
@@ -62,7 +75,14 @@ function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchA
   const find = id => profiles().find(p => p.id === id);
   function setAutoSwitch(id, enabled) {
     const s = get(id);
-    if (!switchable(s)) return { ok: false, message: '此会话不能开启自动换号' };
+    const driver = s?.runtimeBackend === 'codex-app-server' ? sessionManager.getNativeSession?.(id) : null;
+    // Saving a preference before the first prompt must not race the lazy child
+    // spawn. Actual switching still requires the live exclusive entry in
+    // eligible()/switchable(); this never starts or replaces a process.
+    const lazyExclusive = managed(s) && !!driver && !driver.closed && !driver.entry
+      && driver.options?.sharedBroker !== true
+      && require('../core/codex-native-runtime').isUnstartedRuntime(driver.runtime || s.nativeRuntime);
+    if (!switchable(s) && !lazyExclusive) return { ok: false, message: '此会话不能开启自动换号' };
     const updated = sessionManager.updateSessionMeta(id, { codexAutoSwitch: enabled === true });
     saveSession(updated || get(id));
     return { ok: true, enabled: enabled === true };
@@ -70,8 +90,8 @@ function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchA
   function accountOptions(id) {
     const s = get(id);
     if (!managed(s)) return { ok: false, canSwitch: false, message: '此会话不是可切换账号的 Codex 订阅终端会话' };
-    return { ok: true, canSwitch: true, autoSwitch: s.codexAutoSwitch === true,
-      reason: '', currentProfile: s.codexProfile,
+    return { ok: true, canSwitch: manualSwitchable(s), autoSwitch: s.codexAutoSwitch === true,
+      reason: manualSwitchable(s) ? '' : nativeSwitchBlocked, currentProfile: s.codexProfile,
       pendingProfile: requests.get(id)?.profile.id || null, pendingLabel: requests.get(id)?.profile.label || null,
       accounts: profiles().map(p => {
         // 标了会员到期、风控封禁的号：下拉里置灰并写原因（2026-11-24）。
@@ -108,7 +128,7 @@ function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchA
     const guard = ({ allowSuspended = false } = {}) => requests.get(id) === request && epoch(id) === startEpoch
       && !admissions.get(id)?.size && (allowSuspended
         ? (!get(id) || (managed(get(id)) && nativeId(get(id)) === sid))
-        : managed(get(id)) && nativeId(get(id)) === sid && generation(get(id)) === gen && !busy(id));
+        : manualSwitchable(get(id)) && nativeId(get(id)) === sid && generation(get(id)) === gen && !busy(id));
     const task = (async () => {
       const blocked = blockReason(request.profile.id);
       if (blocked) throw fault(blocked);
@@ -141,6 +161,7 @@ function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchA
     // Usage lookup is still cancellable because it has not touched the writer.
     if (restarting.has(id) || preparing.has(id)) return { ok: false, message: '正在恢复会话或准备登录，请完成后再选择账号' };
     if (!managed(get(id))) return { ok: false, message: '此会话不支持账号切换' };
+    if (!manualSwitchable(get(id))) return {ok:false,message:nativeSwitchBlocked};
     const profile = find(profileId);
     if (!profile) return { ok: false, message: '账号配置已移除' };
     const blocked = profileId !== get(id).codexProfile ? blockReason(profileId) : '';
@@ -296,14 +317,19 @@ function createCodexAccountSwitch({ sessionManager, profiles, readUsage, switchA
     let switched = false;
     const attempted = [...new Set([...(previous?.attempted || []), initial.codexProfile])];
     const task = (async () => {
-      if (!quota(await readUsage(find(initial.codexProfile)), now())?.exhausted || !valid()) return;
+      // A native workspace credit wall is authoritative even when the account's
+      // 5h/weekly usage is below 100% or that old account's usage cannot be read.
+      // Candidates still need a fresh available subscription usage snapshot.
+      if ((!creditFailure(event) && !quota(await readUsage(find(initial.codexProfile)), now())?.exhausted) || !valid()) return;
       const candidates = [];
       for (const profile of profiles()) {
         if (attempted.includes(profile.id) || isRiskFlagged(profile.id) || profile.available === false || profile.ready === false) continue;
         try { const reading = quota(await readUsage(profile), now()); if (reading && !reading.exhausted) candidates.push({ profile, reading }); } catch {}
       }
       if (!valid()) return;
-      candidates.sort((a, b) => b.reading.remaining - a.reading.remaining || a.profile.id.localeCompare(b.profile.id));
+      // 派活失败降级（2026-11-29）：先按降级等级、再按余量排；挂起与免费号已在 isRiskFlagged 里跳过。
+      const rank = pid => { try { return Number(rankOf(pid)) || 0; } catch { return 0; } };
+      candidates.sort((a, b) => rank(a.profile.id) - rank(b.profile.id) || b.reading.remaining - a.reading.remaining || a.profile.id.localeCompare(b.profile.id));
       if (!candidates.length) { publish(id, 'waiting', '没有已确认可用的账号，请稍后继续', { eventKey, attempted }); return; }
       publish(id, 'switching', '额度已耗尽，正在切换账号并保留原生会话…', { eventKey, attempted });
       switched = await install(id, candidates[0].profile, (options = {}) => valid(options)

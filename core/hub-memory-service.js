@@ -583,6 +583,7 @@ class HubMemoryService {
         title: "造梦 · " + p.label,
         purpose: "memory-dream",
         autoTitleGenerated: true,
+        aiDispatched: true,
       });
       j.sessionId = s.id;
       j.status = "running";
@@ -1016,20 +1017,23 @@ class HubMemoryService {
     atomicJSON(file, this.trimReceipts(history));
   }
   confirmSend(e) {
-    if(typeof e.text!=='string')return;
-    for(const match of e.text.matchAll(/<ai-hub-(dream-index|workspace-rules|rules) ref="([\w-]+)">/g))
-      this.confirmOneSend(e,match[2],match[1]==='workspace-rules'?':workspace':match[1]==='rules'?':hub-rules':'');
+    // Antigravity 等监听器在 text 里放已剥离 Hub 附带块的展示文本、rawText 放原文；
+    // 确认回执必须优先看原文，否则 <ai-hub-rules> 永远确认不上、每轮都会重复注入。
+    const body = typeof e?.rawText === "string" && e.rawText ? e.rawText : e?.text;
+    if (typeof body !== "string") return;
+    for (const match of body.matchAll(/<ai-hub-(dream-index|workspace-rules|rules) ref="([\w-]+)">/g))
+      this.confirmOneSend(e, match[2], match[1] === "workspace-rules" ? ":workspace" : match[1] === "rules" ? ":hub-rules" : "", body);
   }
-  confirmOneSend(e,ref,suffix) {
+  confirmOneSend(e, ref, suffix, body = typeof e?.rawText === "string" && e.rawText ? e.rawText : e?.text) {
     const sid = e.sessionId || e.hubSessionId;
-    if (!sid || typeof e.text !== "string") return;
+    if (!sid || typeof body !== "string") return;
     // CLIs may normalize whitespace in their transcripts, so the envelope's
     // ref plus the index body is the evidence, not a byte-exact hash.
     if (!ref) return;
     const matches = (r) =>
       r.id === ref &&
       r.status !== "sent" &&
-      e.text.replace(/\s/g, "").includes(String(r.content).replace(/\s/g, ""));
+      body.replace(/\s/g, "").includes(String(r.content).replace(/\s/g, ""));
     let pending = [...this.sends.values()].find(
       (p) => p.sid === sid && matches(p.record),
     );

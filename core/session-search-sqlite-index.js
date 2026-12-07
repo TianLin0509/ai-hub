@@ -91,7 +91,10 @@ class SqliteSessionSearchIndex {
     this.maxQueryDocs = Math.max(1000, Number(options.maxQueryDocs) || DEFAULT_MAX_QUERY_DOCS);
     // 页缓存是私有内存，按连接各占一份。查询主连接保留 128MB；后台写线程只做增量写，
     // 由它传入更小的值。
-    this.cacheSizeKb = Math.max(2048, Math.round((Number(options.sqliteCacheMb) || 128) * 1024));
+    // 128MB + 1GB mmap，但查询进程与后台写线程各开一条连接、各算一份，子进程实测常驻 523MB；
+    // 短词现在走 CJK 辅助索引和 7 天内存档，不再靠页缓存顶着。
+    this.cacheSizeKb = Math.max(2048, Math.round((Number(options.sqliteCacheMb) || 32) * 1024));
+    this.mmapBytes = Math.max(0, Math.round((Number(options.sqliteMmapMb) || 0) * 1024 * 1024));
     this.db = null;
     this.statsCache = null;
     this.recoveredDatabaseFiles = [];
@@ -108,9 +111,7 @@ class SqliteSessionSearchIndex {
 
   _open() {
     this.db = new DatabaseSync(this.databasePath);
-    // cache_size 从 32MB 提到 128MB、并开 1GB mmap：这个库实测 1.8GB，短词查询要顺序
-    // 扫 docs 表，页缓存太小时每次搜索都在重新读盘。
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-${this.cacheSizeKb}; PRAGMA mmap_size=1073741824; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`);
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-${this.cacheSizeKb}; PRAGMA mmap_size=${this.mmapBytes}; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`);
     // WAL 从不截断（journal_size_limit 默认 -1），实测生产环境攒到 290MB，
     // 每次读都要先过一遍这么大的 WAL 索引。开库时截断一次，之后限制在 64MB。
     this.db.exec('PRAGMA journal_size_limit=67108864;');
@@ -213,6 +214,24 @@ class SqliteSessionSearchIndex {
       PRAGMA user_version=${SCHEMA_VERSION};
     `);
     this._ensureCjkAuxSchema();
+    this._ensureHiddenSessionSchema();
+  }
+
+  /**
+   * 不进搜索池的 Hub 会话（组队成员、hub 子会话，2026-12-02）：没有 sessions 行，搜索和浏览都看不到；
+   * 但「引用会话」、语音背景要按 Hub 会话号找到它的聊天记录 md，所以另记一张小表。
+   * 幂等 DDL、随 sources 级联删除，不升 SCHEMA_VERSION（升了会整库 DROP 重建）。
+   */
+  _ensureHiddenSessionSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS hidden_sessions (
+        source_key TEXT PRIMARY KEY REFERENCES sources(key) ON DELETE CASCADE,
+        hub_session_id TEXT NOT NULL,
+        title TEXT,
+        updated_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_hidden_sessions_hub ON hidden_sessions(hub_session_id, updated_at DESC);
+    `);
   }
 
   /**
@@ -265,6 +284,7 @@ class SqliteSessionSearchIndex {
       hub_session_id, native_session_id, meeting_id, transcript_path, codex_sessions_root, codex_profile,
       antigravity_profile, antigravity_profile_label, antigravity_profile_home, gemini_project_hash, turn_count
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    this.insertHiddenSession = this.db.prepare('INSERT OR REPLACE INTO hidden_sessions(source_key, hub_session_id, title, updated_at) VALUES (?, ?, ?, ?)');
     this.insertDoc = this.db.prepare(`INSERT OR IGNORE INTO docs(
       source_key, session_key, event_id, scope, role, speaker, text, normalized_text, ordinal, timestamp
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -329,7 +349,8 @@ class SqliteSessionSearchIndex {
   replaceSource(source) {
     this.statsCache = null;
     if (!source || !source.key) return { docs: 0, chars: 0 };
-    const docs = source.searchable === false ? [] : (Array.isArray(source.docs) ? source.docs.slice() : []);
+    // searchExcluded 的正文（团队消息、Codex 中间输出）只服务聊天记录 md，不进索引。
+    const docs = source.searchable === false ? [] : (Array.isArray(source.docs) ? source.docs.filter(doc => !(doc && doc.searchExcluded)) : []);
     return this._updateSourceInPlace(source, docs) || this.replaceSourceChunks(source, [docs]);
   }
 
@@ -429,6 +450,9 @@ class SqliteSessionSearchIndex {
     try {
       this.deleteSource.run(source.key);
       this.insertSource.run(source.key, String(source.signature || ''), source.stale ? 1 : 0, source.searchable === false ? 0 : 1, Number(session.updatedAt) || 0);
+      if (source.searchable === false && source.hiddenReason && session.hubSessionId) {
+        this.insertHiddenSession.run(source.key, String(session.hubSessionId), session.title || null, Number(session.updatedAt) || 0);
+      }
       if (source.searchable !== false && session.key) {
         this.insertSession.run(
           session.key, source.key, session.provider || 'unknown', session.nativeFamily || null,
@@ -442,7 +466,7 @@ class SqliteSessionSearchIndex {
         );
         const insertDocument = (doc) => {
           const text = String(doc && doc.text || '');
-          if (!text) return;
+          if (!text || doc.searchExcluded) return;
           const scope = doc.scope || 'assistant';
           const inserted = this.insertDoc.run(
             source.key, session.key, String(doc.eventId || doc.id || `doc-${doc.ordinal || 0}`),
@@ -603,6 +627,39 @@ class SqliteSessionSearchIndex {
    * 与 trigram 分支一样，scope/时间只放进投影由 JS 过滤：
    * 放进 WHERE 会让查询规划器改用 idx_docs_scope_time 驱动，LIMIT 失去短路能力。
    */
+  /**
+   * 删掉的页不会自己还给磁盘（2026-12-02 搜索瘦身后成员会话与注入正文整批移出，库里留下大片空闲页）。
+   * 空闲页同时超过总页数的 minFreeRatio 和 minFreeBytes 时 VACUUM 一次：WAL 模式下查询连接照常读旧快照。
+   * 只在写线程、批量变化之后调用；平时的小增量不会凑够门槛。
+   */
+  compactIfSparse({ minFreeRatio = 0.2, minFreeBytes = 256 * 1024 * 1024 } = {}) {
+    const pages = Number(this.db.prepare('PRAGMA page_count').get().page_count) || 0;
+    const free = Number(this.db.prepare('PRAGMA freelist_count').get().freelist_count) || 0;
+    const pageSize = Number(this.db.prepare('PRAGMA page_size').get().page_size) || 4096;
+    if (!pages || free / pages < minFreeRatio || free * pageSize < minFreeBytes) return null;
+    const started = Date.now();
+    this.db.exec('VACUUM;');
+    try { this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch { /* 有读者占着就等下次开库再截 */ }
+    this.statsCache = null;
+    return { freedBytes: free * pageSize, ms: Date.now() - started };
+  }
+
+  /**
+   * 全文索引整理（2026-12-02 实测）：FTS5 删改行时只追加删除标记，旧词条要等段合并才清。活跃会话
+   * 每分钟原地重写，生产库的全文索引因此攒到 1.86GB，整理后只剩 193MB（库 2.62GB→0.86GB）。
+   * optimize 约 3 分钟单核，所以由写线程在批量变化后、每 24 小时最多做一次；WAL 下查询照常可用。
+   */
+  compactStorage({ optimizeFts = false } = {}) {
+    const started = Date.now();
+    if (optimizeFts) {
+      this.db.exec("INSERT INTO docs_fts(docs_fts) VALUES('optimize');");
+      try { this.db.exec("INSERT INTO docs_cjk(docs_cjk) VALUES('optimize');"); } catch { /* 辅助索引缺了只是慢 */ }
+      this.setMeta('ftsOptimizedAt', Date.now());
+    }
+    const vacuum = this.compactIfSparse();
+    return { optimizedFts: optimizeFts, freedBytes: vacuum ? vacuum.freedBytes : 0, ms: Date.now() - started };
+  }
+
   prewarmShortTermScopes() {
     try {
       const placeholders = SHORT_TERM_SCOPES.map(() => '?').join(',');

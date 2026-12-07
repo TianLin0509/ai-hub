@@ -13,7 +13,7 @@ const ICON={skill:'<path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-
 const svg=(type)=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[type] || ICON.plugin}</svg>`;
 function createCapabilityPanel({document,ipcRenderer,escapeHtml:esc,getActiveSessionId}) {
   let page,catalog=null,runtime=null,tab='catalog',agent='all',type='all',query='',scope='active',selected='',sessionId='',busy=false,error='',epoch=0;
-  let sharing=null,shareBusy=false,notice='',origin='all',noteEdit=null,noteBusy=false;
+  let sharing=null,shareBusy=false,notice='',origin='all',noteEdit=null,noteBusy=false,cpComposing=false,cpPendingRender=false;
   const label=id=>getKindLabel(id) || id;
   const button=(text,attrs,cls='')=>`<button type="button" class="cp-button ${cls}" ${attrs}>${text}</button>`;
   const badge=(text,cls='')=>`<span class="cp-badge ${cls}">${esc(text)}</span>`;
@@ -100,8 +100,9 @@ function createCapabilityPanel({document,ipcRenderer,escapeHtml:esc,getActiveSes
     if(page.querySelector('.cp-matrix-wrap'))page.querySelector('.cp-matrix-wrap').scrollLeft=oldMatrixScroll;
     position();
   }
+  const safeRender=()=>{if(cpComposing)cpPendingRender=true;else render();};
   async function refresh(force=false){
-    const ticket=++epoch;busy=true;error='';if(tab==='runtime')runtime=null;render();
+    const ticket=++epoch;busy=true;error='';if(tab==='runtime')runtime=null;safeRender();
     try {
       const response=await ipcRenderer.invoke('capabilities:catalog',{refresh:force});
       if(ticket!==epoch||page.hidden)return;
@@ -114,22 +115,22 @@ function createCapabilityPanel({document,ipcRenderer,escapeHtml:esc,getActiveSes
         runtime=r.data;
       }
     }catch(e){if(ticket===epoch){error=e.message;runtime=null;}}
-    finally {if(ticket===epoch&&!page.hidden){busy=false;render();}}
+    finally {if(ticket===epoch&&!page.hidden){busy=false;safeRender();}}
   }
   async function saveNote(){
     if(!noteEdit||noteBusy)return;
-    const input={...noteEdit};noteBusy=true;error='';render();
+    const input={...noteEdit};noteBusy=true;error='';safeRender();
     try{
       const response=await ipcRenderer.invoke('capabilities:update-note',input);
       if(!response?.ok)throw Error(response?.error||'展示信息保存失败');
       noteEdit=null;notice='简述与来源已保存；原生配置保持不变。';
       if(!page.hidden)await refresh(true);
     }catch(e){error=e.message;}
-    finally{noteBusy=false;if(!page.hidden)render();}
+    finally{noteBusy=false;if(!page.hidden)safeRender();}
   }
   async function share(action){
     if(shareBusy)return;
-    shareBusy=true;error='';notice='';render();
+    shareBusy=true;error='';notice='';safeRender();
     try{
       const r=await ipcRenderer.invoke('capabilities:'+action,action==='share-skills'?{token:sharing?.token}:{});
       if(!r?.ok)throw Error(r?.error || '共享技能操作失败');
@@ -141,9 +142,9 @@ function createCapabilityPanel({document,ipcRenderer,escapeHtml:esc,getActiveSes
         if(!page.hidden)await refresh(true);
       }
     }catch(e){error=e.message;sharing=null;}
-    finally{shareBusy=false;if(!page.hidden)render();}
+    finally{shareBusy=false;if(!page.hidden)safeRender();}
   }
-  function close(){if(!page)return;page.hidden=true;epoch++;busy=false;document.body.classList.remove('capabilities-open');document.getElementById('btn-rail-capabilities')?.setAttribute('aria-expanded','false');window.hubWorkspaces?.panelClosed('capabilities');}
+  function close(){if(!page)return;page.hidden=true;epoch++;busy=false;cpComposing=false;cpPendingRender=false;document.body.classList.remove('capabilities-open');document.getElementById('btn-rail-capabilities')?.setAttribute('aria-expanded','false');window.hubWorkspaces?.panelClosed('capabilities');}
   async function open(options = {}){
     if (options.tab === 'runtime' || options.tab === 'catalog' || options.tab === 'coverage') {
       tab = options.tab; runtime = null; sessionId = getActiveSessionId() || ''; selected = '';
@@ -168,7 +169,11 @@ function createCapabilityPanel({document,ipcRenderer,escapeHtml:esc,getActiveSes
         if(b.dataset.cpRow){noteEdit=null;selected=b.dataset.cpRow;const scroll=page.querySelector('.cp-scroll').scrollTop;render();page.querySelector('.cp-scroll').scrollTop=scroll;page.querySelector(`[data-cp-row="${CSS.escape(selected)}"]`)?.focus({preventScroll:true});}
       });
       page.addEventListener('submit',e=>{if(e.target.id==='cp-note-form'){e.preventDefault();void saveNote();}});
-      page.addEventListener('input',e=>{if(e.target.id==='cp-note-summary'&&noteEdit){noteEdit.summary=e.target.value;return;}if(e.target.id==='cp-search'){const pos=e.target.selectionStart;query=e.target.value;render();const input=page.querySelector('#cp-search');input.focus({preventScroll:true});input.setSelectionRange(pos,pos);}});
+      const applySearchInput=target=>{const pos=target.selectionStart;query=target.value;cpPendingRender=false;render();const input=page.querySelector('#cp-search');if(input){input.focus({preventScroll:true});try{input.setSelectionRange(pos,pos);}catch{}}};
+      page.addEventListener('compositionstart',e=>{if(e.target.id==='cp-search')cpComposing=true;});
+      page.addEventListener('compositionend',e=>{if(e.target.id==='cp-search'){cpComposing=false;applySearchInput(e.target);}});
+      page.addEventListener('focusout',e=>{if(e.target.id==='cp-search'&&cpComposing){cpComposing=false;if(cpPendingRender){cpPendingRender=false;render();}}});
+      page.addEventListener('input',e=>{if(e.target.id==='cp-note-summary'&&noteEdit){noteEdit.summary=e.target.value;return;}if(e.target.id==='cp-search'){if(e.isComposing||cpComposing)return;applySearchInput(e.target);}});
       page.addEventListener('change',e=>{if(e.target.id==='cp-note-origin'&&noteEdit){noteEdit.origin=e.target.value;return;}if(e.target.id==='cp-type')type=e.target.value;else if(e.target.id==='cp-scope')scope=e.target.value;else if(e.target.id==='cp-session'){sessionId=e.target.value;runtime=null;void refresh();return;}else return;selected='';render();});
     }
     page.hidden=false;document.body.classList.add('capabilities-open');document.getElementById('btn-rail-capabilities')?.setAttribute('aria-expanded','true');
@@ -177,12 +182,12 @@ function createCapabilityPanel({document,ipcRenderer,escapeHtml:esc,getActiveSes
   document.addEventListener('click',e=>{if(e.target.closest('[data-action="open-capabilities"]')){if(page&&!page.hidden)close();else void open();}else if(e.target.closest('#scene-rail button')&&page&&!page.hidden)close();});
   document.addEventListener('keydown',e=>{if(e.key==='Escape'&&page&&!page.hidden){close();document.getElementById('btn-rail-capabilities')?.focus();}});
   window.addEventListener('resize',position);
-  ipcRenderer.on('session-closed',(_event,event)=>{if(page&&!page.hidden&&event?.sessionId===sessionId){runtime=null;epoch++;busy=false;error='会话已关闭，原生加载回执已失效。';render();}});
+  ipcRenderer.on('session-closed',(_event,event)=>{if(page&&!page.hidden&&event?.sessionId===sessionId){runtime=null;epoch++;busy=false;error='会话已关闭，原生加载回执已失效。';safeRender();}});
   ipcRenderer.on('session-updated',(_event,{session}={})=>{
     if(!page||page.hidden||!runtime||session?.id!==sessionId)return;
     const state=session.nativeRuntime;
     if(state&&(state.epoch!==runtime.epoch||state.connection!=='connected')){
-      runtime=null;epoch++;busy=false;error='会话连接已变化，请刷新以读取当前回执。';render();
+      runtime=null;epoch++;busy=false;error='会话连接已变化，请刷新以读取当前回执。';safeRender();
     }
   });
   return {open,close};

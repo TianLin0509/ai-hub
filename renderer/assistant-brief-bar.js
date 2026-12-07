@@ -28,18 +28,24 @@ function mountBriefBar({ document, window, ipcRenderer, openSession = async () =
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const time = at => new Date(at).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false });
   let items = [], bar = null, expanded = false;
+  // 窗口真的在眼前（有焦点、没最小化、可见）：选中某个会话才算「看过」它的简述卡（返工 R1：选中不等于看过）。
+  const looking = () => { try { return document.visibilityState !== 'hidden' && document.hasFocus(); } catch { return false; } };
   let dismissed = [];
   try { dismissed = JSON.parse(window.localStorage.getItem(STORE_KEY) || '[]'); } catch {}
   const isDismissed = id => dismissed.includes(id);
   function dismiss(ids) {
     dismissed = dismissed.concat(ids.filter(id => !isDismissed(id))).slice(-300);
     try { window.localStorage.setItem(STORE_KEY, JSON.stringify(dismissed)); } catch {}
+    // 收起即已读（2026-12-06 消息降噪 E1 第 10 条）：回写通知的 read_at，让「看没看」有真数。
+    if (ids.length) void Promise.resolve(ipcRenderer.invoke('assistant:mark-notification-read', { ids })).catch(() => {});
     items = items.filter(x => !ids.includes(x.id)); paint();
   }
   function take(raw) {
+    // 同一张交卷卡在 30 分钟内更新（updated）：之前收起过也重新显示最新结论。
+    if (raw?.updated && raw.id && isDismissed(raw.id)) { dismissed = dismissed.filter(id => id !== raw.id); try { window.localStorage.setItem(STORE_KEY, JSON.stringify(dismissed)); } catch {} }
     const item = toItem(raw);
     if (!item || isDismissed(item.id) || Date.now() - item.at > MAX_AGE_MS) return;
-    if (item.jump === getActiveSessionId()) { dismiss([item.id]); return; }
+    if (item.jump === getActiveSessionId() && looking()) { dismiss([item.id, ...items.filter(x => x.jump === item.jump).map(x => x.id)]); return; }
     items = items.filter(x => x.jump !== item.jump && x.id !== item.id).concat(item).sort((p, q) => q.at - p.at);
     paint();
   }
@@ -65,6 +71,7 @@ function mountBriefBar({ document, window, ipcRenderer, openSession = async () =
     if (event.target.closest('[data-brief-all]')) { expanded = false; dismiss(items.map(i => i.id)); }
   }
   function syncActive() {
+    if (!looking()) return;
     const sid = getActiveSessionId();
     const hit = sid ? items.filter(x => x.jump === sid).map(x => x.id) : [];
     if (hit.length) dismiss(hit);
@@ -74,9 +81,15 @@ function mountBriefBar({ document, window, ipcRenderer, openSession = async () =
       const r = await ipcRenderer.invoke('assistant:dialog-log', { limit: 300 });
       for (const e of r?.entries || []) if (e.card === 'lead-brief') take(e);
     } catch {}
+    // 合并过的交卷卡：对话日志里是第一轮的正文，通知库里是最新正文；后取通知库，同编号替换成最新（返工 R1）。
+    try {
+      const n = await ipcRenderer.invoke('assistant:notifications', { limit: 200 });
+      for (const x of (n?.notifications || []).slice().reverse()) if (KINDS.has(x.kind) && x.jump && !x.readAt) take(x);
+    } catch {}
   }
   ipcRenderer.on('assistant:notification', (_e, notice) => take(notice));
   document.addEventListener('hub-session-surfaces-rendered', syncActive);
+  window.addEventListener?.('focus', syncActive);
   return { load, take, items: () => items.slice() };
 }
 

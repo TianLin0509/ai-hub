@@ -64,6 +64,7 @@ function createFileManagerPanel(options = {}) {
 
   const state = {
     root: '',
+    workspaceRoot: '',
     label: '',
     generation: 0,
     cache: new Map(),
@@ -122,7 +123,9 @@ function createFileManagerPanel(options = {}) {
   }
 
   function isOpenFor(root) {
-    return isOpen() && String(root || '').toLowerCase() === state.root.toLowerCase();
+    if (!isOpen()) return false;
+    const key = pathKey(root);
+    return !!key && (key === pathKey(state.root) || key === pathKey(state.workspaceRoot));
   }
 
   function syncToggleButtons() {
@@ -468,7 +471,9 @@ function createFileManagerPanel(options = {}) {
       elements.tree.appendChild(makeMessageRow(state.query ? '没有匹配的已加载文件' : '这个文件夹是空的'));
     }
     for (const [key, at] of state.flash) if (Date.now() - at >= FLASH_MS) state.flash.delete(key);
-    refreshStatusSummary();
+    // 「操作完成」「已复制」这类短提示还在显示期内就不改写：操作后目录自动刷新会立刻重画，原来提示一闪就被「N 项 · 自动刷新」盖掉，
+    // 用户点了看不到任何反馈（2026-12-03 #298）。提示到期时 setStatus 的定时器会自己换回汇总。
+    if (!state.statusTimer) refreshStatusSummary();
     if (features) features.afterRender();
   }
 
@@ -508,6 +513,8 @@ function createFileManagerPanel(options = {}) {
     state.expanded.clear();
     state.expandedGroups.clear();
     state.flash.clear();
+    // 换目录时上一个目录的短提示作废，免得新目录先显示旧的「操作完成」。
+    if (state.statusTimer) { clearTimeout(state.statusTimer); state.statusTimer = null; }
     state.sessionStartedAt = sessionStartFor(next);
     folderActivity.clear();
     sessionChanges.clear();
@@ -526,6 +533,7 @@ function createFileManagerPanel(options = {}) {
     if (!next.cwd) {
       renderTree();
       syncToggleButtons();
+      syncNavButtons();
       return { ok: false, error: 'missing workspace' };
     }
     state.expanded.add(next.cwd);
@@ -559,6 +567,8 @@ function createFileManagerPanel(options = {}) {
 
   async function open(context) {
     const next = contextFrom(context);
+    state.workspaceRoot = next.cwd;
+    if (features && features.resetHistory) features.resetHistory('');
     dispatchPanelOpening();
     elements.panel.style.display = 'flex';
     elements.panel.setAttribute('aria-hidden', 'false');
@@ -584,6 +594,7 @@ function createFileManagerPanel(options = {}) {
     const relative = path.relative(state.root, target);
     if (!relative) {
       state.selectedPath = '';
+      if (features) features.select([]);
       renderTree();
       setStatus('已在文件管理中打开', 'success');
       return { ok: true, root: state.root, target, revealed: true };
@@ -609,6 +620,7 @@ function createFileManagerPanel(options = {}) {
       }
     }
     state.selectedPath = current;
+    if (features) features.select([current]); // 行的选中样式以多选集合为准（2026-12-03 #296：定位到的目录原来不显示选中）
     renderTree();
     scrollSelectedIntoView();
     setStatus('已定位到目录', 'success');
@@ -678,8 +690,10 @@ function createFileManagerPanel(options = {}) {
       return Promise.resolve(false);
     }
     const next = contextFrom(context);
-    if (next.cwd.toLowerCase() === state.root.toLowerCase()) {
-      // 同一工作目录切换到另一个会话：只更新「本会话改动」的起点。
+    const ownerRoot = state.workspaceRoot || state.root;
+    const sameWorkspace = next.cwd && ownerRoot && pathKey(next.cwd) === pathKey(ownerRoot);
+    if (sameWorkspace) {
+      // 同一工作目录（含已双击进入其子文件夹）切换到另一个同目录会话或收到状态刷新：只更新「本会话改动」起点，不弹回根目录。
       const startedAt = sessionStartFor(next);
       if (startedAt !== state.sessionStartedAt) {
         state.sessionStartedAt = startedAt;
@@ -690,6 +704,8 @@ function createFileManagerPanel(options = {}) {
       syncToggleButtons();
       return Promise.resolve(false);
     }
+    state.workspaceRoot = next.cwd;
+    if (features && features.resetHistory) features.resetHistory('');
     return setRoot(next).then(() => true);
   }
 
@@ -822,7 +838,21 @@ function createFileManagerPanel(options = {}) {
       if (features && features.searchChanged()) return;
       renderTree();
     });
-    for (const name of ['keydown', 'keypress', 'keyup']) {
+    elements.filter.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (elements.filter.value) {
+          elements.filter.value = '';
+          state.query = '';
+          if (features && features.searchChanged()) return;
+          renderTree();
+        } else {
+          close();
+        }
+      }
+    });
+    for (const name of ['keypress', 'keyup']) {
       elements.filter.addEventListener(name, event => event.stopPropagation());
     }
     elements.tree.addEventListener('click', (event) => {

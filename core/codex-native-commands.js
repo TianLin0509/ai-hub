@@ -2,7 +2,7 @@
 
 const HELP = `命令原文会保留在卡片历史中。
 /goal [目标] · /goal edit <目标> · /goal pause|resume|clear
-/model [模型] · /plan [任务] · /plan off · /review [要求]
+/model [模型] · /effort [档位] · /plan [任务] · /plan off · /review [要求]
 /status · /context · /usage · /mcp · /skills · /hooks · /apps · /plugins
 /rename <名称> · /compact · /diff · /ps · /stop · /debug-config
 /init · /<skill名称> [任务]（包括当前后端已安装的 /loop 等 skill）

@@ -2,9 +2,10 @@
 // Shared by the sidebar and assistant: runtime truth and attention are Hub-owned.
 const {isGroupChatMemberRunning,GC_WORKING_FRESH_MS}=require('./groupchat-running-state');
 const {sessionHasCompletedUnread}=require('./session-attention-state');
-const {sessionRuntimeIssue}=require('./session-runtime-issue');
+const {sessionRuntimeIssue,runtimeIssueAckRevision}=require('./session-runtime-issue');
 const {compareLatestActivityDesc,latestActivityTime,positiveTimestamp}=require('./session-recency');
 const {RUNTIME_WAITING,RUNTIME_DORMANT,RUNTIME_UNKNOWN,getSessionRuntimeTruth,sessionRuntimeIsActive}=require('./session-runtime-truth');
+const activity=require('./session-activity');
 
 // Session objects are mutated in place throughout the renderer. Track the
 // fields a projection actually reads rather than trusting object identity or
@@ -97,8 +98,14 @@ function createSidebarClassifier() {
     // including clock rollback and a heartbeat timestamp in the future.
     const timeKey = (expiry && (Number(now) || Date.now()) > expiry ? 1 : 0)
       | (Number.isFinite(heartbeat) && now >= heartbeat && now <= heartbeat + GC_WORKING_FRESH_MS ? 2 : 0)
-      | (groupMemberIds.has(session.id) ? 4 : 0);
-    return cached(session, input => sidebarItemClassification(input, { now, sessionMap, groupMemberIds }), timeKey);
+      | (groupMemberIds.has(session.id) ? 4 : 0)
+      // 定时唤醒过了宽限期会自己消失：是否仍在有效期进缓存键。
+      | (activity.timerOf(session, now) ? 8 : 0);
+    // 后台任务过了 6 小时不再算等后台：过线条数进缓存键。
+    const staleKey = activity.staleTaskCount(session, now);
+    // 出错显示标记（看过 / 忽略 / 换号）不在会话对象上，修订号进缓存键。
+    const token = timeKey + 16 * staleKey + 16 * 64 * runtimeIssueAckRevision(now);
+    return cached(session, input => sidebarItemClassification(input, { now, sessionMap, groupMemberIds }), token);
   };
 }
 function getMeetingUnreadMemberIds(meeting, sessions = new Map()) {
@@ -159,8 +166,18 @@ function sidebarItemClassification(s, {now=Date.now(),sessionMap=new Map(),group
   const error=meeting?meeting.failed:!!sessionRuntimeIssue(s,truth);
   const working=s._resumePending||(meeting?meeting.running:(s.meetingId||groupMemberIds.has(s.id))?isSidebarMemberWorking(s,now):sessionRuntimeIsActive(s,{now}));
   const unread=sidebarItemHasUnread(s,sessionMap);
-  const state=error?'error':meeting&&working?'run':waiting?'wait':working?'run':unread?'unread':dormant?'dorm':truth?.state === RUNTIME_UNKNOWN?'unknown':'idle';
-  return {state,dormant,waiting,error,working,unread};
+  // 方案 A（2026-12-01）：自己不在干活、但会自己接着干的三种情形单列——等后台 / 等额度 / 定时。
+  // 等后台仍归「在跑」那一组（working），只是换标识；等额度、定时不算 working，但排在未读前面，
+  // 未读照样由整行高亮（need-unread）和计数里的「待读」表示。
+  // 等额度恢复压过它由来的那次「运行异常」：那一轮确实失败了，但用户要知道的是已排好、几点自动继续。
+  const quota=!meeting&&!waiting&&!working?activity.quotaOf(s):null;
+  // 待核对压过等后台和定时：要核对的会话先让用户看到「?」。
+  const unknown=truth?.state===RUNTIME_UNKNOWN;
+  const bg=!meeting&&!error&&!waiting&&!quota&&!unknown&&!s._resumePending?activity.backgroundOf(s,truth,now):null;
+  const timer=!meeting&&!error&&!waiting&&!working&&!bg&&!quota&&!dormant&&!unknown?activity.timerOf(s,now):null;
+  const busy=working||!!bg;
+  const state=quota?'quota':error?'error':meeting&&busy?'run':waiting?'wait':bg?'bg':working?'run':timer?'timer':unread?'unread':dormant?'dorm':truth?.state === RUNTIME_UNKNOWN?'unknown':'idle';
+  return {state,dormant,waiting,error:error&&!quota,working:busy,unread,activity:bg||quota||timer||null};
 }
 
 // `classify` lets one render reuse a classification it already computed for the
@@ -217,7 +234,7 @@ function buildSidebarView(parts, { now = Date.now(), days = 1, pinnedOnly = fals
     if ((pinnedOnly && !item.pinned) || (excludePinned && item.pinned)) continue;
     const state = parts.states.get(item.id);
     if (state === 'error') failed.push(item);
-    else if (state === 'run' || state === 'wait') active.push(item);
+    else if (state === 'run' || state === 'bg' || state === 'wait') active.push(item);
     else if (item.pinned || hasUnread(item, sessionMap) || now - latestActivityTime(item, now) < (days === 3 ? 3 : 1) * 86400000) today.push(item);
     else archive.push(item);
   }

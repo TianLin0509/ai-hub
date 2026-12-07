@@ -3,8 +3,9 @@
 // - 不改卡片本身：卡片仍是容器的直接子节点，只在组首卡里插一条组摘要、给组员加隐藏标记，
 //   这样按编号查卡、原位更新、问题目录、跟随滚动都不受影响。每次重算前先清掉旧标记，可重复执行。
 // - 组的展开状态按「会话 + 组首卡编号」记在内存里，整张重画后照旧；重算前后按视口里第一张可见卡片校正滚动，位置不跳。
-const LABELS = { peer: '会话消息', watch: '回复提醒', hub: 'Hub 通知', front: '前台派工', notice: '团队消息', kickoff: '组队开工', system: '程序注入' };
+const LABELS = { peer: '会话消息', watch: '回复提醒', hub: 'Hub 通知', front: '前台派工', notice: '团队消息', kickoff: '组队开工', system: '程序注入', 'hub-hint': 'Hub 提示', command: '命令' };
 const expanded = new Map();
+const noupdateRuns = require('./noupdate-runs');
 function disclosureChoice(details) { try { return require('./message-disclosure-state').choice(details); } catch { return undefined; } }
 const HEAD = 'notice-group-head', MEMBER = 'notice-group-member', BAR = 'notice-group-bar';
 
@@ -16,7 +17,8 @@ function conciseHiddenSelector(doc) {
 }
 // 卡片在分组里的角色：'fold'（可合并的折叠卡）、'skip'（不打断）、'break'（正常对话，断开）。
 function roleOf(card, hiddenSel) {
-  if (card.classList.contains('no-update')) return 'skip';
+  // 折成一行的「无新进展 · N 步」卡（W-H）同样不算对话，不打断团队通知的分组。
+  if (card.classList.contains('no-update') || card.classList.contains('no-update-compact')) return 'skip';
   if (card.dataset.noticeKind) { try { if (hiddenSel && card.matches(hiddenSel)) return 'skip'; } catch {} return 'fold'; }
   return 'break';
 }
@@ -30,19 +32,21 @@ function summarize(cards) {
   const label = kinds.size === 1 ? (LABELS[kind] || '程序消息') : '会话间消息';
   const counts = new Map();
   for (const card of cards) { const from = card.dataset.noticeFrom || ''; if (from) counts.set(from, (counts.get(from) || 0) + 1); }
-  // 名字截短时保留书名号：「很长的会话标题…」×2。
-  const short = from => { const m = from.match(/^「([\s\S]*)」$/); return m ? '「' + clip(m[1], 10) + '」' : clip(from, 12); };
+  const short = from => { const m = from.match(/^「([\s\S]*)」$/); return m ? '「' + clip(m[1], 24) + '」' : clip(from, 24); };
   const senders = [...counts].map(([from, n]) => short(from) + (n > 1 ? '×' + n : '')).join('、');
   const prefix = new RegExp('^' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*·\\s*');
   // 混合组里保留最新一条自带的「回复提醒 · 」这类前缀，读得出它是哪种。
   const lastLine = String(cards[cards.length - 1].dataset.noticeLine || '');
   const last = kinds.size === 1 ? lastLine.replace(prefix, '') : lastLine;
-  const showSenders = !!senders && [...counts.keys()].some(from => from !== 'Hub');
+  const people = [...counts.keys()].filter(from => from !== 'Hub');
+  const showSenders = people.length > 0;
   const lastFrom = cards[cards.length - 1].dataset.noticeFrom || '';
-  const who = !showSenders ? '' : counts.size === 1 ? `（${short([...counts.keys()][0])}）` : `（${counts.size} 方）`;
   const lastWho = showSenders && counts.size > 1 && lastFrom && lastFrom !== 'Hub' ? ' ' + short(lastFrom) : '';
+  // 「发件人（等 N 个会话） · N 条 · 最新：一句话」；只有 Hub 时写「Hub 通知 · N 条 · 最新：…」。
+  const first = showSenders ? short(people[0]) : '';
+  const head = showSenders ? first + (counts.size > 1 ? `${/」$/.test(first) ? '' : ' '}等 ${counts.size} 个会话` : '') : label;
   return { count: cards.length, label, senders: showSenders ? senders : '',
-    text: `${cards.length} 条${/^[A-Za-z]/.test(label) ? ' ' : ''}${label}${who}` + (last ? ` · 最新${lastWho}：` + clip(last, 120) : '') };
+    text: `${head} · ${cards.length} 条` + (last ? ` · 最新${lastWho}：` + clip(last, 120) : '') };
 }
 
 function clear(container) {
@@ -97,7 +101,8 @@ function apply(container, { doc = container.ownerDocument, win = doc?.defaultVie
   container.__noticeGroupSig = sig;
   const willHide = new Set();
   for (const run of planned) if (expanded.get(groupKey(run.folds[0])) !== true) for (const card of run.folds.slice(1).concat(run.skips || [])) willHide.add(card);
-  const anchor = firstVisibleAnchor(container, willHide);
+  // 贴底跟随最新输出时不量锚点（2026-12-03 负责人 #252）：跟随控制器下一帧会把位置钉回底部，这里量了只是多逼一次排版。
+  const anchor = container._cardFollowController?.isFollowing?.() === true ? null : firstVisibleAnchor(container, willHide);
   clear(container);
   const runs = collectRuns(container, hiddenSel);
   for (const run of runs) {
@@ -150,7 +155,11 @@ function createNoticeGrouper({ doc, win = doc?.defaultView || globalThis, escape
   function flush() {
     queued = false;
     const list = [...pending]; pending.clear();
-    for (const c of list) if (c.isConnected !== false) { try { apply(c, { doc, win, escapeHtml }); } catch (error) { console.warn('[notice-groups] apply failed:', error && error.message); } }
+    for (const c of list) if (c.isConnected !== false) {
+      try { apply(c, { doc, win, escapeHtml }); } catch (error) { console.warn('[notice-groups] apply failed:', error && error.message); }
+      // 连续的「无新进展」并成一行；要在团队消息分组之后算（收在组里的卡不打断它）。
+      try { noupdateRuns.apply(c, { doc, escapeHtml }); } catch (error) { console.warn('[noupdate-runs] apply failed:', error && error.message); }
+    }
   }
   // 微任务里批量重算：同一轮里挂上的几十张卡只算一次，且在浏览器绘制前完成，不闪。
   function schedule(container) {
@@ -158,6 +167,7 @@ function createNoticeGrouper({ doc, win = doc?.defaultView || globalThis, escape
     pending.add(container);
     if (!queued) { queued = true; (win.queueMicrotask || (fn => Promise.resolve().then(fn)))(flush); }
   }
+  noupdateRuns.bind(doc, { doc, escapeHtml });
   if (doc && !doc.__noticeGroupsBound) {
     doc.__noticeGroupsBound = true;
     const onActivate = event => {
@@ -166,14 +176,20 @@ function createNoticeGrouper({ doc, win = doc?.defaultView || globalThis, escape
       if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
       // 不拦截冒泡：跟随滚动控制器要靠这次点击暂停「自动跟到底部」。
       event.preventDefault();
+      // 切换会重建摘要条，先记下容器（Codex 审查 P2：从脱离页面的旧摘要条找不到容器）。
+      const container = bar.closest('.' + HEAD)?.parentElement;
       toggle(bar, { doc, win, escapeHtml });
+      // 团队消息组展开/收起后，夹在里面的「无新进展」可见性变了，重算合并行。
+      try { noupdateRuns.apply(container, { doc, escapeHtml }); } catch {}
     };
     doc.addEventListener('click', onActivate, true);
     doc.addEventListener('keydown', onActivate, true);
     // 「简洁」开关切换后，哪些卡片可见变了，重算一遍分组。
     doc.addEventListener('hub:concise-changed', () => { for (const c of doc.querySelectorAll('.msg-overlay')) schedule(c); });
   }
-  return { schedule, apply: container => apply(container, { doc, win, escapeHtml }) };
+  // 同步入口（整列加载、增量撤卡/重排后 renderer 直接调）也要把无新进展合并算完，
+  // 否则撤掉组首会留下永久隐藏的组员、整列加载后滚动按未合并的高度恢复（agy 审查 P1）。
+  return { schedule, apply: container => { const n = apply(container, { doc, win, escapeHtml }); try { noupdateRuns.apply(container, { doc, escapeHtml }); } catch (error) { console.warn('[noupdate-runs] apply failed:', error && error.message); } return n; } };
 }
 
 module.exports = { createNoticeGrouper, apply, summarize, LABELS, _expanded: expanded };

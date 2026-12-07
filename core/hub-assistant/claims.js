@@ -40,7 +40,20 @@ class Claims {
     writeFileAtomic(fs, this.file, JSON.stringify({ version: 1, leads: this.rows }, null, 2));
   }
   teams() { try { return this.getTeams() || []; } catch { return []; } }
+  // 批量问归属（2026-12-02 卡顿排查）：概览、巡查要对上百个会话逐个问，原来每问一次就把 178 个组队全量复制一遍，
+  // 打开一次概览占主进程 3–5 秒。batch 内先建一次「会话 → 所在队」索引，fn 同步跑完即丢；单个查询仍每次现查。
+  batch(fn) {
+    if (this._memberIndex) return fn();
+    const index = new Map();
+    for (const team of this.teams()) {
+      if (!team || !team.leadSid) continue;
+      for (const m of team.members || []) if (m && m.sid && m.sid !== team.leadSid && !index.has(m.sid)) index.set(m.sid, { team, member: m });
+    }
+    this._memberIndex = index;
+    try { return fn(); } finally { this._memberIndex = null; }
+  }
   memberOf(sessionId) {
+    if (this._memberIndex) return this._memberIndex.get(sessionId) || null;
     for (const team of this.teams()) {
       const m = (team.members || []).find(x => x.sid === sessionId);
       if (m && team.leadSid && team.leadSid !== sessionId) return { team, member: m };

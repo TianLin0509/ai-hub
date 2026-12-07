@@ -3,7 +3,7 @@
 // 开工消息只给当前宿主可用的入口；具体派活权限以该宿主的 skill 为准。
 function delegationGuidance(kind) {
   if (kind === 'codeagent') return '本团队只使用 CodeAgent；需要额外人手向负责人说明。';
-  if (kind === 'codex') return 'Codex 成员使用宿主已授权的原生子 Agent。需要独立成员向负责人说明。';
+  if (kind === 'codex') return 'Codex 成员使用宿主已授权的原生子 Agent；不用后台命令行另起 Agent 派活。需要别的模型或独立成员向负责人说明。';
   return '短作业先读当前宿主实际可见的派活 skill，按其能力与授权选择通道；需要独立成员向负责人说明。';
 }
 
@@ -15,6 +15,8 @@ const RECEIPT_FORMAT = [
   '3. 证据位置（命令与输出摘要、文件:行号、截图路径）；',
   '4. 未完成项与风险。',
   '尽量控制在 300 字内，原始材料留在磁盘、消息里只给路径。',
+  // 2026-11-29：负责人验收后用 hub session close 收尾，成员没有关闭权。
+  '交卷、负责人验收后，负责人会关闭你的会话回收资源（历史保留，返工时叫回原会话）；你不能关闭任何会话。',
 ];
 
 // Claude 系（含 CodeAgent）由 Hub 的同步 hook 硬拦（main/team/member-guard.js）；其余后端暂时只靠这段约定。

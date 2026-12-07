@@ -7,13 +7,20 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const googleLoginLib = require('./web-google-login');
+const webDockLib = require('./web-dock');
+const distribution = require('../core/distribution');
 
+// 这类网站不再内嵌，改用系统默认浏览器（Chrome、Edge 等）以普通方式打开、停靠在 Hub 主区（main/web-dock.js）：
+// 谷歌登录回到浏览器原生，代价是读不到网页内容——没有「回答中 / 未读」，休眠后唤醒回到网站首页，网页圆桌暂不支持。
+// 环境变量 HUB_WEB_DOCK_SITES=all|none|chatgpt,gemini,… 可改哪些网站停靠，已有的网页也跟着改；
+// 只有网页圆桌、命令行代问开的网页固定内嵌（它们要读网页内容，记录里写明 engine: 'embed'）。
+// 发给别人的版本（公司版、队员版、纯净版、满血版）先不停靠，等本机用好了再开。
 // honest：不冒充 Chrome，如实报 Electron。Google 发现「自称 Chrome、内核特征却对不上」会拒绝登录（「此浏览器或应用可能不安全」），
 // （登录存储里没有任何谷歌登录凭证）。所以谷歌登录这一步改交给真 Chrome（main/web-google-login.js），内嵌页只接回结果。
 // google：谷歌自家网站，没有授权回调可交，改为把真 Chrome 里的谷歌登录同步进来。豆包等国内站仍需伪装（10-25「环境较差」），保持不变。
 const SITES = Object.freeze({
-  chatgpt: { name: 'ChatGPT', url: 'https://chatgpt.com/', logo: 'codex', account: 'Codex 账号', honest: true },
-  gemini: { name: 'Gemini', url: 'https://gemini.google.com/app', logo: 'gemini', account: 'Antigravity 账号', honest: true, google: true },
+  chatgpt: { name: 'ChatGPT', url: 'https://chatgpt.com/', logo: 'codex', account: 'Codex 账号', honest: true, dock: true },
+  gemini: { name: 'Gemini', url: 'https://gemini.google.com/app', logo: 'gemini', account: 'Antigravity 账号', honest: true, google: true, dock: true },
   deepseek: { name: 'DeepSeek', url: 'https://chat.deepseek.com/', logo: 'deepseek' },
   kimi: { name: 'Kimi', url: 'https://www.kimi.com/', logo: 'kimi' },
   qwen: { name: '千问', url: 'https://www.qianwen.com/', logo: 'qwen' },
@@ -25,6 +32,14 @@ const SITES = Object.freeze({
 // MiniMax 国内版页面还会从 minimax.cn、hailuoai.* 取资源（2026-10-25 实测）。
 const EXTRA_DIRECT = Object.freeze(['chatglm.cn', 'zhipuai.cn', 'bigmodel.cn', 'minimaxi.com', 'minimax.chat', 'minimax.cn', 'hailuoai.com', 'hailuoai.video']);
 const IDENTITIES = Object.freeze({ main: '主', alt: '副' });
+function dockSites(env = process.env, sharedBuild = distribution.sharedBuild) {
+  if (sharedBuild) return new Set();
+  const v = String(env.HUB_WEB_DOCK_SITES || '').trim().toLowerCase();
+  if (!v) return new Set(Object.keys(SITES).filter(k => SITES[k].dock));
+  if (v === 'all') return new Set(Object.keys(SITES));
+  if (['none', 'off', '0'].includes(v)) return new Set();
+  return new Set(v.split(/[\s,;]+/).filter(k => SITES[k]));
+}
 // 与普通会话一致（main/session-auto-suspend.js 的 AUTO_SUSPEND_IDLE_MS）。
 const IDLE_MS = 5 * 60 * 60 * 1000;
 const POLL_MS = 2000;
@@ -54,6 +69,8 @@ function isLoginPage(url) {
 // 登录页、人机验证页的标题（11-06 生产记录：Gemini 停在谷歌登录页时，侧栏一直显示「登录 - Google 账号」；ChatGPT 遇到验证时显示「请稍候…」）。
 // 只认这两种固定格式，「如何注册 Google 账号」这类真对话标题照常显示。
 const NOT_TITLE = /^[^-–—|]{1,16}\s[-–—]\s*Google\s*(账号|帐号|帳戶|帐户|Accounts?|アカウント)$|^(请稍候|請稍候|Just a moment)\s*(…|\.\.\.)?$/i;
+// 真浏览器的应用窗口在网页标题出来之前显示的临时名（如「chatgpt.com_/」「127.0.0.1_/chat」，11-27 试验台截图），以及裸网址，都不是对话标题。
+const PLACEHOLDER_TITLE = /^[\w.-]+(:\d+)?_\/\S*$|^(https?:\/\/)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?(\/\S*)?$/i;
 
 function cleanTitle(raw, site) {
   let t = String(raw || '').replace(/\s+/g, ' ').trim();
@@ -64,7 +81,7 @@ function cleanTitle(raw, site) {
   }
   if (!t || names.some(n => n.toLowerCase() === t.toLowerCase()) || /^(new chat|新对话|新聊天|新建对话)$/i.test(t)) return '';
   // 各家首页的宣传语不是对话标题（2026-10-25 真实页面：千问「阿里 AI 助手」、豆包「字节跳动旗下 AI 智能助手」等）。
-  if (SLOGAN.test(t) || NOT_TITLE.test(t)) return '';
+  if (SLOGAN.test(t) || NOT_TITLE.test(t) || PLACEHOLDER_TITLE.test(t)) return '';
   return t.slice(0, 80);
 }
 
@@ -100,8 +117,25 @@ function handoffPage(siteName, text) {
 <p style="margin:0">${esc(text)}</p></div></body>`);
 }
 
-function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow, session, shell, Menu, clipboard, app, getProxy = () => '', onChanged = () => {}, now = Date.now, logger = console, googleLogin = null, getPageTimeZone = () => '' }) {
+function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow, session, shell, Menu, clipboard, app, getProxy = () => '', onChanged = () => {}, now = Date.now, logger = console, googleLogin = null, getPageTimeZone = () => '', env = process.env, createDock = webDockLib.createWebDock }) {
   const login = googleLogin || googleLoginLib.createGoogleLogin({ dataDir, getProxy, chromeExecutable: env => require('../core/hub-chrome').chromeExecutable(env), logger });
+  const docked = dockSites(env);
+  // 由网站决定：停靠的网站一律用真浏览器（含停靠上线前存下的老记录，它们的内嵌页本来就登录不上谷歌）；
+  // 网页圆桌、命令行代问开的网页记录里写明 'embed'，始终内嵌。
+  const engineOf = item => (item.engine !== 'embed' && docked.has(item.site) ? 'dock' : 'embed');
+  // 停靠的浏览器窗口由窗口助手摆放（main/web-dock.js），第一次打开停靠网页时才启动。
+  let dock = null;
+  function dockApi() {
+    if (!dock) dock = createDock({ dataDir, getWindow, logger, env, now, getLaunchArgs: dockLaunchArgs, onClosed: dockClosed, onTitle: dockTitle });
+    return dock;
+  }
+  // 与内嵌页同一套分流：国外站走 Hub 代理，国内 AI 站直连；没配代理就跟随系统。
+  function dockLaunchArgs() {
+    let plan = null;
+    try { plan = getProxy(); } catch (e) { logger.warn('[web-sessions] Hub 代理无效，浏览器改跟随系统网络：', e.message); }
+    if (!plan?.proxy) return [];
+    return ['--proxy-server=' + plan.proxy, '--proxy-bypass-list=' + [plan.bypass, ...EXTRA_DIRECT.flatMap(d => [d, '*.' + d])].filter(Boolean).join(';')];
+  }
   const file = path.join(dataDir, 'web-sessions.json');
   let items = [];
   try {
@@ -112,7 +146,11 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
     // 停在登录页的旧记录：下次直接打开网站首页（登录页地址里常带一次性参数）。
     for (const i of items) if (!/^https?:\/\//i.test(String(i.url || '')) || isLoginPage(i.url)) i.url = siteUrl(i.site);
   } catch (e) { if (e.code !== 'ENOENT') logger.warn('[web-sessions] 记录无法读取，按空列表启动：', e.message); }
-  const live = new Map(); // id → { view, phase, error, generating, stopStreak, runStreak }
+  // id → 内嵌页 { view, phase, error, generating, stopStreak, runStreak }；
+  //      停靠页 { dock: true, dockState: launching|docked|closed|failed, phase, error, popped, browserName, closedReason, shownAt }
+  const live = new Map();
+  // 有停靠的网站时，启动 4 秒后在后台把窗口助手编好（已编过就只是查一下文件）。
+  if (docked.size && typeof createDock === 'function') { const t = setTimeout(() => { if (!disposed) void dockApi().prepare?.(); }, 4000); t.unref?.(); }
   // 登录存储同时只能由一个 Hub 进程打开（2026-10-25 实测：第二个进程读不到、也存不下 Cookie，表现为每开一个 Hub 都要重新登录）。
   // 第一个真正打开网页的 Hub 成为持有者，写下自己的 PID；其他 Hub 窗口只列出网页会话，打开时提示到持有者窗口操作。
   const ownerFile = path.join(dataDir, 'web-sessions-owner.json');
@@ -162,15 +200,20 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
   }
   const find = id => items.find(i => i.id === id);
   function publicItem(item) {
-    const l = live.get(item.id), site = SITES[item.site];
-    const status = !l ? 'dormant' : l.phase === 'error' ? 'error' : l.generating ? 'running' : l.phase === 'loading' ? 'loading' : 'ready';
+    const l = live.get(item.id), site = SITES[item.site], engine = engineOf(item);
+    const status = !l ? 'dormant'
+      : l.dock ? ({ failed: 'error', launching: 'loading', closed: 'dormant' }[l.dockState] || 'ready')
+        : l.phase === 'error' ? 'error' : l.generating ? 'running' : l.phase === 'loading' ? 'loading' : 'ready';
     return { ...item, siteName: site.name, logo: site.logo, identityLabel: IDENTITIES[item.identity],
       displayTitle: item.customTitle || item.title || site.name, status, error: l?.error || '',
-      notice: l?.notice || '', noticeBad: !!l?.noticeBad, googleLogin: !!l?.handoff };
+      notice: l?.notice || '', noticeBad: !!l?.noticeBad, googleLogin: !!l?.handoff,
+      engine, engineName: engine === 'dock' ? (l?.browserName || item.browserName || '') : '内嵌页',
+      dockState: engine === 'dock' ? (l?.dockState || 'dormant') : '', popped: !!l?.popped, closedReason: l?.closedReason || '' };
   }
   function state(extra = {}) {
     const other = owned ? null : currentOwner();
-    return { ok: true, owner: { self: owned, otherPid: other?.pid || null }, items: items.map(publicItem), shownId, sites: Object.entries(SITES).map(([key, s]) => ({ key, ...s })), identities: IDENTITIES, ...extra };
+    return { ok: true, owner: { self: owned, otherPid: other?.pid || null }, items: items.map(publicItem), shownId,
+      sites: Object.entries(SITES).map(([key, s]) => ({ key, ...s, engine: docked.has(key) ? 'dock' : 'embed' })), identities: IDENTITIES, ...extra };
   }
   function emit(extra) {
     if (extra) { onChanged(state(extra)); return; }
@@ -210,6 +253,7 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
   }
 
   function wake(item) {
+    if (engineOf(item) === 'dock') return wakeDock(item);
     let l = live.get(item.id);
     if (l && !l.view.webContents.isDestroyed()) return l;
     assertOwner();
@@ -356,25 +400,91 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
     }
   }
 
+  // ── 真浏览器停靠 ──
+  const hubFocused = () => { const win = getWindow(); return !!win && !win.isDestroyed() && win.isFocused(); };
+  // 把键盘交给停靠网页的保险：随摆放一起激活后，0.35 秒时 Hub 若仍在前台（系统拦下了跨进程切前台，或被抢回），再激活一次。
+  function refocusDock(id) {
+    const t = setTimeout(() => {
+      const l = live.get(id);
+      if (shownId === id && visible && l?.dock && l.dockState === 'docked' && !l.popped && hubFocused()) dockApi().activate(id);
+    }, 350);
+    t.unref?.();
+  }
+  const zoomOf = () => { const win = getWindow(); try { return win && !win.isDestroyed() ? win.webContents.getZoomFactor() : 1; } catch { return 1; } };
+  function wakeDock(item) {
+    const l0 = live.get(item.id);
+    if (l0?.dock && (l0.dockState === 'launching' || l0.dockState === 'docked')) return l0;
+    assertOwner();
+    const l = l0?.dock ? l0 : { dock: true, dockState: 'closed', phase: 'ready', error: '', generating: false, popped: false, browserName: item.browserName || '', closedReason: '', shownAt: 0, opening: 0 };
+    live.set(item.id, l);
+    launchDock(item, l);
+    return l;
+  }
+  // 打开停靠网页。浏览器里的地址 Hub 读不到，所以总是打开网站首页；登录在浏览器资料里，不用重登。
+  // 已经停靠着窗口时（回到首页、重新打开）旧窗口先留着，新窗口停靠好再关旧的（main/web-dock.js），中间不空白。
+  function launchDock(item, l) {
+    if (l.dockState !== 'docked') Object.assign(l, { dockState: 'launching', phase: 'loading', error: '', popped: false, closedReason: '' });
+    l.opening = (l.opening || 0) + 1;
+    emit();
+    dockApi().open(item.id, { identity: item.identity, url: siteUrl(item.site, env), browserKey: item.browser || '', browserExe: item.browserExe || '', css: lastBounds, zoom: zoomOf() }).then(r => {
+      l.opening--;
+      if (live.get(item.id) !== l) { if (!live.has(item.id)) dockApi().close(item.id); return; }
+      Object.assign(l, { dockState: 'docked', phase: 'ready', error: '', popped: false, closedReason: '', browserName: r.browserName });
+      if (item.browser !== r.browserKey || item.browserExe !== r.browserExe || item.browserName !== r.browserName) { Object.assign(item, { browser: r.browserKey, browserExe: r.browserExe, browserName: r.browserName }); persist(); }
+      if (r.title) dockTitle(item.id, r.title);
+      // 把键盘交给网页：只在用户还在 Hub 里（Hub 在前台，或刚启动的浏览器窗口自己到了前台）时；
+      // 浏览器开得慢、用户已经切到别的软件打字时不抢（11-28 合入前审查；窗口助手那边也只在前台是 Hub 或这个浏览器时才激活）。
+      if (shownId === item.id && visible) { const take = hubFocused() || !!r.foreground; applyBounds({ activate: take }); if (take) refocusDock(item.id); }
+      emit();
+    }, e => {
+      l.opening--;
+      if (live.get(item.id) !== l || l.opening > 0) return;
+      logger.warn('[web-sessions] 浏览器没能打开网页：', item.id, e.message);
+      if (l.dockState === 'docked') { setNotice(l, '没能打开新的浏览器窗口：' + e.message, true); return; }
+      Object.assign(l, { dockState: 'failed', phase: 'error', error: '没能用浏览器打开网页：' + e.message });
+      emit();
+    });
+  }
+  // 浏览器窗口没了：用户在浏览器里关掉（Ctrl+W 等）、浏览器退出或崩溃、停靠助手退出。登录还在，点「重新打开」即可。
+  function dockClosed(id, { reason = 'window' } = {}) {
+    const l = live.get(id);
+    if (!l?.dock || l.dockState !== 'docked') return;
+    Object.assign(l, { dockState: 'closed', phase: 'ready', popped: false, closedReason: reason });
+    logger.log?.(`[web-sessions] ${id} 的浏览器窗口没了（${reason}）`);
+    emit();
+  }
+  function dockTitle(id, raw) {
+    const item = find(id);
+    if (!item) return;
+    const t = cleanTitle(raw, SITES[item.site]);
+    if (t && t !== item.title) { item.title = t; persist(); emit(); }
+  }
+
   // 醒着的网页一直挂在窗口上，切换时只改显隐：反复摘下再挂上会让网页重新合成，切换时会闪一下黑屏。
-  function attach(id) {
+  // 停靠的浏览器窗口同理只藏起、不关；显示时由 main/web-dock.js 带 1 像素尺寸微调，免得卡在后台不出画面。
+  function attach(id, opts = {}) {
     const win = getWindow();
     if (!win || win.isDestroyed()) return;
-    if (attachedTo && attachedTo !== win && !attachedTo.isDestroyed()) for (const l of live.values()) attachedTo.contentView.removeChildView(l.view);
+    if (attachedTo && attachedTo !== win && !attachedTo.isDestroyed()) for (const l of live.values()) if (!l.dock) attachedTo.contentView.removeChildView(l.view);
     attachedTo = win;
     for (const [otherId, l] of live) {
+      if (l.dock) { if (otherId !== id || !visible) dockApi().hide(otherId); continue; }
       if (!win.contentView.children.includes(l.view)) win.contentView.addChildView(l.view);
       l.view.setVisible(otherId === id && visible);
     }
-    applyBounds();
+    applyBounds(opts);
   }
   function detachAll() {
-    for (const l of live.values()) l.view.setVisible(false);
+    for (const [id, l] of live) { if (l.dock) dockApi().hide(id); else l.view.setVisible(false); }
   }
-  function applyBounds() {
+  function applyBounds({ activate = false, nudge = false } = {}) {
     const l = shownId && live.get(shownId);
     const win = getWindow();
     if (!l || !lastBounds || !win || win.isDestroyed()) return;
+    if (l.dock) {
+      if (visible && l.dockState === 'docked' && !l.popped) dockApi().place(shownId, lastBounds, { show: true, activate, nudge, zoom: win.webContents.getZoomFactor() });
+      return;
+    }
     const [width, height] = win.getContentSize();
     const zoom = win.webContents.getZoomFactor();
     const v = lastBounds;
@@ -383,12 +493,14 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
   }
   const validRect = r => r && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(r[k])) && r.width >= 1 && r.height >= 1;
 
-  function create({ site, identity = 'main' } = {}) {
+  // engine：不给就跟着网站走（见 engineOf）；网页圆桌、命令行代问要读网页内容，固定传 'embed'，记录里写明。
+  function create({ site, identity = 'main', engine = '' } = {}) {
     if (!SITES[site]) throw new Error('不支持这个网站');
     assertOwner();
     if (!IDENTITIES[identity]) throw new Error('未知的身份');
     const t = now();
-    const item = { id: 'web-' + crypto.randomUUID().slice(0, 12), site, identity, title: '', customTitle: '', url: siteUrl(site), createdAt: t, lastActiveAt: t, lastCompletedAt: 0, unread: false };
+    const item = { id: 'web-' + crypto.randomUUID().slice(0, 12), site, identity, title: '', customTitle: '', url: siteUrl(site, env), createdAt: t, lastActiveAt: t, lastCompletedAt: 0, unread: false,
+      ...(engine === 'embed' ? { engine: 'embed' } : {}) };
     items.unshift(item);
     persist();
     emit();
@@ -399,12 +511,20 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
     if (!item) throw new Error('这个网页会话已不存在');
     if (bounds !== undefined && !validRect(bounds)) throw new Error('网页区域尚未准备好，请重新打开');
     if (bounds) lastBounds = bounds;
-    wake(item);
+    const l = wake(item);
     shownId = id; visible = true;
     item.lastActiveAt = now();
     if (item.unread) { item.unread = false; persist(); }
-    attach(id);
-    live.get(id).view.webContents.focus();
+    if (l.dock) {
+      // 用户刚点开：网页一出来就把键盘交给它；已弹出成独立窗口的，把那个窗口切到前面。
+      l.shownAt = now();
+      attach(id, { activate: true });
+      if (l.dockState === 'docked' && !l.popped) refocusDock(id);
+      if (l.popped) dockApi().activate(id);
+    } else {
+      attach(id);
+      l.view.webContents.focus();
+    }
     ensureTimer();
     emit();
     return state();
@@ -419,6 +539,16 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
   function suspend(id, reason = 'manual') {
     const l = live.get(id);
     if (!l) return state();
+    if (l.dock) {
+      // 关掉浏览器窗口；登录留在浏览器资料里，唤醒时打开网站首页。
+      clearTimeout(l.noticeTimer);
+      dockApi().close(id);
+      live.delete(id);
+      if (shownId === id) shownId = null;
+      logger.log?.(`[web-sessions] ${reason === 'idle' ? '自动' : '手动'}休眠 ${id}（关掉浏览器窗口）`);
+      emit();
+      return state();
+    }
     if (l.handoff) { const item = find(id); if (item) login.cancel(item.identity, '这个网页已休眠或关闭'); }
     clearTimeout(l.noticeTimer);
     if (attachedTo && !attachedTo.isDestroyed()) attachedTo.contentView.removeChildView(l.view);
@@ -448,6 +578,7 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
   function navigate(id, action) {
     const item = find(id), l = live.get(id);
     if (!item) throw new Error('这个网页会话已不存在');
+    if (engineOf(item) === 'dock') return navigateDock(item, l, action);
     if (action === 'external') { void shell.openExternal(item.url || siteUrl(item.site)); return state(); }
     if (!l) return state();
     const wc = l.view.webContents;
@@ -458,11 +589,33 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
     emit();
     return state();
   }
+  // 停靠网页的按钮：后退、前进、刷新交给浏览器自己做（系统的浏览器命令消息，不碰网页内容）；
+  // 回到首页 = 在同一份浏览器资料里开一个首页新窗口替换旧窗口；弹出 / 收回 = 独立窗口与停靠之间切换，页面和登录都不变。
+  async function navigateDock(item, l, action) {
+    const id = item.id, alive = !!l?.dock && l.dockState === 'docked';
+    if (action === 'external') { void shell.openExternal(siteUrl(item.site, env)); return state(); }
+    if (action === 'home' || action === 'reopen' || (action === 'reload' && !alive)) {
+      const cur = l?.dock ? l : wakeDock(item);
+      if (cur === l && l.dockState !== 'launching') { assertOwner(); launchDock(item, l); }
+      cur.shownAt = now();
+      return state();
+    }
+    if (!alive) return state();
+    if (action === 'back' || action === 'forward' || action === 'reload') dockApi().appCommand(id, action === 'reload' ? 'refresh' : action);
+    else if (action === 'popout') { if (!l.popped && await dockApi().popOut(id)) l.popped = true; }
+    else if (action === 'popin') {
+      if (l.popped && await dockApi().popIn(id, null, zoomOf())) { l.popped = false; if (shownId === id) applyBounds({ activate: true }); }
+    } else if (action === 'focus') dockApi().activate(id);
+    else if (action === 'realign') applyBounds({ activate: true, nudge: true });
+    emit();
+    return state();
+  }
   // 网页圆桌用：在后台唤醒网页（不切到前台），挂在窗口上但隐藏，等网页加载完再交给自动提问脚本。
   // fresh=先回到网站首页开新对话；url=回到指定的对话（命令行 AI 接着同一对话追问）。网页已经在显示时位置不动。
   async function pageFor(id, { fresh = false, url = '' } = {}) {
     const item = find(id);
     if (!item) throw new Error('这个网页会话已不存在');
+    if (engineOf(item) === 'dock') throw new Error(`这个 ${SITES[item.site].name} 网页在真浏览器里打开，Hub 读不到它的内容，网页圆桌和命令行代问暂时用不了它（第 2 期支持）。`);
     const l = wake(item);
     mount(id, l);
     ensureTimer();
@@ -511,6 +664,12 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
     for (const [id, l] of [...live]) {
       const item = find(id);
       if (!item) { suspend(id, 'close'); continue; }
+      if (l.dock) {
+        // 停靠网页读不到「回答中」：正显示着、或弹出成独立窗口在用，就算活跃；别的照常闲置 5 小时休眠。
+        if ((id === shownId && visible) || l.popped) item.lastActiveAt = t;
+        else if (l.dockState !== 'launching' && t - (item.lastActiveAt || 0) > IDLE_MS) suspend(id, 'idle');
+        continue;
+      }
       const wc = l.view.webContents;
       if (wc.isDestroyed()) { live.delete(id); emit(); continue; }
       let probe = null;
@@ -545,16 +704,25 @@ function createWebSessions({ dataDir, getWindow, WebContentsView, BrowserWindow,
     if (owned) { try { const o = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); if (o?.pid === process.pid) fs.unlinkSync(ownerFile); } catch {} }
     clearInterval(timer); timer = null;
     for (const id of [...live.keys()]) suspend(id, 'close');
+    // 停靠助手收到后关掉它管的所有浏览器窗口再退出；Hub 进程先走了，助手读到输入结束也会这样做。
+    dock?.dispose();
   }
   // 测试与排障用：当前显示的原生网页实际所在的位置（窗口内容坐标）和是否挂在窗口上。
   function list() {
     const l = shownId && live.get(shownId);
     const win = getWindow();
     reloadItems();
+    if (l?.dock) return state({ view: { dock: true, dockState: l.dockState, popped: l.popped, bounds: lastBounds } });
     const attached = !!(l && win && !win.isDestroyed() && win.contentView.children.includes(l.view) && l.view.getVisible());
     return state({ view: l ? { bounds: l.view.getBounds(), attached } : null });
   }
-  return { list, create, show, setBounds, setVisible, hide, suspend: id => suspend(id), close, rename, navigate, markRead, dispose, state, pageFor, setAutomation };
+  // 测试与排障用：停靠窗口的实际位置、边框、裁剪区域、是否在前台（窗口助手量的，物理像素）。
+  async function dockInfo(id) {
+    const item = find(id || shownId);
+    if (!item || engineOf(item) !== 'dock' || !dock) return { ok: true, info: null };
+    return { ok: true, info: await dock.info(item.id), logFile: dock.logFile(), profileRoot: dock.profileRoot() };
+  }
+  return { list, create, show, setBounds, setVisible, hide, suspend: id => suspend(id), close, rename, navigate, markRead, dispose, state, pageFor, setAutomation, dockInfo };
 }
 
 function registerWebSessionsIpc(ipcMain, { web, getWindow }) {
@@ -571,6 +739,7 @@ function registerWebSessionsIpc(ipcMain, { web, getWindow }) {
     'web-sessions:rename': r => web.rename(r?.id, r?.title),
     'web-sessions:navigate': r => web.navigate(r?.id, r?.action),
     'web-sessions:mark-read': r => web.markRead(r?.id),
+    'web-sessions:dock-info': r => web.dockInfo(r?.id),
   };
   for (const [channel, fn] of Object.entries(handlers)) {
     ipcMain.handle(channel, async (event, request) => {
@@ -580,4 +749,4 @@ function registerWebSessionsIpc(ipcMain, { web, getWindow }) {
   }
 }
 
-module.exports = { createWebSessions, registerWebSessionsIpc, SITES, IDENTITIES, cleanTitle, browserUserAgent, userAgentOverride, CHROME_SHIM, PROBE };
+module.exports = { createWebSessions, registerWebSessionsIpc, SITES, IDENTITIES, cleanTitle, browserUserAgent, userAgentOverride, CHROME_SHIM, PROBE, dockSites };

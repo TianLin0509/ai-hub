@@ -14,6 +14,7 @@ const LEGACY_MODAL_IDS = Object.freeze([
 ]);
 
 const MODAL_SELECTOR = [
+  'dialog[open]',
   '[aria-modal="true"]',
   '.modal-overlay',
   '.config-modal-overlay',
@@ -53,10 +54,14 @@ function visibleBlockingModals(documentRef, options = {}) {
   if (typeof documentRef.getElementById === 'function') {
     for (const id of LEGACY_MODAL_IDS) {
       const element = documentRef.getElementById(id);
-      if (element) found.add(element);
+      if (element && !(id === 'search-modal' && element.classList?.contains?.('hw-embedded'))) found.add(element);
     }
   }
-  return [...found].filter(element => !isInsideExceptedRoot(element, exceptIds) && isElementOpen(element));
+  return [...found].filter(element =>
+    !(element.id === 'search-modal' && element.classList?.contains?.('hw-embedded'))
+    && !isInsideExceptedRoot(element, exceptIds)
+    && isElementOpen(element)
+  );
 }
 
 function isBlockingModalOpen(documentRef, options = {}) {

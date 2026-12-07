@@ -189,6 +189,10 @@ async function mirrorAccess({ home, profile, credentials, lockTimeoutMs = 9000 }
   const before = readJson(file);
   const oauth = accessOnly(credentials).claudeAiOauth;
   if (JSON.stringify(before.claudeAiOauth) === JSON.stringify(oauth)) return false;
+  // 只装账号目录此刻的登录：晚到的旧令牌（监视同步在锁外读、排队期间又换过一次）不会盖掉新令牌；
+  // 不比到期时间，免得时钟偏差或较短有效期把新令牌拦在门外（2026-12-01 复审 #1）。读不到账号文件就不写。
+  const latest = readJson(path.join(profile.home, '.credentials.json'), true)?.claudeAiOauth;
+  if (!latest?.accessToken || latest.accessToken !== oauth.accessToken) return false;
   assertLock();
   atomicJson(file, { ...before, claudeAiOauth: oauth });
   return true;

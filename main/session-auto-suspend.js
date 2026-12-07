@@ -1,11 +1,27 @@
 'use strict';
 
-const AUTO_SUSPEND_IDLE_MS = 30 * 60 * 1000;
+const AUTO_SUSPEND_IDLE_MS = 60 * 60 * 1000;
 const AUTO_SUSPEND_CHECK_MS = 5 * 60 * 1000;
 const AUTO_SUSPEND_REASON = 'idle-timeout';
-const AUTO_SUSPEND_MAX_ACTIVE = 15;
-const AUTO_SUSPEND_CAP_MIN_IDLE_MS = 10 * 60 * 1000;
+const AUTO_SUSPEND_MAX_ACTIVE = 50;
+const AUTO_SUSPEND_CAP_MIN_IDLE_MS = 60 * 60 * 1000;
 const AUTO_SUSPEND_CAP_REASON = 'active-cap-lru';
+const AUTO_SUSPEND_TOP_IDLE_MS = 3 * 60 * 60 * 1000;
+
+// config.json 的 autoSuspend 段（都可省略）：idleMinutes 成员/子会话时限，topIdleMinutes 负责人与单独会话时限，
+// maxActive 活跃上限。写错或超界按默认，读不到也按默认。
+function readAutoSuspendSettings(config) {
+  const raw = config && typeof config.autoSuspend === 'object' && config.autoSuspend ? config.autoSuspend : {};
+  const minutes = (value, fallbackMs, min, max) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= min && n <= max ? Math.round(n * 60 * 1000) : fallbackMs;
+  };
+  const idleMs = minutes(raw.idleMinutes, AUTO_SUSPEND_IDLE_MS, 5, 24 * 60);
+  const topIdleMs = Math.max(idleMs, minutes(raw.topIdleMinutes, AUTO_SUSPEND_TOP_IDLE_MS, 5, 7 * 24 * 60));
+  const maxActive = Number.isInteger(Number(raw.maxActive)) && Number(raw.maxActive) >= 0 && Number(raw.maxActive) <= 500
+    ? Number(raw.maxActive) : AUTO_SUSPEND_MAX_ACTIVE;
+  return { idleMs, topIdleMs, maxActive };
+}
 
 function collectProtectedSessionIds({ agentLeagueBridge, groupChatDispatcher, loopEngine, meetingManager, studyBridge } = {}) {
   const protectedIds = new Set();
@@ -74,11 +90,31 @@ function createSessionAutoSuspendScheduler(options = {}) {
   }
 
   const logger = options.logger || console;
-  const idleMs = Math.max(60 * 1000, Number(options.idleMs) || AUTO_SUSPEND_IDLE_MS);
+  const baseIdleMs = Math.max(60 * 1000, Number(options.idleMs) || AUTO_SUSPEND_IDLE_MS);
+  const baseTopIdleMs = Math.max(baseIdleMs, Number(options.topIdleMs) || AUTO_SUSPEND_TOP_IDLE_MS);
   const checkIntervalMs = Math.max(10 * 1000, Number(options.checkIntervalMs) || AUTO_SUSPEND_CHECK_MS);
-  const maxActiveSessions = Number.isFinite(Number(options.maxActiveSessions))
+  const baseMaxActive = Number.isFinite(Number(options.maxActiveSessions))
     ? Math.max(0, Math.floor(Number(options.maxActiveSessions)))
     : AUTO_SUSPEND_MAX_ACTIVE;
+  // 每次巡检现读一次（5 分钟一次，开销可忽略）；读不到就用构造时的值。
+  const getSettings = typeof options.getSettings === 'function' ? options.getSettings : null;
+  const getSubordinateSessionIds = typeof options.getSubordinateSessionIds === 'function'
+    ? options.getSubordinateSessionIds
+    : null;
+  let settings = { idleMs: baseIdleMs, topIdleMs: baseTopIdleMs, maxActive: baseMaxActive };
+  function refreshSettings() {
+    if (!getSettings) return settings;
+    try {
+      const next = getSettings() || {};
+      const idle = Math.max(60 * 1000, Number(next.idleMs) || baseIdleMs);
+      settings = {
+        idleMs: idle,
+        topIdleMs: Math.max(idle, Number(next.topIdleMs) || baseTopIdleMs),
+        maxActive: Number.isFinite(Number(next.maxActive)) ? Math.max(0, Math.floor(Number(next.maxActive))) : baseMaxActive,
+      };
+    } catch {}
+    return settings;
+  }
   const capMinIdleMs = Math.max(60 * 1000, Number(options.capMinIdleMs) || AUTO_SUSPEND_CAP_MIN_IDLE_MS);
   const getProtectedSessionIds = typeof options.getProtectedSessionIds === 'function'
     ? options.getProtectedSessionIds
@@ -91,8 +127,15 @@ function createSessionAutoSuspendScheduler(options = {}) {
   // sweep 和 preview 必须用同一份参数，否则「预演说会休眠」和「实际会休眠」
   // 会各说各话。这里集中一处产出，两边都从它取。
   function sweepOptions() {
+    const { idleMs, topIdleMs } = refreshSettings();
+    // 没接层级数据（老调用方、单测）时一律按短时限，行为与以前一致。
+    let subordinate = null;
+    if (getSubordinateSessionIds && topIdleMs > idleMs) {
+      try { subordinate = getSubordinateSessionIds() || new Set(); } catch { subordinate = null; }
+    }
     return {
       idleMs,
+      minIdleMsFor: subordinate ? (sessionId => (subordinate.has(sessionId) ? idleMs : topIdleMs)) : null,
       now: now(),
       excludePinned: true,
       excludeFocused: true,
@@ -119,7 +162,8 @@ function createSessionAutoSuspendScheduler(options = {}) {
     if (typeof sessionManager.previewIdleSuspend !== 'function') {
       return { ok: false, error: 'preview-unsupported' };
     }
-    return sessionManager.previewIdleSuspend(sweepOptions());
+    const result = sessionManager.previewIdleSuspend(sweepOptions());
+    return result && result.ok ? { ...result, topIdleMs: settings.topIdleMs, maxActive: settings.maxActive } : result;
   }
 
   function sweep() {
@@ -128,8 +172,9 @@ function createSessionAutoSuspendScheduler(options = {}) {
       ...baseOpts,
       reason: AUTO_SUSPEND_REASON,
     });
+    const { idleMs, topIdleMs, maxActive: maxActiveSessions } = settings;
     if (result && result.count > 0 && logger && typeof logger.log === 'function') {
-      logger.log(`[session-auto-suspend] requested ${result.count} session(s) after ${idleMs}ms idle: ${(result.requested || []).map(id => String(id).slice(0, 8)).join(',')}`);
+      logger.log(`[session-auto-suspend] requested ${result.count} session(s) after ${idleMs}ms idle (lead/standalone ${topIdleMs}ms): ${(result.requested || []).map(id => String(id).slice(0, 8)).join(',')}`);
     }
 
     // 活跃会话数超过软上限时，按最冷优先收起已空闲 >= capMinIdleMs 且通过安全闸门的会话。
@@ -139,7 +184,8 @@ function createSessionAutoSuspendScheduler(options = {}) {
       && typeof sessionManager.previewIdleSuspend === 'function'
       && typeof sessionManager.suspendSession === 'function'
     ) {
-      const snap = sessionManager.previewIdleSuspend({ ...baseOpts, idleMs: capMinIdleMs });
+      // 上限兜底不分档：只要闲置满 capMinIdleMs，负责人与单独会话也按最冷优先收起。
+      const snap = sessionManager.previewIdleSuspend({ ...baseOpts, minIdleMsFor: null, idleMs: capMinIdleMs });
       if (snap && snap.ok && snap.total > maxActiveSessions) {
         let excess = snap.total - maxActiveSessions;
         const candidates = (snap.items || [])
@@ -149,6 +195,7 @@ function createSessionAutoSuspendScheduler(options = {}) {
           if (excess <= 0) break;
           const res = sessionManager.suspendSession(item.sessionId, {
             ...baseOpts,
+            minIdleMsFor: null,
             minIdleMs: capMinIdleMs,
             reason: AUTO_SUSPEND_CAP_REASON,
           });
@@ -189,9 +236,10 @@ function createSessionAutoSuspendScheduler(options = {}) {
   }
 
   return {
-    idleMs,
+    get idleMs() { return settings.idleMs; },
+    get topIdleMs() { return settings.topIdleMs; },
+    get maxActiveSessions() { return settings.maxActive; },
     checkIntervalMs,
-    maxActiveSessions,
     capMinIdleMs,
     start,
     stop,
@@ -208,6 +256,8 @@ module.exports = {
   AUTO_SUSPEND_IDLE_MS,
   AUTO_SUSPEND_MAX_ACTIVE,
   AUTO_SUSPEND_REASON,
+  AUTO_SUSPEND_TOP_IDLE_MS,
   collectProtectedSessionIds,
+  readAutoSuspendSettings,
   createSessionAutoSuspendScheduler,
 };

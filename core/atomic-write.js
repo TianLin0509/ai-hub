@@ -8,7 +8,11 @@ function writeFileAtomic(fsModule, file, text, { backup = false } = {}) {
   if (!fsModule || typeof fsModule.renameSync !== 'function') { fsModule.writeFileSync(file, text, 'utf8'); return; }
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fsModule.writeFileSync(tmp, text, 'utf8');
+    // 2026-12-05：改名前先 fsync，断电时不会留下“新文件名 + 全零内容”（见 core/durable-write.js）。
+    if (typeof fsModule.openSync === 'function' && typeof fsModule.fsyncSync === 'function') {
+      const fd = fsModule.openSync(tmp, 'w');
+      try { fsModule.writeFileSync(fd, text, 'utf8'); fsModule.fsyncSync(fd); } finally { fsModule.closeSync(fd); }
+    } else fsModule.writeFileSync(tmp, text, 'utf8');
     if (backup && typeof fsModule.copyFileSync === 'function') {
       try { if (fsModule.statSync(file).size > 0) fsModule.copyFileSync(file, file + '.bak'); } catch { /* 原文件不存在或不可读：没有可备份的 */ }
     }

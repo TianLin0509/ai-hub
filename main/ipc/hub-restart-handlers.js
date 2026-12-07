@@ -168,7 +168,7 @@ function registerHubRestartIpc(ipcMain, deps) {
       return restored;
     }, prepareContinuation,
     sendContinuation:(row,text,id) => require('../../core/group-chat-watcher').sendToPty(row.id,text,
-      sm.getSession(row.id)?.kind,{clientSubmissionId:id,requireReady:true,restartContinuation:true}),
+      sm.getSession(row.id)?.kind,{clientSubmissionId:id,requireReady:true,restartContinuation:true,channelSource:'auto',awaitChannelMs:45_000}),
     captureGroups,resumeGroup,
     quiesce:async plan => {
       requested=true;
@@ -191,7 +191,7 @@ function registerHubRestartIpc(ipcMain, deps) {
         const n=native(row.id);
         if (n) {
           await n.interrupt();
-          if(sm.getSession(row.id)?.runtimeBackend==='acp')await n.idle(15000);
+          if(require('../../core/agent-runtime-mode').isAcpFamily(sm.getSession(row.id)))await n.idle(15000);
         }
       }));
       const working=plan.sessions.filter(s=>s.before==='working');
@@ -230,7 +230,23 @@ function registerHubRestartIpc(ipcMain, deps) {
   ipcMain.handle('hub-restart:status',() => service.snapshot());
   ipcMain.handle('hub-restart:restore',async () => {
     if (!bootToken) return null;
-    try {return await service.restore(bootToken);} catch(error){return {phase:'failed',error:error.message};}
+    try {
+      const gate=deps.bootGate;
+      if (gate && !gate.isOpen()) {
+        let plan=null;
+        try { plan=service.preview(bootToken); } catch {}
+        if (plan && ['ready','preparing'].includes(plan.phase)) {
+          gate.register('hub-restart',(plan.sessions || []).filter(r => r.status==='pending').map(r => ({ id:r.id, title:r.title,
+            reason:r.before==='working' ? '重启并续作：恢复后发续作' : '重启并续作：恢复会话' })));
+          if (!await gate.wait()) {
+            // 旧 Hub 还在写现场（preparing）时不抢写：等它写完（最多 60 秒）再记成已取消。
+            for (let i=0;i<60 && service.preview(bootToken)?.phase==='preparing';i++) await delay(1000);
+            return service.cancel(bootToken);
+          }
+        }
+      }
+      return await service.restore(bootToken);
+    } catch(error){return {phase:'failed',error:error.message};}
   });
   ipcMain.handle('hub-restart:retry',async (_e,id) => {
     const plan=service.plan, row=plan?.sessions.find(s=>s.id===id);

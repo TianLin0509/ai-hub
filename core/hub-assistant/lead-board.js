@@ -17,12 +17,16 @@ function cardView(card, now) {
   const p = card.plain || {};
   const decision = !card.decisionAnsweredAt ? realDecision(p.decision) : null;
   return {
+    task: p.task || null,
     status: p.status || null,
     line: p.line || null,
+    explain: p.explain || null,
     progress: p.progress || (card.total ? `${card.done || 0}/${card.total}` : null),
     finding: p.finding || null,
     decision: decision ? { question: decision.question, recommendation: decision.recommendation || '', ...(decision.ifNoReply ? { ifNoReply: decision.ifNoReply } : {}), waitingSinceAt: card.mtimeMs || null,
       waitingHours: card.mtimeMs ? Math.round((now - card.mtimeMs) / 360000) / 10 : null } : null,
+    // 12-06 去噪：要你动手 / 负责人按推荐办，不算拍板，单独一项（core/progress-card.js classifyDecision）。
+    todo: p.todo ? { kind: p.todo.kind, text: p.todo.text, ...(p.todo.recommendation ? { recommendation: p.todo.recommendation } : {}) } : null,
     decisionAnsweredAt: card.decisionAnsweredAt || null,
     updatedAt: card.mtimeMs || null,
     hoursSinceUpdate: card.mtimeMs ? Math.round((now - card.mtimeMs) / 360000) / 10 : null,
@@ -109,6 +113,7 @@ function leadBoardText(board, { maxLeads = 6 } = {}) {
       : c?.line || c?.ghostLine || (c && !shortProgress(c.progress) && c.progress) || (l.latestReply ? '最近答复：' + clip(l.latestReply.excerpt, 80) : '');
     if (!c) parts.push('Hub 没认出它写的进展卡');
     if (c?.finding) detail += '；新发现：' + clip(c.finding, 50);
+    if (!c?.decision && c?.todo) detail += (detail ? '；' : '') + (c.todo.kind === 'action' ? '要你动手（不是拍板）：' + clip(c.todo.text, 40) : '负责人按推荐办：' + clip(c.todo.recommendation || c.todo.text, 40));
     lines.push('- ' + parts.join('｜') + (detail ? '\n  ' + clip(detail, 160) : ''));
     for (const a of l.members.attention.slice(0, 2)) lines.push(`  成员「${a.title}」${a.reason}`);
   }

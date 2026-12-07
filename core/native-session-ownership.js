@@ -24,11 +24,76 @@ function claimThread(options,threadId,serverPid){
   try{
     db.exec('BEGIN IMMEDIATE');
     const previous=db.prepare('SELECT owners.*, owner_birth.observed_at FROM owners LEFT JOIN owner_birth ON owners.thread=owner_birth.thread AND owners.nonce=owner_birth.nonce WHERE owners.thread=?').get(threadId);
-    if(previous && (require('./owned-process').matches(previous.hub_pid,previous.observed_at)||require('./owned-process').matches(previous.server_pid,previous.observed_at)))throw new Error('该原生会话仍由另一个进程持有，请在原会话结束后恢复');
+    // 就允许覆盖——停掉的结构化进程有时来不及释放锁（崩溃、uncertain 收尾）。别的 Hub 的记录照旧要两者都死。
+    const owned=require('./owned-process');
+    // 同一 Hub 会话自己的记录：身份核对失败（探针超时）不报错，按「不确定」走下面的接管分支（只接管记录、不杀进程）。
+    const sameSession=previous && previous.hub_pid===process.pid && options.id && previous.session===options.id;
+    const serverDead=previous && Number.isInteger(previous.server_pid) && previous.server_pid>0
+      && (()=>{try{return !owned.matches(previous.server_pid,previous.observed_at);}catch(error){if(sameSession)return false;throw error;}})();
+    const ownStale=previous && previous.hub_pid===process.pid && serverDead;
+    // 交接鲁棒化（2026-12-02，生产日志 66 次 Claude 终端→卡片失败都是这条）：同一 Hub、同一个 Hub 会话自己留下的记录
+    // （旧结构化进程没来得及释放、或 claim 后还没绑上子进程 PID 就被停掉），持有者就是本 Hub 名下的旧子进程。
+    // 不报错给用户：活着的旧子进程按进程树结束（后台、隐藏窗口），记录直接覆盖。别的 Hub 会话 / 别的 Hub 照旧拒绝。
+    const ownSession=previous && !ownStale && previous.hub_pid===process.pid && options.id && previous.session===options.id;
+    let evicted=null;
+    if(ownSession){
+      const pid=Number(previous.server_pid);
+      // 旧记录登记的就是这次申请者自己的进程（如 Codex 同一个 app-server 重开线程）：不是旧写入方，直接接管。
+      if(Number.isInteger(pid) && pid>0 && pid!==process.pid && pid!==Number(serverPid) && owned.alive(pid)){
+        let mine;
+        // 复审第 2 轮 P1：旧进程还活着、身份却核对不了（满载探针超时）——不杀也不接管，否则两个进程同写一个会话（分叉）。
+        try{mine=owned.matches(pid,previous.observed_at);}
+        catch(error){throw Object.assign(new Error('该原生会话的旧写入进程还在、身份暂时核对不了，这次不接管（避免两个进程同时写同一会话）'),{code:'OWN_WRITER_UNVERIFIED',pid});}
+        // 确认是本会话的旧写入进程：不在这里同步等（会卡主进程，复审第 2 轮 P2），交给 claimThreadAsync 结束并确认退出后再来。
+        if(mine)throw Object.assign(new Error('该原生会话的旧写入进程还在，结束它之后再接管'),{code:'OWN_WRITER_ALIVE',pid,observedAt:previous.observed_at});
+        // PID 已被回收给出生更晚的无关进程：不是我们的，不杀，直接接管记录。
+      }
+      evicted={serverPid:null,session:previous.session};
+    }
+    if(previous && !ownStale && !ownSession && (owned.matches(previous.hub_pid,previous.observed_at)||owned.matches(previous.server_pid,previous.observed_at)))throw new Error('该原生会话仍由另一个进程持有，请在原会话结束后恢复');
     db.prepare('INSERT OR REPLACE INTO owners VALUES (?,?,?,?,?)').run(threadId,process.pid,serverPid || null,options.id || null,nonce);
     db.prepare('INSERT OR REPLACE INTO owner_birth VALUES (?,?,?)').run(threadId,nonce,Date.now());
-    db.exec('COMMIT');return {file,threadId,nonce};
+    db.exec('COMMIT');return evicted?{file,threadId,nonce,evicted}:{file,threadId,nonce};
   }finally{db.close();}
+}
+// 本 Hub 名下、同一会话的旧写入进程：后台起进程树清扫（Windows 隐藏窗口的 taskkill /T /F），根进程随后直接结束。
+function evictOwnProcess(pid){
+  try{require('./channel/process-tree').killTree(pid).catch(()=>{});}catch{}
+}
+// 异步结束并确认退出：最多 waitMs（默认 3 秒），不阻塞主进程；过 0.8 秒还在就直接结束根进程。确认退出才返回 true。
+// Codex 终审 P0：每次动手前都按「PID + 创建时间」核对仍是登记的那个进程——已退出 / PID 被复用就算旧进程没了（不杀新进程）；
+// 核对不了（探针失败）就不动手、按没结束处理（漏杀可接受，误杀不可接受）。
+async function confirmEvicted(pid,kill,waitMs=3000,observedAt=null){
+  const owned=require('./owned-process');
+  const same=()=>{if(!owned.alive(pid))return false;try{return owned.matches(pid,observedAt);}catch{return null;}};
+  let now=same();
+  if(now===false)return true;
+  if(now===null)return false;
+  try{kill(pid);}catch{}
+  const started=Date.now();let hard=false;
+  while(Date.now()-started<waitMs){
+    if(!owned.alive(pid))return true;
+    if(!hard && Date.now()-started>=Math.min(800,waitMs/2)){
+      hard=true;now=same();
+      if(now===false)return true;
+      if(now===true){try{process.kill(pid,'SIGKILL');}catch{}}
+    }
+    await new Promise(r=>setTimeout(r,50));
+  }
+  return same()===false;
+}
+// 交接鲁棒化：同一 Hub 会话的旧写入进程还活着时，先（异步）结束它并确认退出，再重新 claim；确认不了就不接管。
+async function claimThreadAsync(options,threadId,serverPid){
+  // 同步核对前先异步预热出生时间查询（冷的那一次忙时超过 4 秒，会报「身份暂时核对不了」；2026-12-03 m7）。
+  try{await require('./process-birth-helper').warmAsync();}catch{}
+  try{return claimThread(options,threadId,serverPid);}
+  catch(error){
+    if(error?.code!=='OWN_WRITER_ALIVE')throw error;
+    if(!await confirmEvicted(error.pid,options.evictProcess||evictOwnProcess,options.evictWaitMs,error.observedAt))
+      throw Object.assign(new Error('该原生会话的旧写入进程没能结束，这次不接管（避免两个进程同时写同一会话）'),{code:'OWN_WRITER_STUCK',pid:error.pid});
+    const lease=claimThread(options,threadId,serverPid);
+    return {...lease,evicted:{serverPid:error.pid,session:options.id||null}};
+  }
 }
 function releaseThread(lease){
   if(!lease)return;
@@ -138,4 +203,4 @@ async function assertNoOtherHubOwner(options,threadId,readSessions=readOtherHubS
   }
   return {checkedPids};
 }
-module.exports={claimThread,releaseThread,bindServerPid,assertNoOtherHubOwner,readOtherHubSessions,alive};
+module.exports={claimThread,claimThreadAsync,releaseThread,bindServerPid,assertNoOtherHubOwner,readOtherHubSessions,alive};

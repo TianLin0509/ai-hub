@@ -15,6 +15,19 @@ function nativeGeneration(turn,items,ts,tsEnd) {
     calls:null,method:'minus-tools'};
 }
 
+// 本轮计划步骤统一成 [{content,status}]（差距清单 #10）：Codex 来自 turn/plan/updated，ACP 来自最后一条 plan 更新。
+// 状态统一成 pending / in_progress / completed，卡片待办进度三家共用一种读法。
+const PLAN_STATUS={inProgress:'in_progress',in_progress:'in_progress',pending:'pending',completed:'completed'};
+function planEntriesOf(turn,items) {
+  let entries=null;
+  if(Array.isArray(turn.hubPlan?.steps))entries=turn.hubPlan.steps.map(s=>({content:s.step,status:PLAN_STATUS[s.status] || s.status}));
+  else {
+    const plan=items.findLast?.(i=>i.type==='acpPlan' && Array.isArray(i.entries));
+    if(plan)entries=plan.entries.slice(0,100).map(e=>({content:String(e?.content ?? '').slice(0,500),status:PLAN_STATUS[e?.status] || String(e?.status ?? '')}));
+  }
+  return entries ? {planEntries:entries,...(turn.hubPlan?.explanation ? {planExplanation:turn.hubPlan.explanation} : {})} : {};
+}
+
 // Content presentation never changes execution state. IDs come from the same
 // native thread/turn/items used for live delivery and survive renderer reload.
 function nativeTranscriptTurns(threadId, turns) {
@@ -54,20 +67,33 @@ function nativeTranscriptTurns(threadId, turns) {
     });
     const finals=messages.filter(i=>i.phase==='final_answer' || !i.phase);
     const text=(TERMINAL.has(turn.status) && finals.length ? finals : messages).map(i=>i.text || '').join('\n\n');
-    const tools=items.filter(i=>!['userMessage','agentMessage','reasoning'].includes(i.type)).map(i=>({
-      id:i.id,callId:i.id,name:i.type,itemOrder:orderByItem.get(i.id),input:i,output:i.aggregatedOutput ?? i.result ?? i.error ?? null,
-      exitCode:i.exitCode ?? null,durationMs:i.durationMs ?? null,isError:i.isError === true || !!i.error,
-      clientSubmissionId:ownerByItem.get(i.id),
-      status:(!i.status || i.status==='inProgress') ? (TERMINAL.has(turn.status)?'unknown':'running') : i.status,
-      startedAt:ts,...(i.status==='completed'?{completedAt:tsEnd}:{}),
-    }));
+    const tools=items.filter(i=>!['userMessage','agentMessage','reasoning'].includes(i.type)).map(i=>{
+      const itemStart = Number.isFinite(i.hubRunningAt) ? i.hubRunningAt : (Number.isFinite(i.hubStartedAt) ? i.hubStartedAt : ts);
+      const itemEnd = Number.isFinite(i.hubCompletedAt) ? i.hubCompletedAt : (i.status === 'completed' ? tsEnd : undefined);
+      const computedDuration = i.durationMs ?? (Number.isFinite(i.hubRunningAt ?? i.hubStartedAt) && Number.isFinite(i.hubCompletedAt) && i.hubCompletedAt >= (i.hubRunningAt ?? i.hubStartedAt)
+        ? i.hubCompletedAt - (i.hubRunningAt ?? i.hubStartedAt) : null);
+      const planText = i.type === 'acpPlan' && Array.isArray(i.entries) && i.entries.length
+        ? i.entries.slice(0, 100).map(e => `${e?.status === 'completed' ? '✓' : (e?.status === 'in_progress' || e?.status === 'inProgress') ? '▶' : '○'} ${String(e?.content ?? '').slice(0, 500)}`).join('\n')
+        : null;
+      return {
+        id:i.id,callId:i.id,name:i.type,itemOrder:orderByItem.get(i.id),input:i,
+        output:i.aggregatedOutput ?? i.result ?? i.error ?? (i.type==='plan' && typeof i.text==='string' ? i.text : planText),
+        exitCode:i.exitCode ?? null,durationMs:computedDuration,isError:i.isError === true || !!i.error,
+        clientSubmissionId:ownerByItem.get(i.id),
+        status:(!i.status || i.status==='inProgress') ? (TERMINAL.has(turn.status)?'unknown':'running') : i.status,
+        startedAt:itemStart,...(itemEnd !== undefined ? {completedAt:itemEnd} : {}),
+      };
+    });
     const thinking=displayMessages.filter(m=>m.fromThinking).map(m=>m.text).join('\n');
     if(text || tools.length || thinking || TERMINAL.has(turn.status))cards.push({id:threadId+':'+turn.id+':assistant',
       role:'assistant',kind:'codex',text,ts,tsEnd,thinking,toolCalls:tools,source:BACKEND,displayMessages,
       stopReason:turn.status,nativeOutcome:TERMINAL.has(turn.status)?turn.status:null,
       displayTurnKey:threadId+':'+turn.id,
       providerTurnId:turn.id,
+      ...(!TERMINAL.has(turn.status) && turn.hubLiveStream ? { liveStream: turn.hubLiveStream } : {}),
       ...(turn.hubUsage ? { usage: turn.hubUsage } : {}),
+      ...planEntriesOf(turn,items),
+      ...(turn.hubDiff ? { turnDiff: turn.hubDiff } : {}),
       generation:nativeGeneration(turn,items,ts,tsEnd),
       speedTier: turn.hubSpeedTier,
       durationMs:ts && tsEnd ? tsEnd-ts : undefined});

@@ -17,7 +17,8 @@ function attachPromptPolish({ input, rail, before, ipcRenderer, getTarget, isAct
   const status = doc.createElement('span'); status.className = 'prompt-polish-status'; status.setAttribute('role', 'status'); status.hidden = true;
   tools.append(status, undo, button); rail.insertBefore(tools, before);
   let request = null, previous = null, disposed = false, revision = 0, timer;
-  const read = () => pasteChips.expandPasteMarkers(input.innerText || '');
+  const raw = () => typeof input.innerText === 'string' ? input.innerText : (input.textContent || '');
+  const read = () => pasteChips.expandPasteMarkers(raw());
   const targetId = () => getTarget()?.id;
   const active = id => !disposed && !!id && targetId() === id && input.isConnected && input.isContentEditable && isActive(id);
   const setStatus = message => { clearTimeout(timer); status.textContent = message; status.hidden = !message; status.title = message; };
@@ -44,11 +45,12 @@ function attachPromptPolish({ input, rail, before, ipcRenderer, getTarget, isAct
     }
     const target = targetId();
     if (!active(target)) return;
-    const text = read();
+    const rawOriginal = raw();
+    const text = pasteChips.expandPasteMarkers(rawOriginal);
     if (!text.trim()) { notice('请先输入要整理的文字'); input.focus(); return; }
     // Flush pre-existing mutations before capturing the draft revision.
     if (observer.takeRecords().length) revision++;
-    const current = { id: globalThis.crypto.randomUUID(), target, text, revision };
+    const current = { id: globalThis.crypto.randomUUID(), target, text, rawOriginal, revision };
     request = current;
     button.textContent = '取消'; button.title = '取消整理'; button.setAttribute('aria-label', '取消整理'); button.setAttribute('aria-busy', 'true');
     setStatus(company ? 'CodeAgent 整理中，可在会话列表查看进度…' : '整理中…');
@@ -62,16 +64,18 @@ function attachPromptPolish({ input, rail, before, ipcRenderer, getTarget, isAct
       }
       if (!result?.ok) { notice(result?.message || '整理失败，原稿已保留'); return; }
       if (typeof result.text !== 'string' || !result.text.trim()) { notice('整理未返回正文，原稿已保留'); return; }
-      if (result.text === text) { notice('表达已清楚，保留原稿'); return; }
-      previous = { target, original: text, result: result.text };
-      write(result.text); refresh(); notice('已整理，请检查后发送');
+      const nextText = result.text.replace(/\r\n?/g, '\n');
+      if (nextText === text.replace(/\r\n?/g, '\n')) { notice('表达已清楚，保留原稿'); return; }
+      write(nextText);
+      previous = { target, rawOriginal, original: text, result: read() };
+      refresh(); notice('已整理，请检查后发送');
     } catch { if (request === current && !disposed) notice('整理失败，原稿已保留'); }
     finally { if (request === current) { request = null; idle(); } }
   });
   undo.addEventListener('click', event => {
     event.stopPropagation();
     if (!previous || !active(previous.target) || read() !== previous.result) { refresh(); return; }
-    const original = previous.original; previous = null;
+    const original = previous.rawOriginal ?? previous.original; previous = null;
     write(original); refresh(); notice('已恢复原稿');
   });
   return { dispose() {

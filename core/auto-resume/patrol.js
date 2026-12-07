@@ -39,7 +39,11 @@ function workedSince(entries, since) {
     if (!(at > since)) continue;
     const content = e.message && e.message.content;
     if (e.type === 'user' && Array.isArray(content) && content.some(p => p && p.type === 'tool_result' && !p.is_error)) return true;
-    if (e.type === 'assistant' && !e.isApiErrorMessage && !/^API Error|hit your .{0,20}limit/i.test(String((Array.isArray(content) ? content.map(p => (p && p.text) || '').join('') : content) || '').trim())) reply = true;
+    if (e.type === 'assistant' && !e.isApiErrorMessage && !/^API Error|hit your .{0,20}limit/i.test(String((Array.isArray(content) ? content.map(p => (p && p.text) || '').join('') : content) || '').trim())) {
+      reply = true;
+      // 结构化会话不写 turn_duration：回复自己标了正常收尾（end_turn）同样算正常结束了回合。
+      if (e.message && e.message.stop_reason === 'end_turn') return true;
+    }
     if (e.type === 'system' && e.subtype === 'turn_duration' && reply) return true;
   }
   return false;

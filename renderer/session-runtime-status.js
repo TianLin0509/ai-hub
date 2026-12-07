@@ -18,7 +18,7 @@ const {
 } = require('../core/session-runtime-truth.js');
 
 function providerLabel(session) {
-  if(session?.runtimeBackend==='acp')return require('../core/native-ui-labels').nativeUiLabel(session);
+  if(require('./runtime-backend').isAcpFamily(session))return require('../core/native-ui-labels').nativeUiLabel(session);
   if (require('../core/chatgpt-web-models').isChatgptWebModel(session?.currentModel?.id)) return 'ChatGPT Web';
   const kind = String(session && session.kind || '').replace(/-resume$/i, '').toLowerCase();
   // DSH 走 CLI+PTY，kind 仍是 deepseek-acp：状态行说 DeepSeek 比说「AI」更像回事。
@@ -116,7 +116,7 @@ function deriveSessionRuntimeStatus(session, options = {}) {
   }
 
   const visibleText = meta ? `${label} · ${meta}` : label;
-  const contentAge = require('../core/native-feedback').nativeContentAge(session, now);
+  const contentAge = options.omitContentAge ? '' : require('../core/native-feedback').nativeContentAge(session, now);
   if (contentAge) detail = [detail, contentAge].filter(Boolean).join(' · ');
   const compactDetail = detail.replace(/\s+/g, ' ');
   const visibleDetail = [RUNTIME_STARTING, RUNTIME_RUNNING, RUNTIME_WAITING, RUNTIME_FAILED, RUNTIME_UNKNOWN].includes(state)

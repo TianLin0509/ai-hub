@@ -25,19 +25,45 @@ function isSafeNativeSessionId(value) {
 }
 
 // 旧 PTY 的退出回调把会话从 SessionManager 里删掉，才算收尾完成（归属已释放）。
-function waitForSessionGone(sessionManager, sessionId, { timeoutMs = 15000, intervalMs = 50 } = {}) {
-  return new Promise((resolve) => {
-    const deadline = Date.now() + timeoutMs;
+function waitForSessionGone(sessionManager, sessionId, {
+  timeoutMs = 15000, intervalMs = 50, retryAfterMs = 0, onRetry = null,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+    let retryAt = retryAfterMs > 0 && onRetry ? startedAt + retryAfterMs : Infinity;
     const check = () => {
       if (!sessionManager.getSession(sessionId)) return resolve(true);
-      if (Date.now() >= deadline) return resolve(false);
+      const now = Date.now();
+      if (now >= startedAt + timeoutMs) return resolve(false);
+      if (now >= retryAt) {
+        retryAt = Infinity;
+        // 重试回调自身出错不中断等待：旧进程可能随后正常退出，等满 timeoutMs 再判（m7 复审 P2）。
+        try { onRetry(); } catch (error) { console.warn('[restart] retry suspend terminate failed:', error?.message || error); }
+        if (!sessionManager.getSession(sessionId)) return resolve(true);
+      }
       setTimeout(check, intervalMs);
     };
     check();
   });
 }
 
+// 没有要停的本轮时返回 null，调用方照旧同步执行。
+function stopActiveTurnForUser(sessionManager, sessionId, { timeoutMs = 5000 } = {}) {
+  const native = sessionManager.getNativeClaude?.(sessionId) || sessionManager.getNativeSession?.(sessionId)
+    || sessionManager.getNativeCodex?.(sessionId);
+  const busy = () => ['running', 'waiting', 'unknown', 'starting'].includes(native?.runtime?.state);
+  if (!native || typeof native.interrupt !== 'function' || !busy()) return null;
+  const deadline = Date.now() + timeoutMs;
+  return (async () => {
+    await Promise.race([Promise.resolve().then(() => native.interrupt()).catch(() => {}),
+      new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+    while (busy() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+  })();
+}
+const afterStop = (stopping, run) => stopping ? stopping.then(run) : run();
+
 function registerSessionIpc(ipcMain, deps) {
+  const terminalLines = require('../../core/hub-assistant/user-spoke').createTerminalLineTracker(sid => { try { deps.onUserTerminalLine?.(sid); } catch {} });
   const {
     registerSessionForTap = () => {},
     sendToRenderer,
@@ -191,7 +217,17 @@ function registerSessionIpc(ipcMain, deps) {
     await prepareLaunchAuth?.(request.kind, { launchProfile: request.launchProfile });
     return { ok: true };
   });
-  ipcMain.handle('create-session', (_e, arg) => createSession(arg));
+  ipcMain.handle('create-session', (_e, arg) => {
+    // 打点关着时与原来完全相同（同步返回，不包 async）；HUB_LATENCY_TRACE=1 才走计时包装。
+    const LT = require('../../core/latency-trace');
+    if (!LT.enabled) return createSession(arg);
+    return (async () => {
+      const t0 = Date.now(); LT.trace('ipc-create-session', { kind: arg?.kind });
+    const out = await createSession(arg);
+    LT.trace('ipc-create-session-done', { sid: out?.id, ms: Date.now() - t0, backend: out?.runtimeBackend || null });
+    return out;
+    })();
+  });
 
   function createResolvedSession(kind, opts) {
     const isResumePicker = typeof kind === 'string' && kind.endsWith('-resume');
@@ -239,6 +275,26 @@ function registerSessionIpc(ipcMain, deps) {
       runtimeKind: source ? runtimeKindForSession(source) : '',
     });
     if (!plan.ok) return plan;
+    // /rewind 卡片版（负责人 #77）：从某条用户消息之前分支——只有 Claude 支持（--resume-session-at）。
+    // 分支点取那条消息在原生记录里的上一条；找不到就如实报原因，不退回整段分支。
+    const atUserMessageId = request && typeof request === 'object' ? request.atUserMessageId : null;
+    if (atUserMessageId) {
+      if (plan.kind !== 'claude' || !plan.opts.forkCCSessionId) {
+        return { ok: false, error: 'rewind-unsupported', message: '只有 Claude 会话能从某条消息之前分支' };
+      }
+      // 记录路径必须就是这次要分支的原生会话（审查 P2：换号、/clear 后旧路径会指向别的记录）
+      let transcript = source.transcriptPath && require('path').basename(source.transcriptPath, '.jsonl') === plan.opts.forkCCSessionId
+        ? source.transcriptPath : null;
+      if (!transcript) {
+        try {
+          transcript = require('../../core/claude-native-history').findNativeClaudeHistory(plan.opts.forkCCSessionId,
+            { cwd: source.cwd, env: source.claudeConfigDir || source.claudeRuntimeHome ? { ...process.env, CLAUDE_CONFIG_DIR: source.claudeConfigDir || source.claudeRuntimeHome } : process.env });
+        } catch { transcript = null; }
+      }
+      const point = require('../../core/claude-fork-at').forkPointBefore(transcript, atUserMessageId);
+      if (!point.ok) return point;
+      plan.opts.forkAtMessageId = point.atMessageId;
+    }
     // 分支沿用源会话的场景（core/session-scenes.js）：同一份系统提示，接着同一段对话
     if (source && require('../../core/session-scenes').isScenePurpose(source.purpose)) plan.opts.purpose = source.purpose;
 
@@ -251,7 +307,11 @@ function registerSessionIpc(ipcMain, deps) {
     };
     if (plan.needsAcpFork) {
       return sessionManager.getNativeSession(source.id).fork()
-        .then(fork => { opts.acpFork = fork; return createFork(); })
+        .then(fork => {
+          opts.acpFork = fork;
+          try { return createFork(); }
+          catch (err) { try { fork.dispose?.(); } catch {} throw err; }
+        })
         .catch(error => ({ ok: false, error: 'acp-fork-failed', message: error.message }));
     }
     if (kind === 'codex' && opts.codexForkSid && sessionManager.prepareCodexFork) {
@@ -265,7 +325,8 @@ function registerSessionIpc(ipcMain, deps) {
     if (typeof sessionId !== 'string' || !sessionId) {
       return { ok: false, error: 'invalid-session-id', message: '缺少会话 ID' };
     }
-    const result = await sessionManager.closeSessionRecoverably(sessionId, { reason: 'user-close' });
+    await stopActiveTurnForUser(sessionManager, sessionId);
+    const result = await sessionManager.closeSessionRecoverably(sessionId, { reason: 'user-close', force: true });
     if (result && result.ok) lastResizeBySid.delete(sessionId);
     return result;
   });
@@ -294,40 +355,86 @@ function registerSessionIpc(ipcMain, deps) {
     if (typeof sessionId !== 'string' || !sessionId) {
       return { ok: false, error: 'invalid-session-id', message: '缺少会话 ID' };
     }
-    const result = sessionManager.suspendSession(sessionId, { reason: 'user-suspend' });
-    if (result && result.ok) lastResizeBySid.delete(sessionId);
-    return result;
+    return afterStop(stopActiveTurnForUser(sessionManager, sessionId), () => {
+      const result = sessionManager.suspendSession(sessionId, { reason: 'user-suspend', force: true });
+      if (result && result.ok) lastResizeBySid.delete(sessionId);
+      return result;
+    });
   });
 
   ipcMain.handle('suspend-idle-sessions', (_e, arg = {}) => {
     const idleMs = arg && typeof arg === 'object' ? arg.idleMs : undefined;
-    const result = sessionManager.suspendIdleSessions({ idleMs });
+    const result = sessionManager.suspendIdleSessions({ idleMs, reason: 'user-bulk-idle' });
     for (const sessionId of (result && result.requested) || []) lastResizeBySid.delete(sessionId);
     return result;
   });
 
-  ipcMain.on('terminal-input', (_e, { sessionId, data }) => {
-    require('../../core/hub-assistant/user-input-marks').markTerminal(sessionId, data);
+  ipcMain.on('terminal-input', (_e, { sessionId, data, protocolReply }) => {
+    // 审查 #1771 P1-1：xterm 的协议应答不是用户输入——不打终端输入标记，原生 Claude 上静默丢弃（不弹报错）
+    // 负责人 #1968：只认 renderer 标明来源（protocolReply，刚收到过查询）且形状对的数据为自动应答
+    const protoReply = protocolReply === true && require('../../core/terminal-protocol-reply').isTerminalProtocolReply(data);
+    if (!protoReply) require('../../core/hub-assistant/user-input-marks').markTerminal(sessionId, data);
+    if (!protoReply) terminalLines(sessionId, data);
     const native = sessionManager.getNativeClaude?.(sessionId);
     if (native) {
+      if (protoReply) return;
       native.emit('action-error', '原生 Claude 会话请通过 Hub 输入框发送消息或停止按钮操作');
       return;
     }
-    sessionManager.writeToSession(sessionId, data);
+    sessionManager.writeToSession(sessionId, data, { protocolReply: protoReply });
   });
 
   ipcMain.handle('codex:native-action', async (_event, payload = {}) => {
     const native = sessionManager.getNativeSession?.(payload.sessionId) || sessionManager.getNativeCodex?.(payload.sessionId);
     if (!native) return {ok:false,message:'该 Codex 会话尚未接管'};
+    // 只读观看：除读快照外一律拒绝（审批、登录、换权限档、重连……），界面禁用之外主进程再拦一道。
+    if (payload.action !== 'snapshot' && require('../../core/session-observer-policy').isSessionViewer(sessionManager.getSession?.(payload.sessionId)))
+      return {ok:false,message:'只读观看，不能操作这个会话',viewerBlocked:true};
+    // 修订 4 第 3 条：审批 / 选线程 / 重连也校验写权；热接期间审批只交给终端一端。
+    try {
+      const ctl = sessionManager.getChannelController?.();
+      const attached = ctl?.getState(payload.sessionId)?.channel === 'pty-attached';
+      if (attached && payload.action === 'reply') {
+        // W-B（负责人 #1942 ①）：热附着时审批按发起方归属——卡片发起的回合在卡片批，终端发起的只在终端批。
+        const gate = ctl?.inputGate(payload.sessionId, 'pty-attached');
+        if (gate && !gate.ok) return {ok:false,message:gate.reason,channelBlocked:true};
+        const request = (native.runtime?.requests || []).find(r => r.id === payload.requestId);
+        if (!request || !native.cardOwnsTurn?.(request.params?.turnId))
+          return {ok:false,message:'终端里有待确认，请在终端里操作',channelBlocked:true};
+      } else {
+        const gate = ctl?.inputGate(payload.sessionId, 'structured');
+        if (gate && !gate.ok) return {ok:false,message:gate.reason,channelBlocked:true};
+      }
+    } catch {}
     try {
       let result;
-      if (payload.action === 'reply') result = await native.reply(payload.requestId,payload.result,payload.epoch);
+      if (payload.action === 'reply') result = await native.reply(payload.requestId,payload.result,payload.epoch,payload.requestUid);
       else if (payload.action === 'choose-thread') result = await native.chooseThread(payload.threadId);
-      else if (payload.action === 'reconnect') result = await native.reconnect();
+      else if (payload.action === 'reconnect') {
+        const gate = sessionManager.beginChannelRestart?.(payload.sessionId, 'reconnect') || { ok: true };
+        if (!gate.ok) result = { ok: false, message: gate.message, channelBusy: true };
+        // m18：reconnect 占的重启锁必须释放（成功或抛错都放），否则 restarting 永不清。
+        else { try { result = await native.reconnect(); } finally { sessionManager.endChannelRestart?.(payload.sessionId); } }
+      }
       else if (payload.action === 'restart-empty') result = await native.restartEmpty(payload);
-      else if (payload.action === 'interrupt') result = await native.interrupt();
+      else if (payload.action === 'interrupt') {
+        require('../../core/hub-assistant/user-input-marks').markTerminal(payload.sessionId, '\x1b');
+        result = await native.interrupt({ userStop: true }); // 用户点停止：排着的原话撤回并放回输入框（Claude / ACP 同一语义）
+      }
       else if (payload.action === 'configure') result = await native.configure(payload);
       else if (payload.action === 'collaboration-mode') result = await native.configureMode(payload.mode, payload.epoch);
+      else if (payload.action === 'mcp-login' && typeof native.mcpLogin === 'function') result = await native.mcpLogin(String(payload.name || ''));
+      else if (payload.action === 'mcp-reload' && typeof native.mcpReload === 'function') result = await native.mcpReload();
+      else if (payload.action === 'permission-mode' && typeof native.setPermissionMode === 'function') {
+        const gate = sessionManager.beginChannelRestart?.(payload.sessionId, 'reconnect') || { ok: true };
+        if (!gate.ok) result = { ok: false, message: gate.message, channelBusy: true };
+        else { try { result = await native.setPermissionMode(String(payload.mode || '')); } finally { sessionManager.endChannelRestart?.(payload.sessionId); } }
+        // 切换真正生效后记进会话信息：用户本人进真实终端时按同一档启动（AI 驱动的终端轮次仍全自动）。
+        if (result?.ok && result.mode) {
+          const updated = sessionManager.updateSessionMeta?.(payload.sessionId, { agyPermissionMode: result.mode });
+          if (updated) sendToRenderer('session-updated', { session: updated });
+        }
+      }
       else if (payload.action === 'snapshot') result = native.runtime;
       else if (payload.action === 'review-submission') result = await Promise.resolve(native.reviewUnknownSubmission(payload.submissionId,payload.epoch));
       else return {ok:false,message:'不支持的 Codex 操作'};
@@ -434,10 +541,12 @@ function registerSessionIpc(ipcMain, deps) {
     let modelId = typeof payload.modelId === 'string' ? payload.modelId.trim() : '';
     const session = sessionId ? sessionManager.getSession(sessionId) : null;
     if (!session) return { ok: false, error: 'session-not-found', message: '会话不存在或已经休眠' };
-    if (['codex-app-server','acp'].includes(session.runtimeBackend)
+    if (require('../../core/agent-runtime-mode').isEventStreamBackend(session.runtimeBackend)
       || session.agentRuntime === 'pty' && /^deepseek-acp(?:-resume)?$/.test(session.kind)) {
       const current = session.currentModel || {};
-      if (current.id !== modelId || (payload.effort && payload.effort !== session.effort)) {
+      // Antigravity 的 max / minimal 在 agy 里就是 xhigh / low（AgyAcpSession 按 agy 实际档位回报）。
+      const agyEffort = e => session.runtimeBackend === 'agy-acp' ? ({ max: 'xhigh', minimal: 'low' })[String(e || '').toLowerCase()] || e : e;
+      if (current.id !== modelId || (payload.effort && agyEffort(payload.effort) !== agyEffort(session.effort))) {
         return {ok:false,message:'原生会话尚未确认该模型或思考档'};
       }
       return {ok:true,model:current,effort:session.effort};
@@ -1177,12 +1286,27 @@ function registerSessionIpc(ipcMain, deps) {
 
   ipcMain.handle('debug:get-terminal-output-batch-stats', () => getTerminalOutputBatchStats());
 
-  ipcMain.handle('restart-session', (_e, sessionId) => restartSession(sessionId));
+  ipcMain.handle('restart-session', (_e, sessionId) =>
+    afterStop(stopActiveTurnForUser(sessionManager, sessionId), () => restartSession(sessionId, null, { force: true })));
 
   // overrides 只用于 PTY 原生会话的「按新模型/深度重启并接着原会话历史」（助理切换模型）。
   // options.relaunch：ACP 会话不原地重连，而是休眠后按原会话重新启动，让启动参数重新计算
   //   （Token Plan 额度用完时改走 DeepSeek API 靠这个，见 main/token-plan-fallback-controller.js）。
+  // 结构化 Claude 只改模型 / 思考档：返回原生会话对象（可就地热切），否则 null
+  function claudeHotSwitchable(sessionId, overrides) {
+    if (!overrides || !Object.keys(overrides).length) return null;
+    if (!Object.keys(overrides).every(key => ['model', 'effort', 'contextMax'].includes(key))) return null;
+    return sessionManager.getNativeClaude?.(sessionId) || null;
+  }
   function restartSession(sessionId, overrides = null, options = {}) {
+    if (claudeHotSwitchable(sessionId, overrides)) return restartSessionInner(sessionId, overrides, options);
+    const gate = sessionManager.beginChannelRestart?.(sessionId, options.reason || 'restart') || { ok: true };
+    if (!gate.ok) return { ok: false, error: gate.error || 'channel-busy', message: gate.message };
+    const release = () => sessionManager.endChannelRestart?.(sessionId);
+    const finish = value => { if (value && typeof value.then === 'function') return value.finally(release); release(); return value; };
+    try { return finish(restartSessionInner(sessionId, overrides, options)); } catch (error) { release(); throw error; }
+  }
+  function restartSessionInner(sessionId, overrides = null, options = {}) {
     if (ensureLaunchAuth && options.reason !== 'account-switch') {
       const old=sessionManager.getSession(sessionId);
       if (old) return ensureLaunchAuth(old.kind,{...old,...overrides,model:sessionModelId(old)})
@@ -1197,12 +1321,49 @@ function registerSessionIpc(ipcMain, deps) {
       return { ok: false, error: 'session-not-found', message: '会话不存在或已经休眠' };
     }
     const nativeCodex = sessionManager.getNativeSession?.(sessionId) || sessionManager.getNativeCodex?.(sessionId);
+    const isNativeCodex = old.runtimeBackend === 'codex-app-server' || (nativeCodex && !nativeCodex.isCliProvider);
+    // agy 结构化（ACP）会话的 nativeCodex 也非空，但它的账号是 antigravityProfile：不走 Codex 换号那条要 codexProfile 的路（m14 实测 7/7 换号被拒）。
+    const isAcpSession = require('../../core/agent-runtime-mode').isAcpFamily(old);
+    const relaunchCodexAccount = options.reason === 'account-switch' && isNativeCodex && !isAcpSession;
+    if (relaunchCodexAccount) {
+      if (!overrides?.codexProfile || typeof options.guard !== 'function') {
+        return {ok:false,error:'account-switch-guard-required',message:'账号切换缺少目标账号或会话校验，未重启'};
+      }
+      if (!nativeCodex?.entry || nativeCodex.entry.refs !== 1 || nativeCodex.options?.sharedBroker === true) {
+        return {ok:false,error:'shared-codex',message:'原生进程尚未独占就绪，暂不能换号；请使用独占会话'};
+      }
+    }
+    // 结构化 Claude 改模型、思考档不重启：引擎的 set_model / effort 控制请求下一轮就生效（可提升第 1 条），
+    // 会话进程、历史和卡片都不动。只认模型与思考档；其他覆盖项（如 contextMax）随模型由引擎自己定。
+    const nativeClaude = claudeHotSwitchable(sessionId, overrides);
+    if (nativeClaude) {
+      return (async () => {
+        try {
+          const patch = {};
+          if (overrides.model && overrides.model !== sessionModelId(old)) {
+            if (!require('../../core/model-options').isClaudeModelSelection(overrides.model)) throw new Error('无法为当前 Claude 会话选择该模型');
+            await nativeClaude.setModel(overrides.model);
+            patch.currentModel = { id: overrides.model, displayName: overrides.model };
+          }
+          if (overrides.effort && overrides.effort !== old.effort && typeof nativeClaude.setEffort === 'function') {
+            await nativeClaude.setEffort(overrides.effort);
+            patch.effort = overrides.effort;
+          }
+          const updated = Object.keys(patch).length ? sessionManager.updateSessionMeta(sessionId, patch) : old;
+          if (!updated) throw new Error('模型已切换，但 Hub 元数据保存失败');
+          return { ok: true, hot: true, session: updated };
+        } catch (error) { return { ok: false, error: 'hot-switch-failed', message: '结构化会话就地切换模型失败：' + error.message }; }
+      })();
+    }
+    // ACP 会话按新账号 / 新模型重开（Antigravity 出错自愈）也走「休眠 → 按原会话恢复」的冷重启，恢复时按覆盖项重算账号与出口。
+    const channelCold = (!!sessionManager.isChannelManaged?.(sessionId) && (options.reason === 'account-switch' || !!overrides))
+      || (isAcpSession && !!overrides && ['account-switch', 'model-fallback'].includes(options.reason));
     // PTY 跑的 Codex 与 Claude 一样按原生会话 id 恢复；只有 App Server 会话在这里重连。
-    if (overrides && (old.runtimeBackend === 'codex-app-server' || old.runtimeBackend === 'claude-stream-json' || (nativeCodex && !nativeCodex.isCliProvider) || sessionManager.getNativeClaude?.(sessionId))) {
+    if (!channelCold && overrides && ((!relaunchCodexAccount && isNativeCodex) || old.runtimeBackend === 'claude-stream-json' || sessionManager.getNativeClaude?.(sessionId))) {
       return { ok: false, error: 'restart-overrides-unsupported', message: '原生后端会话不支持按新模型重启' };
     }
-    const relaunchAcp = options.relaunch === true && old.runtimeBackend === 'acp';
-    if (old.purpose !== 'xresearch-research' && !relaunchAcp && (old.runtimeBackend === 'codex-app-server' || (nativeCodex && !nativeCodex.isCliProvider))) {
+    const relaunchAcp = options.relaunch === true && require('../../core/agent-runtime-mode').isAcpFamily(old);
+    if (!channelCold && old.purpose !== 'xresearch-research' && !relaunchAcp && isNativeCodex && !relaunchCodexAccount) {
       const native = nativeCodex;
       if (!native) return {ok:false,error:'unmanaged-codex',message:'旧 Codex 进程尚未接管；请先在原会话结束工作并关闭，再恢复'};
       return native.reconnect({useLaunchAccount:true}).then(()=>sessionManager.getSession(sessionId))
@@ -1211,7 +1372,7 @@ function registerSessionIpc(ipcMain, deps) {
     if (old.purpose === 'xresearch-research') {
       return { ok: false, error: 'protected-session', message: '扩展研究任务不能从这里重启' };
     }
-    const native = sessionManager.getNativeClaude?.(sessionId);
+    const native = channelCold ? null : sessionManager.getNativeClaude?.(sessionId);
     if (native) {
       return native.reconnect({ stopActive: true }).then(() => sessionManager.getSession(sessionId))
         .catch(error => ({ ok: false, error: 'native-reconnect-failed', message: error.message }));
@@ -1237,14 +1398,23 @@ function registerSessionIpc(ipcMain, deps) {
       // 随后旧进程退出又按「用户关闭」发出 session-closed，会话连卡片带记录一起被抹掉。
       // 改走休眠：群聊成员身份与卡片都保留，等收尾完成再按原会话恢复。
       if (options.guard && !options.guard()) return {ok:false,notSwitched:true,message:'会话状态已改变，未切换账号'};
-      const suspended = sessionManager.suspendSession(sessionId, { reason: options.reason === 'account-switch' ? 'account-switch' : 'restart' });
+      const suspended = sessionManager.suspendSession(sessionId, { reason: options.reason === 'account-switch' ? 'account-switch' : 'restart', force: options.force === true });
       if (!suspended || !suspended.ok) {
         return { ok: false, error: suspended?.error || 'restart-suspend-failed',
           message: `会话重启失败：${suspended?.message || '无法停止旧进程'}` };
       }
-      return waitForSessionGone(sessionManager, sessionId).then((gone) => {
+      const claudeSwitch = options.reason === 'account-switch' && old.runtimeBackend === 'claude-stream-json';
+      const exitWait = claudeSwitch ? {
+        timeoutMs: 20000,
+        retryAfterMs: 8000,
+        onRetry: () => sessionManager.retrySuspendTerminate?.(sessionId),
+      } : undefined;
+      return waitForSessionGone(sessionManager, sessionId, exitWait).then(async (gone) => {
         if (!gone) return { ok: false, error: 'restart-exit-timeout', message: '会话重启失败：旧进程迟迟未退出，稍后可从休眠恢复' };
-        if (options.guard && !options.guard({allowSuspended:true})) return {ok:false,message:'账号切换已取消，会话已保留为休眠状态'};
+        if (options.guard && !options.guard({allowSuspended:true})) return {ok:false,notSwitched:true,message:'账号切换已取消，会话已保留为休眠状态'};
+        if (channelCold && claudeSwitch && options.beforeResume) {
+          Object.assign(resumeMeta, await options.beforeResume());
+        }
         return Promise.resolve(resumeSession(resumeMeta, {skipLaunchAuth:options.reason === 'account-switch'})).then((fresh) => (
           fresh || { ok: false, error: 'resume-failed', message: '原生会话恢复失败' }
         ));
@@ -1264,6 +1434,8 @@ function registerSessionIpc(ipcMain, deps) {
       ...(old.title ? { title: old.title } : {}),
       cwd: old.cwd,
       meetingId: old.meetingId || undefined,
+      // 负责人 #1359 P1-1：无原生历史重启重建时带上「AI 驱动只走终端」
+      ...(old.aiTerminalOnly ? { aiTerminalOnly: true } : {}),
       ...(old.workspaceLabel ? { workspaceLabel: old.workspaceLabel } : {}),
       ...(old.pinned ? { pinned: true } : {}),
       ...(old.bottomed ? { bottomed: true } : {}),

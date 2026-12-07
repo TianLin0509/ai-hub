@@ -94,6 +94,112 @@ function presentNext(doc, state) {
     finish(false);
   }
 }
-function showHubAlert(message, options) { return requestDialog(message, { ...options, confirm: false }); }
+// （有 ×、不抢焦点、不遮罩，12 秒自动消失；options.sticky 时常驻到手动关）。二选一、危险操作确认仍用 confirmHubAction。
+function showHubAlert(message, options = {}) {
+  try {
+    const key = 'hub-alert:' + JSON.stringify([String(message), options.title || '']);
+    showHubErrorNotice(message, { ...options, key, level: options.danger ? 'error' : (options.level || 'info'), timeoutMs: options.sticky ? 0 : (options.timeoutMs ?? 12000) });
+  } catch (error) { console.error('[ui-feedback] notice unavailable:', message, error); }
+  return Promise.resolve(true);
+}
 function confirmHubAction(message, options) { return requestDialog(message, { ...options, confirm: true }); }
-module.exports = { showHubAlert, confirmHubAction, noticeContent };
+
+// 不遮罩、不 focus()、不 inert，始终有 ×；同 key 去重；默认 12 秒自动消失（timeoutMs:0 常驻）。
+// dismissKey 给了就多一个「不再提示」，持久记在 localStorage。
+const NOTICE_MUTE_PREFIX = 'hub-notice-muted:';
+function noticeMuted(dismissKey, storage) {
+  if (!dismissKey) return false;
+  try { return (storage || globalThis.localStorage)?.getItem(NOTICE_MUTE_PREFIX + dismissKey) === '1'; } catch { return false; }
+}
+function muteNotice(dismissKey, storage) {
+  try { (storage || globalThis.localStorage)?.setItem(NOTICE_MUTE_PREFIX + dismissKey, '1'); } catch {}
+}
+function showHubNotice(options = {}) {
+  const opts = typeof options === 'string' ? { text: options } : options;
+  const doc = opts.document || (typeof document !== 'undefined' ? document : null);
+  if (!doc?.body) { console.warn('[ui-feedback] notice unavailable:', opts.title || '', opts.text || ''); return null; }
+  if (noticeMuted(opts.dismissKey, opts.storage)) return null;
+  const key = opts.key ? String(opts.key) : '';
+  const existing = doc.getElementById('hub-notice-stack');
+  if (key && existing) {
+    const old = [...existing.children].find(el => el.dataset && el.dataset.noticeKey === key);
+    if (old && old._hubNoticeClose) old._hubNoticeClose(true);
+  }
+  // 去重可能刚把空栈移走，这里再取一次。
+  let stack = doc.getElementById('hub-notice-stack');
+  if (!stack) {
+    stack = doc.createElement('div'); stack.id = 'hub-notice-stack'; stack.className = 'hub-notice-stack';
+    stack.setAttribute('aria-live', 'polite');
+    doc.body.appendChild(stack);
+  }
+  const make = (tag, cls, text) => {
+    const el = doc.createElement(tag); if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  };
+  const card = make('section', 'hub-notice' + (opts.level ? ' hub-notice-' + opts.level : ''));
+  card.setAttribute('role', opts.level === 'error' ? 'alert' : 'status');
+  if (key) card.dataset.noticeKey = key;
+  let timer = null, closed = false;
+  const close = (replaced) => {
+    if (closed) return;
+    closed = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    card.remove();
+    if (!stack.children.length) stack.remove();
+    if (!replaced && typeof opts.onClose === 'function') { try { opts.onClose(); } catch {} }
+  };
+  card._hubNoticeClose = close;
+  // ESC 只在焦点落在卡片里时关闭：不全局拦 Esc（终端里 Esc 是中断 CLI 的键）。
+  card.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); close(); } });
+  const x = make('button', 'hub-notice-close', '×');
+  x.type = 'button'; x.title = '关闭'; x.setAttribute('aria-label', '关闭提示');
+  x.addEventListener('click', () => close());
+  card.append(x);
+  if (opts.title) card.append(make('strong', 'hub-notice-title', opts.title));
+  if (opts.text) card.append(make('p', 'hub-notice-text', String(opts.text)));
+  if (opts.detail) {
+    const details = make('details', 'hub-notice-details');
+    details.append(make('summary', '', '查看技术详情'), make('pre', '', String(opts.detail)));
+    card.append(details);
+  }
+  const actions = Array.isArray(opts.actions) ? opts.actions.filter(a => a && a.label) : [];
+  if (actions.length || opts.dismissKey) {
+    const row = make('div', 'hub-notice-actions');
+    for (const action of actions) {
+      const btn = make('button', 'hub-button' + (action.primary ? ' hub-button-primary' : ''), action.label);
+      btn.type = 'button';
+      if (action.disabled) btn.disabled = true;
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try { if (typeof action.onClick === 'function') await action.onClick(); }
+        catch (error) { console.error('[ui-feedback] notice action failed:', error); }
+        if (action.keepOpen) btn.disabled = false; else close();
+      });
+      row.append(btn);
+    }
+    if (opts.dismissKey) {
+      const mute = make('button', 'hub-button hub-button-quiet', opts.dismissLabel || '不再提示');
+      mute.type = 'button';
+      mute.addEventListener('click', () => { muteNotice(opts.dismissKey, opts.storage); close(); });
+      row.append(mute);
+    }
+    card.append(row);
+  }
+  stack.appendChild(card);
+  const timeoutMs = opts.timeoutMs == null ? 12000 : Number(opts.timeoutMs);
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => close(), timeoutMs);
+    // 鼠标停在卡片上时不让它跑掉。
+    card.addEventListener('mouseenter', () => { if (timer) { clearTimeout(timer); timer = null; } });
+    card.addEventListener('mouseleave', () => { if (!timer && !closed) timer = setTimeout(() => close(), Math.min(timeoutMs, 4000)); });
+  }
+  return { element: card, close: () => close() };
+}
+// 报错改走角落卡片：沿用 noticeContent 的人话正文与技术详情。
+function showHubErrorNotice(message, options = {}) {
+  const content = noticeContent(message, options);
+  return showHubNotice({ ...options, title: options.title || content.title, text: content.body, detail: content.detail, level: options.level || 'error' });
+}
+module.exports = { showHubAlert, confirmHubAction, noticeContent, showHubNotice, showHubErrorNotice, noticeMuted, muteNotice };

@@ -14,8 +14,22 @@ function expanded(value, home) {
   return path.resolve(/^~(?:[\\/]|$)/.test(text) ? path.join(home, text.slice(1)) : text);
 }
 // Resolve existing ancestors too: a not-yet-created profile can sit below a junction.
+// 2026-12-02 卡顿排查：额度面板每列一个账号要解析全部账号目录（账号数的平方次 realpath），
+// Windows 上每次几毫秒，主进程一轮被占 0.7–1.7 秒。只读列表用 batch 包起来，同一轮里同一路径只解析一次；
+// 启动、登录等单次解析不走缓存，目录链接一变立刻按新的算。
+let physicalScope = null;
+function batch(fn) {
+  if (physicalScope) return fn();
+  physicalScope = new Map();
+  try { return fn(); } finally { physicalScope = null; }
+}
 function physical(value) {
   const target = path.resolve(value);
+  if (!physicalScope) return physicalUncached(target);
+  if (!physicalScope.has(target)) physicalScope.set(target, physicalUncached(target));
+  return physicalScope.get(target);
+}
+function physicalUncached(target) {
   try { return fs.realpathSync.native(target); } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     const parent = path.dirname(target);
@@ -211,4 +225,4 @@ function usageScope(config, id, env = process.env) { return publicAuthInfo(resol
 // Config keeps hidden rows (storedProfiles) so a removed built-in stays removed; lists use normalizeProfiles.
 const storedProfiles = allProfiles;
 module.exports = {exitFields, visibleSelection, normalizeProfiles, storedProfiles, resolveProfile, connectionId, applyProfileEnv, assertProfileEnv,
-  assertSubscriptionConfig, profileForSession, tokenFile, accountLabel, credentialIdentity, publicAuthInfo, usageScope, SSH_FILE_MARKER};
+  assertSubscriptionConfig, profileForSession, tokenFile, accountLabel, credentialIdentity, publicAuthInfo, usageScope, batch, SSH_FILE_MARKER};

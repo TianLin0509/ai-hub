@@ -153,6 +153,7 @@ function indexProgressModel(status = {}) {
     discovering: '正在发现会话',
     migrating_legacy_cache: '正在迁移旧索引',
     indexing: '正在解析会话',
+    compacting: '正在整理索引',
   }[status.phase] || '正在建立本地索引';
   return {
     visible,
@@ -356,9 +357,13 @@ function createGlobalSessionSearch(options) {
     if (liveRegion) liveRegion.textContent = String(text || '');
   }
 
+  // 搜索进程空闲 3 分钟会退出（2026-12-02），下一次搜索先冷启动约 1 秒。
+  const LOADING_TEXT = '正在载入搜索…';
   function statusDescription(status) {
     const stats = status && status.index || {};
+    if (status && status.searchProcess === 'starting' && status.ready) return LOADING_TEXT;
     if (status && status.lastError && !status.ready) return status.lastError;
+    if (status && status.refreshing && status.phase === 'compacting' && status.ready) return '正在整理索引 · 可照常搜索';
     if (status && status.refreshing) {
       const done = Number(status.indexedSources) || 0;
       const total = Number(status.totalSources) || 0;
@@ -409,7 +414,7 @@ function createGlobalSessionSearch(options) {
       }
       if (repeat && isOpen()) {
         if (statusTimer) clearTimeoutFn(statusTimer);
-        statusTimer = setTimeoutFn(() => refreshStatus({ repeat: true }), status?.refreshing?450:3000);
+        statusTimer = setTimeoutFn(() => refreshStatus({ repeat: true }), status?.refreshing || status?.searchProcess === 'starting' ? 450 : 3000);
       }
       return status;
     } catch (error) {
@@ -510,6 +515,7 @@ function createGlobalSessionSearch(options) {
 
   async function loadProjectLibrary() {
     const sequence = ++projectLoadSequence;
+    const prevSelected = projectSelect.value;
     projectSelect.setAttribute('aria-busy', 'true');
     try {
       const response = await ipcRenderer.invoke('workspace:prepared-projects', { searchRoots: true });
@@ -518,15 +524,19 @@ function createGlobalSessionSearch(options) {
       projectLibrary = response.items.filter(item => item && projectPathKey(item.path) && typeof item.name === 'string');
       projectLoadError = '';
       renderProjectLibrary();
-      // Membership may change when projects/worktrees were added between opens.
-      if(reader.hidden) scheduleSearch();
-      else newResults.hidden=false;
+      // 未启用项目筛选时不重跑防抖搜索，避免打开搜索/归档弹窗后已渲染首屏结果在百毫秒后闪空
+      if (prevSelected || projectSelect.value) {
+        if (reader.hidden) scheduleSearch();
+        else newResults.hidden = false;
+      }
     } catch (error) {
       if (sequence !== projectLoadSequence || !isOpen()) return;
       projectLibrary = [];
       projectLoadError = `项目库读取失败：${error.message}。重新打开可重试。`;
-      if(reader.hidden) scheduleSearch();
-      else newResults.hidden=false;
+      if (prevSelected || projectSelect.value) {
+        if (reader.hidden) scheduleSearch();
+        else newResults.hidden = false;
+      }
       renderProjectLibrary();
       announce(projectNote.textContent);
     } finally {
@@ -712,6 +722,25 @@ function createGlobalSessionSearch(options) {
   }
 
   async function performSearch({ immediate = false } = {}) {
+    // 搜索请求发出后立刻问一次状态（主进程直接返回缓存，不等子进程）：搜索进程正在冷启动就马上
+    async function showLoadingIfCold(seq, answered) {
+      let status = null;
+      try { status = await ipcRenderer.invoke('get-session-search-status'); } catch { return; }
+      if (answered() || seq !== searchSequence || !isOpen() || status?.searchProcess !== 'starting') return;
+      renderStatus(status);
+      if (statusTimer) clearTimeoutFn(statusTimer);
+      statusTimer = setTimeoutFn(() => refreshStatus({ repeat: true }), 450);
+      summaryRoot.firstElementChild.textContent = LOADING_TEXT;
+      summaryRoot.lastElementChild.textContent = results.length ? '先显示标题结果' : '';
+      if (!results.length) {
+        resultsRoot.replaceChildren(createStaticEmpty(document, {
+          title: LOADING_TEXT,
+          detail: '搜索进程空闲后会自动退出以节省内存，再次搜索要先载入索引，约 1 秒。',
+          busy: true,
+        }));
+      }
+      announce(LOADING_TEXT);
+    }
     if(searchTimer) {clearTimeoutFn(searchTimer);searchTimer=null;}
     const request={...searchRequest()};
     const seq=++searchSequence;request.requestId=String(seq);
@@ -732,7 +761,10 @@ function createGlobalSessionSearch(options) {
     try {
       let cursor=null;
       do {
-        const response=await ipcRenderer.invoke('search-past-sessions',{...request,...(cursor?{cursor}:{})});
+        let answered=false;
+        const pending=ipcRenderer.invoke('search-past-sessions',{...request,...(cursor?{cursor}:{})});
+        if(!cursor) void showLoadingIfCold(seq,()=>answered);
+        const response=await pending.finally(()=>{answered=true;});
         if(seq!==searchSequence || !isOpen()) return;
         if(response?.error) throw new Error(response.error);
         renderResults(response||{});
@@ -918,7 +950,7 @@ function createGlobalSessionSearch(options) {
       await openHit(hit, { focus: !!focus, preview });
     } catch (error) {
       console.warn('[session-search] open hit failed:', error);
-      require('./ui-feedback').showHubAlert(`打开历史会话失败：${error && error.message ? error.message : String(error)}`);
+      require('./ui-feedback').showHubErrorNotice(`打开历史会话失败：${error && error.message ? error.message : String(error)}`, { key: 'open-history-failed' });
     }
   }
 

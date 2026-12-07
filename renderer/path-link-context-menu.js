@@ -69,7 +69,16 @@ function createPathLinkContextMenuController({
     }
   }
 
-  function resolveTarget(rawPath, ownerCwd) {
+  function stripLocalLineSuffix(raw, { colonOnly = false } = {}) {
+    const str = String(raw || '');
+    const re = colonOnly ? /:\d+(?::\d+|-\d+)?$/ : /(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)$/i;
+    const m = re.exec(str);
+    if (!m) return str.trim();
+    const base = str.slice(0, m.index).trim();
+    return /^[\\/]?[A-Za-z]$/.test(base) ? str.trim() : base;
+  }
+
+  function resolveTarget(rawPath, ownerCwd, { anchorAlreadyStripped = false } = {}) {
     if (!rawPath) return null;
     let trimmed = String(rawPath).trim();
     if (!trimmed) return null;
@@ -77,17 +86,29 @@ function createPathLinkContextMenuController({
       return { absPath: trimmed, isUrl: true };
     }
     // If already an absolute Windows path or POSIX absolute, no cwd needed.
+    // Note: fileURLToPath strips URL #fragments natively while decoding %23 into
+    // literal '#' in the filename, so do NOT run stripLocalLineSuffix again on decoded file URLs.
+    let fromFileUrl = false;
     if (/^file:/i.test(trimmed)) {
+      fromFileUrl = true;
       try { trimmed = fileURLToPath(trimmed); } catch (_) { return null; }
     }
     const cwd = ownerCwd || getActiveCwd?.() || getSessionCwd(getActiveSessionId());
-    const full = normalizeLocalPathForOpen(trimmed, cwd, false);
+    let full = normalizeLocalPathForOpen(trimmed, cwd, false);
+    if (!fromFileUrl) {
+      const stripped = stripLocalLineSuffix(trimmed, { colonOnly: anchorAlreadyStripped });
+      if (stripped && stripped !== trimmed) {
+        let exactExists = false;
+        try { exactExists = Boolean(full && require('fs').existsSync(full)); } catch (_) {}
+        if (!exactExists) full = normalizeLocalPathForOpen(stripped, cwd, false) || full;
+      }
+    }
     if (!full) return null;
     return { absPath: full, isUrl: false, cwd };
   }
 
-  function open(rawPath, x, y, ownerCwd) {
-    const t = resolveTarget(rawPath, ownerCwd);
+  function open(rawPath, x, y, ownerCwd, opts = {}) {
+    const t = resolveTarget(rawPath, ownerCwd, opts);
     if (!t) return false;
     currentTarget = t;
 
@@ -111,8 +132,8 @@ function createPathLinkContextMenuController({
     menuEl.style.top = `${y}px`;
     requestAnimationFrameFn(() => {
       const rect = menuEl.getBoundingClientRect();
-      if (rect.right > window.innerWidth) menuEl.style.left = `${x - rect.width}px`;
-      if (rect.bottom > window.innerHeight) menuEl.style.top = `${y - rect.height}px`;
+      if (rect.right > window.innerWidth) menuEl.style.left = `${Math.max(8, x - rect.width)}px`;
+      if (rect.bottom > window.innerHeight) menuEl.style.top = `${Math.max(8, y - rect.height)}px`;
     });
     return true;
   }
@@ -161,23 +182,28 @@ function createPathLinkContextMenuController({
     document.addEventListener('contextmenu', (e) => {
       if (!e.target || !e.target.closest) return;
       let rawPath = null;
+      let anchorAlreadyStripped = false;
       const ownerCwd = e.target.closest('[data-cwd]')?.dataset.cwd
         || getSessionCwd(e.target.closest('[data-session-id]')?.dataset.sessionId);
-      // Priority 1: explicit rt-file-link anchor (path-link.js wrapped)
+      // Priority 1: explicit rt-file-link anchor (already decoded & #L-stripped at wrap time)
       const rtLink = e.target.closest('a.rt-file-link');
       if (rtLink) {
         rawPath = rtLink.dataset.path;
+        anchorAlreadyStripped = true;
       } else {
         // Marked anchors also include file URLs and explicit relative paths.
         const httpLink = e.target.closest('a[href]');
         if (httpLink && !httpLink.closest('#preview-body')) {
           const href = httpLink.getAttribute('href') || '';
-          if (/^https?:\/\//i.test(href)) rawPath = href;
-          else rawPath = classifyLocalPathHref(href, ownerCwd || getActiveCwd?.() || getSessionCwd(getActiveSessionId()))?.openPath;
+          if (/^https?:\/\//i.test(href) || /^file:/i.test(href)) rawPath = href;
+          else {
+            rawPath = classifyLocalPathHref(href, ownerCwd || getActiveCwd?.() || getSessionCwd(getActiveSessionId()))?.openPath;
+            anchorAlreadyStripped = true;
+          }
         }
       }
       if (!rawPath) return;
-      const opened = open(rawPath, e.clientX, e.clientY, ownerCwd);
+      const opened = open(rawPath, e.clientX, e.clientY, ownerCwd, { anchorAlreadyStripped });
       if (opened) {
         e.preventDefault();
         e.stopPropagation();
@@ -192,9 +218,15 @@ function createPathLinkContextMenuController({
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && menuEl.style.display === 'block') {
+        e.preventDefault();
+        e.stopPropagation();
         close();
       }
-    });
+    }, true);
+
+    document.addEventListener('scroll', () => {
+      if (menuEl.style.display === 'block') close();
+    }, true);
 
     for (const btn of menuEl.querySelectorAll('.context-menu-item')) {
       btn.addEventListener('click', async () => {

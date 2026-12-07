@@ -58,6 +58,7 @@ const RESUME_META_FIELDS = [
   'recentArtifacts',
   'userRenamed',
   'autoTitleGenerated',
+  'autoTitleControlRechecked',
   'branchSourceSessionId',
   'branchIndex',
   'branchAutoTitlePending',
@@ -70,6 +71,16 @@ const RESUME_META_FIELDS = [
   // 已读异常与通知已读同义：renderer reload / Hub restart 后也不能重新播报
   // 同一条历史断连；真正的新失败由 transcript occurrenceId 重新升起。
   '_connectionIssueAck',
+  'channelPrimary',
+  'channel',
+  'channelFence',
+  'channelManual',
+  'channelEpoch',
+  'channelHandoff',
+  // AI 派活 / 收过 AI 消息的 Antigravity 会话此后只走终端（#1359 P1-1）：只增不减，渲染层漏带或带 false 都不抹掉。
+  'aiTerminalOnly',
+  // Antigravity 卡片里选的权限档（W-E）：重启后终端与结构化都沿用，渲染层漏带时不丢（否则进终端静默升成全自动）。
+  'agyPermissionMode',
 ];
 const PTY_CLEARED_FIELDS = new Set(['runtimeBackend', 'nativeRuntime', 'nativeConfig']);
 
@@ -116,10 +127,11 @@ function mergeResumeMetaFields(list, previousSessions) {
     // PTY 会话故意把原生后端与快照置空（isCodexSession 靠它们区分）。原生时代的
     // 会话在 PTY 里恢复后若继承旧值，落盘记录会仍是原生后端，重启后被当成原生会话。
     const ptyOwned = newSession.agentRuntime === 'pty';
+    const structuredPrimary = (newSession.channelPrimary || oldSession.channelPrimary) === 'structured';
     for (const field of RESUME_META_FIELDS) {
-      if (ptyOwned && PTY_CLEARED_FIELDS.has(field)) continue;
-      if (field === 'userRenamed' && oldSession.userRenamed === true) {
-        newSession.userRenamed = true;
+      if (ptyOwned && PTY_CLEARED_FIELDS.has(field) && !(structuredPrimary && field === 'nativeConfig')) continue;
+      if ((field === 'userRenamed' || field === 'aiTerminalOnly') && oldSession[field] === true) {
+        newSession[field] = true;
         continue;
       }
       if (newSession[field] == null && oldSession[field] != null) {
@@ -276,13 +288,17 @@ function handlePersistSessions(list, meetingList, deps) {
         transcriptPath:live.transcriptPath,
       });
     }
-    if (live && ['codex-app-server','acp'].includes(live.runtimeBackend)) {
+    if (live && live.channelPrimary) {
+      for (const key of ['channelPrimary', 'channel', 'channelFence', 'channelManual', 'channelEpoch', 'channelHandoff']) session[key] = live[key] ?? null;
+      if (live.channelPrimary === 'structured' && live.nativeConfig) session.nativeConfig = live.nativeConfig;
+    }
+    if (live && require('../../core/agent-runtime-mode').isEventStreamBackend(live.runtimeBackend)) {
       session.runtimeBackend = live.runtimeBackend;
       session.nativeRuntime = require('../../core/codex-native-runtime.js').persistNativeRuntime(live);
       session.codexSid = live.codexSid;
       session.codexApprovalPolicy = live.codexApprovalPolicy;
       session.codexSandbox = live.codexSandbox;
-      if(live.runtimeBackend==='acp') {
+      if(require('../../core/agent-runtime-mode').isAcpFamily(live)) {
         session.acpSid=live.acpSid;session.acpProfileId=live.acpProfileId;session.acpCapabilities=live.acpCapabilities;
       }
       if (live.codexSharedControl?.role === 'viewer') sharedViewerIds.add(session.hubId);
@@ -295,10 +311,11 @@ function handlePersistSessions(list, meetingList, deps) {
   let removedEntities = 0;
 
   const newSessionIds = new Set(list.map(session => session && session.hubId).filter(Boolean));
-  for (const oldId of getLastPersistedSessionIds()) {
+  const lastIds = getLastPersistedSessionIds();
+  for (const oldId of lastIds) {
     if (!newSessionIds.has(oldId)) {
       const remove = () => {
-        stateStore.markRemovedSession(oldId);
+        stateStore.markRemovedSession(oldId, { explicit: false });
         sessionStore.deleteSessionFile(oldId);
         sessionStore.cancelDirty(oldId);
         removedEntities += 1;
@@ -314,6 +331,13 @@ function handlePersistSessions(list, meetingList, deps) {
       }
     }
   }
+  // 上一轮缺席、这一轮又回来的会话：撤销「缺席即删除」的标记，否则侧栏显示已关、hub 却叫不醒。
+  // 冷会话被界面拿去用了（点开、恢复、主进程拉起）：解冻，之后随 state.json 存盘（冷文件等写好再删）。
+  for (const id of newSessionIds) {
+    if (lastIds.has(id)) continue;
+    deps.sessionColdStore?.thaw(id);
+    stateStore.reviveSession?.(id);
+  }
   setLastPersistedSessionIds(newSessionIds);
 
   for (const session of list) {
@@ -325,6 +349,10 @@ function handlePersistSessions(list, meetingList, deps) {
       session.nativeConfig = authoritative.nativeConfig;
       session.ccSessionId = authoritative.ccSessionId;
     }
+    // 「此后走终端」只由主进程打（AI 派活 / 收到 AI 消息），渲染层不能把 true 写回 false。
+    if (authoritative?.aiTerminalOnly) session.aiTerminalOnly = true;
+    // Antigravity 权限档以主进程为准写盘（P0-4）：渲染层漏带时补上，否则 state.json 从没写过它，重启后静默回全自动。
+    if (typeof authoritative?.agyPermissionMode === 'string' && authoritative.agyPermissionMode) session.agyPermissionMode = authoritative.agyPermissionMode;
     // 接入方式只在主进程确定（缺 Key 不换线），渲染层漏带时以主进程为准。
     if (authoritative?.deepseekRoute && !session.deepseekRoute) session.deepseekRoute = authoritative.deepseekRoute;
     if (typeof authoritative?.codeagentModelPick === 'boolean') session.codeagentModelPick = authoritative.codeagentModelPick;
@@ -381,7 +409,9 @@ function handlePersistSessions(list, meetingList, deps) {
         || !persistentEntityEquals(meeting, previous);
       if (changed) {
         meeting.updatedAt = nowTs;
-        meetingStore.markDirty(meeting.id, meeting);
+        // 对话记录（_timeline / _cursors / _nextIdx）只由群聊管理器自己写；界面带回来的群聊对象可能是重启后还没加载的空记录，
+        // 这里一律不写记录字段（2026-12-03 数据丢失修复，见 core/meeting-store.js withoutUnloadedTimeline）。
+        meetingStore.markDirty(meeting.id, { ...meeting, _timelineLoaded: false });
         changedMeetings += 1;
       } else {
         meeting.updatedAt = previous.updatedAt;
@@ -410,10 +440,20 @@ function registerPersistenceIpc(ipcMain, deps) {
     await deps.stateStore.flushPending();
     return { ok: true };
   });
-  ipcMain.handle('get-dormant-sessions', () => ({
-    sessions: deps.getLastPersistedSessions(),
-    wasCleanShutdown: deps.bootWasClean,
-  }));
+  // 冷热分离（core/session-cold-store.js）：界面启动只拿热会话；冷会话在搜索 /「已收起」里按轻量摘要列出，点开再按 id 取完整记录。
+  ipcMain.handle('get-dormant-sessions', () => {
+    const cold = deps.sessionColdStore;
+    const all = deps.getLastPersistedSessions();
+    return {
+      sessions: cold && cold.size() ? all.filter(s => !s || !cold.isCold(s.hubId)) : all,
+      wasCleanShutdown: deps.bootWasClean,
+    };
+  });
+  ipcMain.handle('cold-sessions:list', () => (deps.sessionColdStore ? deps.sessionColdStore.summaries() : []));
+  ipcMain.handle('cold-sessions:get', (_e, id) => {
+    const rec = deps.sessionColdStore?.get(String(id || ''));
+    return rec ? { ...rec } : null;
+  });
 
   // 增量保存（2026-11-18）：界面原来每 2 秒把全部会话（实测 2379 条、5.9 MB）整份发来。
   // 现在首次与每约 1 分钟发整份并带序号；其余只发变了的条目和顺序，这里在上一份上拼回完整列表，

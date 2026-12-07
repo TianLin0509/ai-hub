@@ -112,7 +112,7 @@
 }
 .assistant-handoff button {
   flex: none; height: 40px; padding: 0 20px; border: 0; border-radius: 8px;
-  color: #fff; background: var(--brand); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+  color: var(--brand-ink, #fff); background: var(--brand); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
 }
 .assistant-handoff button:disabled { opacity: .6; cursor: wait; }
 .assistant-handoff:focus-within { box-shadow: 0 0 0 3px var(--brand-tint); }

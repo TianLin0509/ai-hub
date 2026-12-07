@@ -88,6 +88,13 @@ class ClaudeSharedSession extends CodexSharedSession {
     return claudeTranscriptTurns(options.tailRecords?tailClaudeRecords(records,options.tailRecords):records);
   }
   historyPath(){return this.historyFile;}
+  // 卡片显示用的历史（2026-11-30 换号卡顿）：换号/分叉后新 id 的记录要等第一轮才写出、写全，
+  // 在它比分叉来源还小之前显示来源的历史（本轮进行中的内容另由内存里的实时记录补上），卡片不会被清空或缺页。
+  // 只用于显示，historyPath 语义不变。
+  displayHistoryPath(){
+    const turnActive=['starting','running','waiting'].includes(this.runtime?.state);
+    return require('./claude-native-history').displayHistoryFile(this.historyFile,this.options,this.sessionId,this,{turnActive});
+  }
   historyExclusions(){
     const excludeEntryIds=[],excludeMessageIds=[];
     for(const record of [...this.records.values(),...this.activities.records.values()]) {

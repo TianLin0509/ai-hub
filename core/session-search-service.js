@@ -23,6 +23,9 @@ const RECONCILE_YIELD_EVERY = 200;
 // 查询只占一个核、每次几十毫秒，不会让界面卡；后台建索引的大部分时间仍在低优先级。
 const INTERACTIVE_REQUESTS = new Set(['search', 'preview']);
 const INTERACTIVE_BOOST_HOLD_MS = 3000;
+const DEFAULT_IDLE_MS = 3 * 60_000;
+const DEFAULT_IDLE_SYNC_MS = 10 * 60_000;
+const USER_REQUESTS = new Set(['search', 'preview', 'transcript', 'memory-candidates', 'memory-export', 'refresh']);
 const PRIORITY = (os.constants && os.constants.priority) || {};
 
 class SessionSearchService {
@@ -56,11 +59,12 @@ class SessionSearchService {
     this._childBoosted = false;
     this._unboostTimer = null;
     this._requestTimeoutMs = Math.max(50, Number(options.requestTimeoutMs) || 180_000);
-    // 搜索要重新拉起进程、装内存目录、预热短词档（冷启动 1 秒以上），正是「隔一会儿再搜要等很久」
-    // 的主因；常驻多占的内存（最近 8 天提问约 16MB + SQLite 缓存）用户已同意。
-    // 仍可用 idleMs / HUB_SESSION_SEARCH_IDLE_MS 设一个正数恢复空闲退出（测试用）。
-    const idleMs = Number(options.idleMs ?? process.env.HUB_SESSION_SEARCH_IDLE_MS ?? 0);
+    // 空闲退出时长（见 DEFAULT_IDLE_MS）；idleMs / HUB_SESSION_SEARCH_IDLE_MS 设 0 恢复常驻。
+    const idleMs = Number(options.idleMs ?? process.env.HUB_SESSION_SEARCH_IDLE_MS ?? DEFAULT_IDLE_MS);
     this._idleMs = Number.isFinite(idleMs) && idleMs > 0 ? idleMs : 0;
+    const idleSyncMs = Number(options.idleSyncMs ?? process.env.HUB_SESSION_SEARCH_IDLE_SYNC_MS ?? DEFAULT_IDLE_SYNC_MS);
+    this._idleSyncMs = Number.isFinite(idleSyncMs) && idleSyncMs > 0 ? idleSyncMs : 0;
+    this._lastUserRequestAt = 0;
     this._idleTimer = null;
     this._idleStopping = null;
     this._childBusy = false;
@@ -81,7 +85,9 @@ class SessionSearchService {
     // its transcript several times a second, and each sync walks every source
     // root and re-parses each changed transcript in full; unthrottled, the
     // child ran one sync after another and held a core plus the disk forever.
-    this._syncMinIntervalMs = Math.max(0, Number(options.syncMinIntervalMs ?? 10_000));
+    // 2026-12-02 卡顿排查：10 秒一轮时，60 多个在写的会话让队列永不清空，子进程平均常驻 0.36 个核、
+    // 每轮把活跃大会话（最大 57 MB）整份重算并重写聊天记录 md。改 60 秒：后台新内容晚约 1 分钟可搜到。
+    this._syncMinIntervalMs = Math.max(0, Number(options.syncMinIntervalMs ?? process.env.HUB_SESSION_SEARCH_SYNC_MS ?? 60_000));
     this._child = null;
     this._stderrTail = [];
     this._nextId = 0;
@@ -97,6 +103,8 @@ class SessionSearchService {
     this._maintenanceBusy = false;
     this._status = {
       phase: 'idle', ready: false, refreshing: false,
+      // 搜索进程：stopped 已退出（下一次搜索冷启动）/ starting 正在载入 / running 运行中。界面据此显示「正在载入搜索…」。
+      searchProcess: 'stopped',
       index: { sessions: 0, documents: 0, terms: 0, providers: {}, storage: 'sqlite-child-process' },
     };
     this._stats = { submitted: 0, completed: 0, workerRestarts: 0, failures: 0 };
@@ -126,11 +134,13 @@ class SessionSearchService {
 
   _armRequestTimeout(id, pending) {
     clearTimeout(pending.timer);
+    // 写线程整理索引期间（同步执行、不发心跳）排在它后面的请求放宽到 15 分钟，免得被误判卡死。
+    const timeoutMs = this._status.phase === 'compacting' ? Math.max(this._requestTimeoutMs, 15 * 60_000) : this._requestTimeoutMs;
     pending.timer = setTimeout(() => {
       if (this._pending.get(id) !== pending) return;
       const error = new Error(`Session search child did not respond for ${this._requestTimeoutMs}ms (${pending.type})`);
       this._handleFailure(error, this._child);
-    }, this._requestTimeoutMs);
+    }, timeoutMs);
     pending.timer.unref?.();
   }
 
@@ -138,22 +148,28 @@ class SessionSearchService {
     for (const [id, pending] of this._pending) this._armRequestTimeout(id, pending);
   }
 
+  _userIdle(now = Date.now()) {
+    return !this._idleMs || now - this._lastUserRequestAt >= this._idleMs;
+  }
+
+  // 按「最后一次请求」计时的话夜里永远退不掉。排队中的后台同步也不拦退出，它下次自己拉起进程。
   _armIdleTimer() {
     clearTimeout(this._idleTimer);
     this._idleTimer = null;
     if (!this._idleMs || this._closed || !this._child || this._idleStopping || this._pending.size
-        || this._maintenanceBusy || this._queuedSnapshot || this._status.refreshing || this._childBusy) return;
+        || this._maintenanceBusy || this._status.refreshing || this._childBusy) return;
+    const delay = Math.max(0, this._lastUserRequestAt + this._idleMs - Date.now());
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
-      if (this._closed || this._pending.size || this._maintenanceBusy || this._queuedSnapshot
+      if (this._closed || this._pending.size || this._maintenanceBusy
           || this._status.refreshing || this._childBusy) return;
       const child = this._child;
       this._child = null;
-      this._setStatus({ ...this._status, runtime: undefined });
+      this._setStatus({ ...this._status, runtime: undefined, searchProcess: 'stopped' });
       this._idleStopping = this._stopChild(child).catch(error => {
         this._setStatus({ ...this._status, lastError: error.message });
       }).finally(() => { this._idleStopping = null; });
-    }, this._idleMs);
+    }, delay);
     this._idleTimer.unref?.();
   }
 
@@ -162,7 +178,12 @@ class SessionSearchService {
     if (this._child) return this._child;
     if (this._closingChild) throw new Error('历史索引进程尚未确认退出，请稍后重试');
     this._childBusy = false;
-    this._setStatus({ ...this._status, phase: 'discovering', refreshing: true, lastError: null });
+    // 已有索引时冷启动只是「载入」，不是重新发现会话：不把界面切到建索引进度。
+    this._setStatus({
+      ...this._status,
+      ...(this._status.ready ? {} : { phase: 'discovering', refreshing: true }),
+      searchProcess: 'starting', lastError: null,
+    });
     this._stderrTail = [];
     const child = this._fork(this._childPath, [], {
       // Do not set cwd to __dirname: in packaged builds it points inside
@@ -232,7 +253,7 @@ class SessionSearchService {
 
   _handleMessage(message) {
     if (message && message.type === 'status') {
-      this._setStatus({ ...this._status, ...(message.status || {}) });
+      this._setStatus({ ...this._status, ...(message.status || {}), searchProcess: 'running' });
       this._childBusy = message.status?.runtime?.busy === true;
       this._touchPendingRequests();
       this._armIdleTimer();
@@ -276,7 +297,7 @@ class SessionSearchService {
     this._childBoosted = false;
     this._childBusy = false;
     this._stats.failures += 1;
-    this._setStatus({ ...this._status, ready: false, refreshing: false, phase: 'child_error', lastError: error.message });
+    this._setStatus({ ...this._status, ready: false, refreshing: false, phase: 'child_error', lastError: error.message, searchProcess: 'stopped' });
     for (const pending of this._pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(error);
@@ -284,8 +305,21 @@ class SessionSearchService {
     this._pending.clear();
   }
 
-  _request(type, payload = {}) {
-    if (this._idleStopping) return this._idleStopping.then(() => this._request(type, payload));
+  _request(type, payload = {}, { background = false } = {}) {
+    if (!background && USER_REQUESTS.has(type)) {
+      this._lastUserRequestAt = Date.now();
+      // 只往前提、不往后推：连续快速搜索不能把补录一直推迟。
+      if (this._queuedSnapshot && !this._maintenanceBusy && !this._backgroundHeld && !this._closed
+          && (!this._queueTimer || this._queueDueAt > Date.now() + 1500)) {
+        clearTimeout(this._queueTimer);
+        this._scheduleQueueFlush(1500);
+      }
+    }
+    if (this._idleStopping) {
+      // 进程正在退出（最多几秒）：界面此刻就该显示「正在载入搜索…」，不等退出完再说。
+      if (!background && USER_REQUESTS.has(type)) this._setStatus({ ...this._status, searchProcess: 'starting' });
+      return this._idleStopping.then(() => this._request(type, payload, { background }));
+    }
     clearTimeout(this._idleTimer);
     const id = ++this._nextId;
     return new Promise((resolve, reject) => {
@@ -339,21 +373,30 @@ class SessionSearchService {
   // not on each of the many file events that coalesce into that sync.
   queueRefresh(snapshot = {}, source = 'reconcile') {
     if(this._closed) return;
-    clearTimeout(this._idleTimer);
     this._queuedSnapshot = snapshot;
     this._queuedSources.add(String(source || 'reconcile'));
     if(this._backgroundHeld || this._queueTimer || this._maintenanceBusy) return;
     this._scheduleQueueFlush(400);
   }
 
+  _syncIntervalMs() {
+    if (this._child || !this._idleSyncMs || !this._userIdle()) return this._syncMinIntervalMs;
+    return Math.max(this._syncMinIntervalMs, this._idleSyncMs);
+  }
+
   _scheduleQueueFlush(minDelayMs) {
-    const delay=Math.max(minDelayMs,this._lastSyncStartedAt+this._syncMinIntervalMs-Date.now());
+    const delay=Math.max(minDelayMs,this._lastSyncStartedAt+this._syncIntervalMs()-Date.now());
+    this._queueDueAt=Date.now()+delay;
     this._queueTimer=setTimeout(()=>{this._queueTimer=null;void this._flushRefreshQueue();},delay);
     this._queueTimer.unref?.();
   }
 
   async _flushRefreshQueue() {
     if(this._closed || this._maintenanceBusy || !this._queuedSnapshot) return;
+    // 写线程正在整理索引：后台补录排在它后面只会干等，晚点再来。
+    if(this._status.phase==='compacting') { if(!this._queueTimer) this._scheduleQueueFlush(30_000); return; }
+    // 定时器排下时进程可能还在，等到点时它已空闲退出：按退出后的节奏重新排，不为后台同步立刻拉起。
+    if(Date.now()-this._lastSyncStartedAt<this._syncIntervalMs()) { if(!this._queueTimer) this._scheduleQueueFlush(400); return; }
     this._maintenanceBusy=true;
     this._lastSyncStartedAt=Date.now();
     const queued=this._queuedSnapshot;this._queuedSnapshot=null;this._queuedSources.clear();
@@ -361,7 +404,7 @@ class SessionSearchService {
     let snapshot=queued,retry=false;
     try {
       if(typeof queued==='function') snapshot=queued();
-      const status=await this.refresh(snapshot,{immediate:true});
+      const status=await this._request('refresh',{snapshot,force:false,immediate:true},{background:true});
       retry=status?.phase==='waiting_writer';
       if (!retry && status?.ready && !status?.lastError && !status?.staleSources && signature) {
         this._syncedSourceSignature = signature;
@@ -478,7 +521,7 @@ class SessionSearchService {
         'meetingId', 'currentModel', 'model', 'codexSessionsRoot', 'codexProfile',
         'antigravityProfile', 'antigravityProfileHome', 'antigravityProfileLabel',
         'lastMessageTime', 'lastCompletedAt', 'lastOutputPreview', 'ccSessionId',
-        'codexSid', 'createdAt', 'updatedAt',
+        'codexSid', 'createdAt', 'updatedAt', 'searchExcluded',
       ].map(key => [key, row[key] ?? null]))).sort((a, b) => String(a.hubId || a.id).localeCompare(String(b.hubId || b.id)));
       const signature = createHash('sha256').update(JSON.stringify({
         build: require('../package.json').version,

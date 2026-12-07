@@ -6,7 +6,10 @@ const { paintAccountMenu } = require('./composer-account-menu');
 
 function eligible(session) {
   return !!session && /^codex(?:-resume)?$/.test(session.kind || '')
-    && session.agentRuntime === 'pty' && !session.runtimeBackend && !!session.codexProfile
+    // 界面不按后端一刀切禁用（m10 #439）。
+    && (session.channelPrimary === 'structured' || session.runtimeBackend === 'codex-app-server'
+      || (session.agentRuntime === 'pty' && !session.runtimeBackend))
+    && !!session.codexProfile
     && session.codexProfile !== 'deepseek-api';
 }
 
@@ -45,7 +48,7 @@ function mountCodexAccountChip({ document: doc, tuningControls, sessionId, getSe
     const status = session?.codexSwitchStatus;
     const pending = isQueued(status) ? status.targetProfile : pendingProfile;
     const noteText = feedback?.message || (!options?.canSwitch && options?.reason) || status?.message || options?.reason
-      || (accountRisk.riskShown('codex', session?.codexProfile) ? '当前账号风控观察中：尽量少用，新任务建议用其他账号新建会话。' : '');
+      || accountRisk.currentNote('codex', session?.codexProfile);
     paintAccountMenu({ document: doc, menu, kind: 'codex', state: {
       accounts: options?.accounts || null, currentId: session?.codexProfile, pendingId: pending,
       canSwitch: !!options?.canSwitch, disabledAll: inFlight || isSwitching(status),

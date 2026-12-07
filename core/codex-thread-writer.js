@@ -34,7 +34,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $rows = New-Object System.Collections.ArrayList
-foreach ($c in (Get-CimInstance Win32_Process -Filter "Name='codex.exe'")) {
+foreach ($c in (Get-CimInstance Win32_Process -Filter "Name='codex.exe'" -Property ProcessId,CommandLine)) {
   [void]$rows.Add([PSCustomObject]@{
     pid = [int]$c.ProcessId
     cmd = [string]$c.CommandLine

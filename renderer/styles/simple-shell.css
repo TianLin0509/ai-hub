@@ -1,0 +1,209 @@
+/*
+   1. 会话栏选方案 B：去掉项目下拉和「置顶 / 今天 / 3 天 / 网页」页签，按全队最近回复倒序排一列，中间插时间分隔；
+      *
+   2. 顶栏只留 AI Hub 图标和版本号，居中；PID 收进版本号悬停提示。
+   3. 输入框工具行只留 模型 / 推理 / 账号，后面接「问一下 · 简洁 · 后台 · 沉浸」；去掉语音、美化、折叠按钮。
+   结构改动在 session-list-renderer.js / renderer.js（dockSessionControls）/ assistant-overview-strip.js。 */
+
+/* ———————— 顶栏 ———————— */
+#app-toolbar #btn-toggle-navigation,
+#app-toolbar #btn-expand-sidebar,
+#app-toolbar #touch-tools,
+#app-toolbar #toolbar-actions,
+#app-toolbar #toolbar-more-wrap,
+#app-toolbar #session-layout-buttons,
+#app-toolbar > .ov-strip,
+#app-toolbar > .session-turn-speed,
+#app-toolbar > #backstage-control,
+#app-toolbar > #btn-session-immersive { display: none !important; }
+/* 2026-11-29 第二轮（参照公司版标题栏方案 B）：左边「图标 + AI Hub + 版本号」，宽度与下面「功能导航 + 会话栏」一致
+   （--hub-main-left 由 renderer.js 量）；右边从主区左边缘起写当前会话名（点击改名）或页面名。 */
+#app-toolbar #hub-identity {
+  position: static; transform: none; order: -1; flex: none; box-sizing: border-box;
+  width: var(--hub-main-left, 300px); min-width: max-content; margin: 0; padding: 0 16px 0 4px;
+  display: inline-flex; align-items: center; justify-content: flex-start; gap: 7px; white-space: nowrap;
+}
+#app-toolbar #hub-identity strong { font-size: 14px; font-weight: 700; }
+/* 深色主题原来给左上角的导航 logo 留了 184px（d4-workspace.css）；品牌已在标题栏左边，这里统一从左边起，导航 logo 不再单独浮在左上角。 */
+:root[data-theme] body #app-toolbar.app-toolbar { padding-left: 10px; }
+:root[data-theme] body .rail-logo { display: none; }
+#app-toolbar #toolbar-crumb { display: flex !important; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: none; }
+#app-toolbar #toolbar-crumb :is(.crumb-workspace, .crumb-sep) { display: none !important; }
+#app-toolbar #toolbar-crumb .terminal-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--fg-strong); }
+#app-toolbar #toolbar-crumb .crumb-view-name { font-weight: 600; color: var(--fg-strong); }
+
+/* ———————— 会话栏：顶部一行 ———————— */
+:root body #session-sidebar .session-detail-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+#session-sidebar .session-detail-bar #btn-session-details { flex: none; }
+#session-sidebar .session-detail-bar .session-model-filter { flex: 0 1 96px; min-width: 0; }
+#session-sidebar .session-detail-bar .attention-jump { grid-column: auto; margin: 0 0 0 auto; flex: none; }
+#session-sidebar .session-detail-bar #btn-sidebar-wireless:not([hidden]) { flex: none; }
+
+/* ———————— 会话栏：时间分隔 ———————— */
+#session-list .session-time-group-header {
+  padding: 9px 8px 2px; font-size: 11px; line-height: 16px; color: var(--fg-muted);
+  letter-spacing: .02em; user-select: none;
+}
+#session-list .session-time-group-header:first-of-type { padding-top: 4px; }
+
+/* 没有成员的顶层会话和负责人对齐：左边留出折叠钮的位置（22px 钮 + 3px 间距）。 */
+:root[data-display-mode] body #session-list > .session-item.slim.slim:not(.front-pin):not(.meeting):not(.has-details),
+:root[data-display-mode] body #session-list > .session-item.slim.slim.has-details:not(.front-pin) > .sl-line1,
+:root[data-display-mode] body #session-list > .sidebar-group:not(.project-folder):not(.front-group) > .session-item.slim .sl-line1 { padding-left: 25px; }
+
+/* ———————— 负责人行：折叠钮右下角标成员数，右侧是时间 ———————— */
+#session-list .project-caret { position: relative; overflow: visible; }
+#session-list .project-caret .pj-caret-n {
+  position: absolute; right: -2px; bottom: 2px; min-width: 9px; padding: 0 1px; box-sizing: border-box;
+  border-radius: 3px; background: var(--surface-canvas, #fff);
+  font: 700 9px/10px "Segoe UI", var(--font-sans, sans-serif); font-style: normal; text-align: center;
+  color: var(--fg-muted); font-variant-numeric: tabular-nums; pointer-events: none;
+}
+#session-list .session-item.selected .project-caret .pj-caret-n { background: transparent; }
+#session-list .project-caret .pj-caret-n.running { color: var(--brand-text, #2f6fe0); }
+#session-list .project-caret .pj-caret-n.has-member-unread::after {
+  content: ''; position: absolute; right: -3px; top: -3px; width: 4px; height: 4px; border-radius: 50%; background: #9cc0fb;
+}
+#session-list .pj-chips { gap: 4px; }
+
+/* 时间：未读变蓝加粗，后面跟一个蓝点。 */
+#session-list .sl-time { font-variant-numeric: tabular-nums; }
+:root[data-display-mode] body #session-list .sl-time.has-unread.has-unread { color: var(--brand-text, #2f6fe0); font-weight: 700; text-decoration: none; border: 0; display: inline-flex; align-items: center; gap: 3px; }
+#session-list .sl-time.has-unread::after { content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--brand, #3478f6); }
+
+#session-list .front-group { margin: 2px 0 0; }
+#session-list .session-item.front-pin {
+  height: 30px; min-height: 30px; gap: 8px; padding: 0 8px 0 6px; border-color: transparent; background: transparent;
+}
+#session-list .session-item.front-pin:hover { border-color: transparent; background: var(--surface-hover, #f2f4f7); }
+#session-list .session-item.front-pin.selected { border-color: transparent; background: var(--brand-tint, #eef4ff); }
+#session-list .front-pin .fp-avatar { flex-basis: 20px; width: 20px; height: 20px; font-size: 11px; }
+#session-list .front-pin .fp-main { flex-direction: row; align-items: baseline; gap: 6px; }
+#session-list .front-pin .fp-line1 { flex: none; }
+#session-list .front-pin .fp-pin { display: none; }
+#session-list .front-pin .fp-sub { flex: 1; min-width: 0; }
+
+/* ———————— 概览条：前台下方一行 ———————— */
+#session-list .ov-strip-slot:empty { display: none; }
+#session-list .ov-strip-slot .ov-strip {
+  display: flex; width: 100%; box-sizing: border-box; margin: 2px 0 4px; height: 28px; overflow: hidden;
+}
+#session-list .ov-strip-slot .ov-strip-seg { padding: 0 6px; flex: none; }
+#session-list .ov-strip-slot .ov-strip-fold { margin-left: auto; flex: none; }
+
+/* ———————— 输入框 ———————— */
+/* 工具行只留 模型 / 推理 / 账号：工具、引用会话、场景、速度挡位不显示。 */
+.composer .composer-tools-toggle,
+.composer .composer-tools-popover,
+.composer .composer-secondary-actions,
+.composer .composer-scene,
+.composer .composer-speed { display: none !important; }
+/* 语音、美化、折叠按钮不显示（群聊和写作的输入框同样适用）。 */
+.voice-mic, .prompt-polish-tools, .composer-collapse, .composer-expand { display: none !important; }
+
+/* 「问一下 · 简洁 · 后台 · 沉浸」接在账号后面 */
+.composer-session-actions {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  margin-left: 4px; padding-left: 8px; border-left: 1px solid var(--border-subtle);
+}
+.composer-session-actions > * { flex: none; }
+.composer-session-actions .btw-ask-open,
+.composer-session-actions .concise-toggle,
+.composer-session-actions #btn-session-immersive {
+  height: 24px; padding: 0 8px; font-size: 12px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px;
+}
+.composer-session-actions .btw-ask-open svg { width: 13px; height: 13px; }
+.composer-session-actions #backstage-control { position: relative; display: inline-flex; align-items: center; }
+.composer-session-actions #backstage-control[hidden] { display: none; }
+/* 「文件」文件夹图标（2026-12-03 #300）：接在「后台」后面，只放图标（工具行窄，文件管理一开主区就变窄），文字在悬停提示里；文件管理开着这个目录时显示按下态。 */
+.composer-session-actions { position: relative; padding-right: 3px; } /* btn-zoom 的点击热区 ::after 外扩 3px，留出来免得工具行多出横向滚动条 */
+.composer-session-actions .composer-files-btn {
+  box-sizing: border-box; width: 28px !important; min-width: 28px; height: 24px; padding: 0 !important; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; gap: 0;
+}
+.composer-session-actions .composer-files-btn svg { width: 13px; height: 13px; flex: none; }
+.composer-session-actions .composer-files-btn.active { background: var(--brand-tint, #e7eefb); color: var(--brand, #3065bd); }
+.composer-session-actions .composer-files-btn.is-busy { opacity: .6; cursor: progress; }
+.composer-session-actions .composer-files-btn:disabled { opacity: .45; cursor: not-allowed; }
+/* 工具行放不下时「问一下」「后台」只留图标（renderer.js fitComposerSessionActions 加 is-compact）。 */
+.composer-session-actions.is-compact .btw-ask-open > span,
+.composer-session-actions.is-compact #btn-backstage > span { display: none; }
+.composer-session-actions.is-compact .btw-ask-open { box-sizing: border-box; width: 28px !important; padding: 0 !important; gap: 0 !important; justify-content: center; }
+.composer-session-actions.is-compact #btn-backstage { padding: 0 6px; }
+.composer-files-hint {
+  position: fixed; transform: translateY(-100%); z-index: 1000; max-width: 420px; padding: 6px 10px; border-radius: 6px;
+  background: var(--surface-raised, #fff); color: var(--fg-default, #1f2328); border: 1px solid var(--border-subtle, #d0d7de);
+  box-shadow: 0 4px 14px rgba(0,0,0,.12); font-size: 12px; line-height: 1.5; white-space: normal; word-break: break-all;
+}
+.composer-session-actions #backstage-control .backstage-menu { bottom: calc(100% + 6px); top: auto; }
+
+/* 状态行：生成速度在最右。 */
+.composer-status .terminal-title-input { height: 18px; font-size: 11px; max-width: 40%; }
+.composer-status .session-turn-speed { margin-left: auto; flex: none; white-space: nowrap; font-size: 11px; color: var(--fg-muted); }
+.composer-session-actions #backstage-control:not([hidden]) {
+  height: 24px; box-sizing: border-box; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-raised, #fff); overflow: visible;
+}
+.composer-session-actions #btn-backstage {
+  height: 22px; padding: 0 4px 0 7px; border: 0; background: transparent; box-shadow: none;
+  display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 400; line-height: 1;
+}
+.composer-session-actions #btn-backstage svg { width: 13px; height: 13px; flex: none; }
+.composer-session-actions #btn-backstage[aria-pressed="true"] { color: var(--brand-text, #2f6fe0); }
+.composer-session-actions #btn-backstage-menu { height: 22px; width: 18px; padding: 0; border: 0; background: transparent; display: inline-flex; align-items: center; justify-content: center; }
+.composer-session-actions #btn-backstage-menu svg { width: 10px; height: 10px; }
+
+/* ———————— 主页背景（2026-11-29，参照公司版默认背景 p4）———————— */
+/* DeepSeek 拟人·回眸耳机：浅色主题用白天版，深色主题（dark / frost）用夜景版；图贴右下，左缘和上缘渐隐进底色。
+   人物在右侧，所以入口卡和问候改成靠左竖排，不挡脸。 */
+.home-workbench { overflow: hidden; }
+.home-welcome { position: relative; overflow: hidden; background: transparent; }
+.home-bg-layer {
+  position: absolute; right: 0; bottom: 0; width: 100%; aspect-ratio: 16 / 9; pointer-events: none; z-index: 0;
+  background: url('../assets/home-bg/ai-p4-light.jpg') 78% 35% / cover no-repeat;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24%), linear-gradient(to right, transparent 0, #000 30%);
+  -webkit-mask-composite: source-in; mask-composite: intersect;
+}
+:root:is([data-theme='dark'], [data-theme='frost']) .home-bg-layer { background-image: url('../assets/home-bg/ai-p4-dark.jpg'); }
+.home-welcome > :not(.home-bg-layer) { position: relative; z-index: 1; }
+.home-welcome-body { width: min(440px, calc(100% - 80px)); margin: 0 0 0 56px; }
+.home-welcome-portals { grid-template-columns: 1fr; }
+.home-welcome .home-welcome-portal { min-height: 0; padding: 18px 22px 18px 76px; box-shadow: 0 6px 22px rgba(0, 0, 0, .10); }
+.home-welcome .home-welcome-portal .home-welcome-icon { position: absolute; left: 22px; top: 50%; transform: translateY(-50%); margin: 0; }
+.home-welcome .home-welcome-portal strong { margin-top: 0; }
+.home-welcome .home-welcome-arrow { top: 50%; bottom: auto; transform: translateY(-50%); }
+
+/* 底栏整条不再显示：账号余量、网络（VPN / 网速 / IP / 国内线路）不显示；CPU / GPU / 内存 / 硬盘挪到标题栏右上角，窗口按钮左边（renderer.js 搬节点）。 */
+:root body #hub-system-footer { display: none !important; }
+:root:root:root { --hub-footer-height: 0px !important; }
+:root body #app-toolbar > #sidebar-strip {
+  display: flex !important; flex: none; flex-direction: row; align-items: center; height: 100%; min-height: 0; box-sizing: border-box; margin: 0 6px 0 auto; padding: 0; border: 0; background: transparent;
+  -webkit-app-region: no-drag; visibility: visible; pointer-events: auto;
+}
+:root body #app-toolbar > #sidebar-strip .strip-network,
+:root body #app-toolbar > #sidebar-strip .strip-mini-track { display: none !important; }
+:root body #app-toolbar > #sidebar-strip .strip-resources { display: flex; align-items: center; gap: 12px; height: 100%; padding: 0; border: 0; flex: none; }
+:root body #app-toolbar > #sidebar-strip .strip-resource {
+  display: inline-flex; align-items: baseline; gap: 4px; height: auto; padding: 0; border: 0; background: transparent;
+  font-size: 12px; color: var(--fg-muted); white-space: nowrap; cursor: default;
+}
+:root body #app-toolbar > #sidebar-strip .strip-resource b { font: 700 12px/1 var(--font-mono, Consolas, monospace); color: var(--fg-strong); font-variant-numeric: tabular-nums; }
+:root body #app-toolbar > #sidebar-strip .strip-resource.strip-disk { cursor: pointer; }
+:root body #app-toolbar > #sidebar-strip .strip-resource-high b { color: var(--status-warning, #c77700); }
+:root body #app-toolbar > #sidebar-strip .strip-resource-critical b { color: var(--status-danger, #d13438); }
+/* 助理页会把标题栏其余元素藏起来，资源读数照常显示 */
+body.assistant-page-open #app-toolbar > #sidebar-strip { visibility: visible !important; pointer-events: auto !important; }
+/* 会话名不限长度：标题栏剩多少就显示多少 */
+#app-toolbar #toolbar-crumb { flex: 1 1 auto; }
+
+/* 输入框工具行：「简洁」永远开（按钮不显示）、「沉浸」去掉、「后台」只留一个按钮（不要下拉选项）。 */
+.composer-session-actions .concise-toggle,
+.composer-session-actions #btn-session-immersive,
+.composer-session-actions #btn-backstage-menu { display: none !important; }
+.composer-session-actions #btn-backstage { padding-right: 8px; }
+/* 账号按钮：只写两个剩余百分比，不写 5h / 7d，不画细线条 */
+.cac-quota { grid-auto-columns: auto; column-gap: 6px; }
+.cac-quota .cq-cell[data-cq-window]::before,
+.cac-quota .cq-meter { display: none !important; }
+.cac-quota .cq-cell { padding-bottom: 0; }

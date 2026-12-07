@@ -17,6 +17,8 @@ const {
   codexAgentMessageEventFromRecord,
 } = require('./transcript-payload-utils.js');
 const { searchableUserText } = require('./synthetic-user-filter.js');
+const { isTeamMessage } = require('../renderer/team-notice-identity.js');
+const { assistantContextDisplay } = require('./assistant-context-display.js');
 
 function normalizePath(value) {
   if (!value) return '';
@@ -35,7 +37,8 @@ const CODEX_SEARCH_PROJECTION_VERSION = 4;
 // 已经入库的源永远不会重新解析**。2026-08-28 给 user 文档加了注入清洗，
 // 必须靠这个版本号把全量源顶掉重来。以后再改文本投影就 +1。
 // v2：Claude 由尾部 4MB 改为流式读完整文件；剥掉 Hub 附加的梦境索引。
-const SEARCH_TEXT_PROJECTION_VERSION = 4; // v4（2026-11-18）：脚本调用的 claude -p 记录退出搜索，旧段并入当前会话。
+const SEARCH_TEXT_PROJECTION_VERSION = 5; // v4（2026-11-18）：脚本调用的 claude -p 记录退出搜索，旧段并入当前会话。
+// （聊天记录 md 照旧保留），组队成员与 hub 子会话、脚本调用的 codex exec 记录整段不进搜索池。
 const PROJECTION_SUFFIX = `:utext-v${SEARCH_TEXT_PROJECTION_VERSION}`;
 
 function readBoundedJsonlTailText(filePath, maxBytes = DEFAULT_SEARCH_SOURCE_READ_BYTES, fsRef = fs) {
@@ -216,6 +219,7 @@ function metadataSignature(meta) {
     antigravityProfile: meta.antigravityProfile || null, antigravityProfileHome: meta.antigravityProfileHome || null,
     antigravityProfileLabel: meta.antigravityProfileLabel || null,
     lastMessageTime: meta.lastMessageTime || null, lastCompletedAt: meta.lastCompletedAt || null,
+    searchExcluded: meta.searchExcluded === true,
   });
 }
 
@@ -743,7 +747,10 @@ function titleOnlySourceFromDescriptor(descriptor, options = {}) {
     key: descriptor.key,
     signature: String(options.signature || descriptor.signature || ''),
     stale: options.stale === true,
-    searchable: descriptor.type === 'meeting' || !session.meetingId,
+    // 成员会话走「文件过大 / 解析失败」兜底时同样不进搜索池（2026-12-02 审查）。
+    ...(descriptor.hubSession && descriptor.hubSession.searchExcluded === true
+      ? { searchable: false, hiddenReason: 'member' }
+      : { searchable: descriptor.type === 'meeting' || !session.meetingId }),
     session,
     docs: [{
       id: 'title', eventId: 'title', scope: 'title', role: 'title',
@@ -779,6 +786,33 @@ function toolText(toolCall) {
   return toolMetaText(parts.join(' '));
 }
 
+// （renderer/team-notice-identity.js），搜索沿用同一套判定，再补几类卡片不折叠的固定程序文本。
+const HUB_ASSISTANT_OPEN = '[AI_HUB_ASSISTANT_CONTEXT_V1]';
+const TERMINAL_KEY_NOISE = /\[13;5u/g;
+const PROGRAM_USER_TEXT = [
+  /^（Hub 提示：[^\n]{0,200}）\s*$/, // 上下文自动压缩后的续跑提示
+  /^## 负责人追加指示（msg-[\w-]+）/, // 组队负责人追加给成员的指示
+  /^【团队消息 \d+ 条】/, // 2026-11 以前的旧团队消息标题（不带「 · 」）
+];
+function searchUserText(raw) {
+  let value = String(raw || '');
+  if (value.includes(HUB_ASSISTANT_OPEN)) {
+    const shown = assistantContextDisplay(value, 'hub-assistant');
+    if (shown) value = shown.autoTask ? '' : shown.userText;
+    else {
+      // 记录里信封被截断、JSON 不完整（实测 13 条）：直接取 userText 字段；取不到就整条不收。
+      const match = value.match(/"userText":("(?:[^"\\]|\\.)*")/);
+      try { value = match ? JSON.parse(match[1]) : ''; } catch { value = ''; }
+    }
+  }
+  value = value.replace(TERMINAL_KEY_NOISE, '');
+  return searchableUserText(value);
+}
+function isProgramInjectedUserText(text) {
+  const value = String(text || '').trimStart();
+  return isTeamMessage(value) || PROGRAM_USER_TEXT.some(pattern => pattern.test(value));
+}
+
 function docsFromTurns(turns, title, provider) {
   const docs = [{ id: 'title', eventId: 'title', scope: 'title', role: 'title', text: title, ordinal: -1, timestamp: 0 }];
   (turns || []).forEach((turn, ordinal) => {
@@ -788,8 +822,12 @@ function docsFromTurns(turns, title, provider) {
     // <system-reminder>、群聊脚手架这些当成 user 消息写进 transcript，搜索命中
     // 它们纯属噪声（用户 2026-08-28 反馈：搜「梦境」命中的是注入的 AGENTS.md 正文）。
     // 复用卡片视图那套判定，保证「搜到的」和「看到的」是同一份文本。
-    const text = isUser ? searchableUserText(turn.text) : String(turn.text);
+    // 前台助理的定时任务回合、取不出原话的残缺信封：搜索不收，但聊天记录 md 照旧保留原来那份文字。
+    const searchText = isUser ? searchUserText(turn.text) : String(turn.text);
+    const text = searchText || (isUser ? searchableUserText(turn.text) : '');
     if (!text) return;
+    // 但仍留在 docs 里给聊天记录 md（引用会话、语音背景读它），由 searchExcluded 标记区分。
+    const programInjected = isUser && (!searchText || isProgramInjectedUserText(text));
     const eventId = String(turn.id || `${turn.role || 'turn'}-${ordinal}`);
     // Parsers that know source line numbers order text by its last source line.
     const start = Number.isFinite(turn.sourceIndex) ? turn.sourceIndex : ordinal;
@@ -802,6 +840,7 @@ function docsFromTurns(turns, title, provider) {
       text,
       ordinal: end,
       timestamp: Number(turn.tsEnd || turn.ts) || 0,
+      ...(programInjected ? { searchExcluded: true } : {}),
     });
     if (Array.isArray(turn.toolCalls)) {
       turn.toolCalls.forEach((call, toolIndex) => {
@@ -848,6 +887,8 @@ function codexCommentaryDocFromRecord(record, ordinal) {
   const eventId = `codex-commentary-${record.timestamp || ordinal}-${shortHash(event.text)}`;
   return {
     id: eventId, eventId, scope: 'assistant', role: 'assistant', speaker: 'Codex · 中间输出',
+    // 过程播报（「我先看看…」）不是最终回答：留在聊天记录 md，不进搜索索引（2026-12-02）。
+    searchExcluded: true,
     text: event.text, ordinal,
     timestamp: event.completedAt || (record.timestamp ? new Date(record.timestamp).getTime() : 0),
   };
@@ -945,9 +986,11 @@ function parseCodexDescriptor(descriptor, options = {}) {
     ? { ...doc, speaker: `${providerLabel(descriptor.provider)} · 中间输出` }
     : doc));
   if (docs[0]) docs[0].timestamp = session.updatedAt;
+  const codexSource = typeof meta.source === 'string' ? meta.source.toLowerCase() : '';
+  const scripted = !descriptor.hubSession && (codexSource === 'exec' || codexSource === 'mcp');
   return {
     key: descriptor.key, signature: descriptor.signature, session, docs,
-    searchable: !session.meetingId,
+    searchable: !session.meetingId && !scripted,
     truncatedByReadGuard: false,
   };
 }
@@ -1196,7 +1239,22 @@ function parseMeetingDescriptor(descriptor, maps, options = {}) {
   return { key: descriptor.key, signature: descriptor.signature, session, docs, searchable: true };
 }
 
+// 组队成员、hub session new 建出的子会话（主进程在快照里标 searchExcluded，判定见 core/session-hierarchy.js）
+// 第一句固定是派活模板开头（实测 273 个 Antigravity 会话），按它认作子 Agent，整段不进搜索池。
+const SUBAGENT_PROMPT = /^你是\s*Claude\s*调用的子代理/;
 function parseSourceDescriptor(descriptor, maps, options = {}) {
+  const parsed = parseSourceDescriptorByType(descriptor, maps, options);
+  if (parsed && descriptor.hubSession && descriptor.hubSession.searchExcluded === true) {
+    return { ...parsed, searchable: false, hiddenReason: 'member' };
+  }
+  if (parsed && !descriptor.hubSession && parsed.searchable !== false) {
+    const firstUser = (parsed.docs || []).find(doc => doc && doc.scope === 'user' && doc.text);
+    if (firstUser && SUBAGENT_PROMPT.test(String(firstUser.text).trimStart())) return { ...parsed, searchable: false };
+  }
+  return parsed;
+}
+
+function parseSourceDescriptorByType(descriptor, maps, options = {}) {
   if (descriptor.type === 'claude') return parseClaudeDescriptor(descriptor, options);
   if (descriptor.type === 'codex') return parseCodexDescriptor(descriptor, options);
   if (descriptor.type === 'meeting') return parseMeetingDescriptor(descriptor, maps, options);
@@ -1216,7 +1274,7 @@ function titleOnlySources(maps, representedHubIds, representedMeetingIds) {
   for (const session of maps.sessions) {
     const hubId = hubIdOf(session);
     const provider = providerForHubSession(session);
-    if (!hubId || representedHubIds.has(hubId) || session.meetingId) continue;
+    if (!hubId || representedHubIds.has(hubId) || session.meetingId || session.searchExcluded === true) continue;
     // 已支持的 AI 即使没有历史解析器，也保留标题和已有末段摘要。
     // 这不是完整正文索引；PowerShell 等非 AI 类型不进入模型筛选。
     if (!isAiKind(provider)) continue;

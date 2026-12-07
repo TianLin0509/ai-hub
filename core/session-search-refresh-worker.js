@@ -11,5 +11,8 @@ parentPort.on('message',async message=>{
     }
     const status=await engine.refresh(message.snapshot,message.options);
     parentPort.postMessage({id:message.id,result:status});
+    // 先回结果，再整理：整理可能要几分钟，不能算在这次刷新请求里。
+    const plan=engine.pendingMaintenance;engine.pendingMaintenance=null;
+    if(plan) await new Promise(resolve=>setImmediate(()=>{engine.runMaintenance(plan);resolve();}));
   } catch(error) {parentPort.postMessage({id:message.id,error:error.message});}
 });

@@ -4,7 +4,10 @@ const path = require('path');
 const os = require('os');
 const ENGINE = 'antigravity';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const DEFAULT_MODEL = 'gemini-3.1-pro-high';
+// 2026-11-30：agy 1.5.14 已不提供 gemini-3.1-pro-*（实测清单为 gemini-4-* / gemini-3.8-flash-* / claude-* / gpt-oss），默认改为 agy 自己的默认 Neon High。
+const DEFAULT_MODEL = 'gemini-4-neon-high';
+const RETIRED_MODEL = /^gemini-3(?:\.\d+)?-pro(?:-(?:minimal|low|medium|high|xhigh|max))?$/i;
+const isRetiredModel = model => RETIRED_MODEL.test(String(model || '').trim());
 const quote = value => "'" + String(value).replace(/'/g, "''") + "'";
 function home(env = process.env) { return env.AI_HUB_ANTIGRAVITY_HOME || env.CLAUDE_HUB_HOME_DIR || env.USERPROFILE || env.HOME || os.homedir(); }
 function configRoot(env = process.env) { return path.join(home(env), '.gemini', 'antigravity-cli'); }
@@ -35,7 +38,9 @@ function cliEnv(env = process.env, proxy = require('./hub-config').getConfig().p
   return out;
 }
 function isAntigravity(session = {}) {
-  return session.geminiProjectHash === ENGINE || /[\\/]antigravity-cli[\\/]brain[\\/]/i.test(session.transcriptPath || session.resumeTranscriptPath || '');
+  return session.runtimeBackend === 'agy-acp'
+    || session.geminiProjectHash === ENGINE
+    || /[\\/]antigravity-cli[\\/]brain[\\/]/i.test(session.transcriptPath || session.resumeTranscriptPath || '');
 }
 const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/i;
 function parseModelEffort(modelId) {
@@ -74,8 +79,11 @@ function launchArgs(opts = {}) {
     throw new Error('这是旧 Gemini CLI 历史，可继续查看；请新建 Antigravity 会话，旧会话 ID 不能直接迁移。');
   // Hub runs every agent unattended (Codex/Claude also bypass approvals); a tool
   // review prompt would stall group-chat members that must write answer files.
-  const args = ['--dangerously-skip-permissions'];
-  if (opts.settingsFile) {
+  // 用户在卡片里选了询问类权限档（W-E）、本人进真实终端时：不跳过权限确认，按所选模式启动。
+  // AI 驱动的终端轮次与未选过的会话保持全自动（由调用方按 aiTerminalOnly 决定是否传 permissionMode）。
+  const ask = ['default', 'accept-edits', 'auto', 'plan'].includes(opts.permissionMode);
+  const args = ask ? ['--mode', opts.permissionMode] : ['--dangerously-skip-permissions'];
+  if (!ask && opts.settingsFile) {
     args.push('--mode', 'accept-edits', '--settings', String(opts.settingsFile));
   }
   const model = opts.model || DEFAULT_MODEL;
@@ -130,14 +138,18 @@ function latestConversation(env = process.env) {
   }
   return best;
 }
-function launchCommand(opts, env = process.env) {
+// 终端会话的完整参数（含 bypass settings 文件）。PowerShell 那一行（launchCommand）和直接起 agy（core/agy-pty-launch）
+// 都从这里取，两条路径的参数不会走样。
+function launchArgsFor(opts, env = process.env) {
   require('./antigravity-subscription-profiles').assertProfileEnv(env);
   let settingsFile = opts?.settingsFile === false ? '' : (opts?.settingsFile || '');
   if (!settingsFile && opts?.settingsFile !== false) {
     try { settingsFile = ensureBypassSettingsFile(env); } catch {}
   }
-  const args = launchArgs(settingsFile ? { ...opts, settingsFile } : opts);
-  return ' & ' + [resolveCommand(env), ...args].map(quote).join(' ') + '\r\n';
+  return launchArgs(settingsFile ? { ...opts, settingsFile } : opts);
+}
+function launchCommand(opts, env = process.env) {
+  return ' & ' + [resolveCommand(env), ...launchArgsFor(opts, env)].map(quote).join(' ') + '\r\n';
 }
 function eventsFile(dataDir, id) {
   if (!/^[\w-]+$/.test(id)) throw new Error('Hub session ID 无效');
@@ -281,4 +293,4 @@ function runCli(command, args, env, timeout = 15000, {platform = process.platfor
     }, timeout);
   });
 }
-module.exports = {ENGINE, UUID, DEFAULT_MODEL, EFFORT_SUFFIX, BYPASS_SETTINGS, parseModelEffort, inferContextWindow, home, configRoot, resolveCommand, cliEnv, runCli, backgroundEnv, noBrowserDir, windowsCmdLine, ensureWorkspaceTrusted, ensureBypassSettingsFile, latestConversation, isAntigravity, launchArgs, launchCommand, eventsFile, receiptsFile, migrateConfiguration, installHooks};
+module.exports = {ENGINE, UUID, DEFAULT_MODEL, RETIRED_MODEL, isRetiredModel, EFFORT_SUFFIX, BYPASS_SETTINGS, parseModelEffort, inferContextWindow, home, configRoot, resolveCommand, cliEnv, runCli, backgroundEnv, noBrowserDir, windowsCmdLine, ensureWorkspaceTrusted, ensureBypassSettingsFile, latestConversation, isAntigravity, launchArgs, launchArgsFor, launchCommand, eventsFile, receiptsFile, migrateConfiguration, installHooks};

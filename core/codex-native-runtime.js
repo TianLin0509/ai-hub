@@ -12,7 +12,8 @@ function isCodexSession(session) {
   return !session.runtimeBackend && session.agentRuntime !== 'pty' && !!session.nativeRuntime
     && (session.kind === 'codex' || session.kind === 'codex-resume');
 }
-function isNativeSession(session) { return isCodexSession(session) || session?.runtimeBackend === 'acp'; }
+// ACP 一族（千问 / 智谱 / DeepSeek provider 与 Antigravity agy-acp）都是事件流型原生会话。
+function isNativeSession(session) { return isCodexSession(session) || require('./agent-runtime-mode').isAcpFamily(session); }
 function createNativeRuntime(epoch = 1, label = 'Codex') {
   return { state:'unknown', connection:'connecting', epoch, revision:0,
     threadId:null, turnId:null, startedAt:0, completedAt:0, observedAt:0,
@@ -30,7 +31,7 @@ function requestSummary(request, label = 'Codex') {
 }
 function nativeRuntimeTruth(session) {
   const r = session && session.nativeRuntime;
-  const source = session?.runtimeBackend === 'acp' ? 'acp' : BACKEND;
+  const source = require('./agent-runtime-mode').isAcpFamily(session) ? 'acp' : BACKEND;
   const label = require('./native-ui-labels').nativeUiLabel(session);
   if (session && session.status === 'dormant') {
     return { ...r, state:'dormant', source, confidence:'authoritative', expiresAt:0, sequence:r?.revision,
@@ -49,7 +50,7 @@ function nativeRuntimeTruth(session) {
 }
 function nativeUnfinished(session) {
   const r = nativeRuntimeTruth(session);
-  return r.state === 'running' || r.state === 'waiting';
+  return ['starting', 'running', 'waiting'].includes(r.state);
 }
 // File handoff consumers use the same authoritative execution snapshot. A
 // transcript's final text is deliberately not evidence that execution ended.
@@ -67,11 +68,12 @@ function acceptNativeSnapshot(local, incoming) {
   if (old && (next.epoch < old.epoch
       || (next.epoch === old.epoch && next.revision < old.revision))) return false;
   local.runtimeBackend = incoming.runtimeBackend || BACKEND;
-  if (incoming.runtimeBackend === 'acp') {
+  if (require('./agent-runtime-mode').isAcpFamily(incoming)) {
     local.acpSid = incoming.acpSid;
     local.acpProfileId = incoming.acpProfileId;
     local.acpCapabilities = incoming.acpCapabilities;
     local.acpConfigOptions = incoming.acpConfigOptions;
+    if (incoming.acpCommands) local.acpCommands = incoming.acpCommands;
   }
   local.nativeRuntime = next;
   if (incoming.codexSharedControl) local.codexSharedControl = incoming.codexSharedControl;
@@ -102,7 +104,7 @@ function persistNativeRuntime(data) {
   // Requests belong to the live transport; never restore approval buttons.
   return { ...r, connection:'disconnected', requests:[], waitingFlags:[],
     state:TERMINAL.has(r.state) ? r.state : 'unknown', lastKnownState:r.state,
-    reason:data.runtimeBackend==='acp'?'Hub 已重新启动，等待核对原生 Harness 会话':'Hub 已重新启动，等待核对 Codex 会话' };
+    reason:require('./agent-runtime-mode').isAcpFamily(data)?'Hub 已重新启动，等待核对原生 Harness 会话':'Hub 已重新启动，等待核对 Codex 会话' };
 }
 function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 function reduceNativeRuntime(previous, event, label = 'Codex') {
@@ -137,6 +139,7 @@ function reduceNativeRuntime(previous, event, label = 'Codex') {
     if (n.cancellation) n.cancellation = null;
     n.completedAt = Number.isFinite(turn.completedAt) ? turn.completedAt * 1000 : now;
     n.requests = []; n.waitingFlags = [];
+    n.terminalApprovalPending=false;
     n.reason = turn.error && turn.error.message || null;
     remember(turn.id);
     return true;
@@ -155,12 +158,28 @@ function reduceNativeRuntime(previous, event, label = 'Codex') {
     if (n.cancellation) n.cancellation = { ...n.cancellation, status:'unknown' };
     n.connection = 'disconnected';
     n.reason = event.reason || label+' 连接已断开，状态待核对';
+    // 登录失效（ACP -32000 等）单独标出，界面据此给「去终端登录」，而不是一句冷报错（差距清单 #19）。
+    n.authRequired = event.authRequired === true;
     if (!TERMINAL.has(n.state)) n.state = 'unknown';
     n.requests = []; n.waitingFlags = [];
+  } else if (event.type === 'transport') {
+    n.transport=event.transport;n.transportFallback=event.fallback;n.hotAttachAvailable=event.transport==='ws';
+  } else if (event.type === 'terminal-approval') {
+    n.terminalApprovalPending=!!event.pending;
+    if(event.pending){n.reason='终端里有待确认';n.requests=[];}
+    else if(p.terminalApprovalPending)n.reason=null;
+  } else if (event.type === 'terminal-draining') {
+    n.terminalTurnDraining=!!event.pending;
   } else if (event.type === 'history-storage') {
     n.sqliteHome = event.sqliteHome;
   } else if (event.type === 'submission') {
     n.submission = event.submission;
+  } else if (event.type === 'permission-choice') {
+    // Antigravity 结构化会话的权限档（bypass 全自动 / default / accept-edits / auto / plan），卡片旁切换器显示用。
+    n.permissionChoice = event.mode || undefined;
+  } else if (event.type === 'mcp-auth') {
+    // /mcp 或登录回执里发现的、需要先登录的 MCP 服务（只存名字和登录进度，供卡片旁给「登录」按钮）。
+    n.mcpAuth = Array.isArray(event.servers) && event.servers.length ? event.servers : undefined;
   } else if (event.type === 'empty-recovery') {
     n.emptyRecovery = event.recovery;
   } else if (event.type === 'configuration') {
@@ -172,6 +191,7 @@ function reduceNativeRuntime(previous, event, label = 'Codex') {
     n.threadId = thread.id;
     n.connection = 'connected';
     n.reason = null;
+    n.authRequired = false;
     const turns = thread.turns || [];
     const last = turns[turns.length - 1];
     const status = thread.status || {};
@@ -252,7 +272,9 @@ function reduceNativeRuntime(previous, event, label = 'Codex') {
   if (n.cancellation?.status === 'pending' && n.connection === 'connected' && !TERMINAL.has(n.state)) {
     n.state = 'running'; n.requests = []; n.waitingFlags = [];
     n.reason = '正在停止，等待原生 Harness 确认';
-  }
+  }else if(n.terminalApprovalPending)n.reason='终端里有待确认';
+  else if(n.terminalTurnDraining && ['running','waiting'].includes(n.state))n.reason='终端那一轮还在收尾';
+  if(TERMINAL.has(n.state) || n.state==='idle')n.terminalTurnDraining=false;
   if (same({ ...n, observedAt:p.observedAt, revision:p.revision }, p)) return p;
   n.observedAt = now;
   n.revision = p.revision + 1;

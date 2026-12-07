@@ -7,6 +7,9 @@ const { MODEL_OPTIONS_BY_KIND, modelOptionsFor } = require('../core/model-option
 
 const MODEL_KINDS = new Set(Object.keys(MODEL_OPTIONS_BY_KIND).filter(require('../core/distribution').kindAllowed));
 const deepseekProfile = require('../core/deepseek-claude-profile.js');
+// 上次建群用的成员、目录、场景与负责人开关（2026-12-02「启动中心可选项都沿用上次」）。
+const lastGroup = require('./launch-last-group.js');
+const _launchStorage = () => (typeof localStorage !== 'undefined' ? localStorage : null);
 // 2026-10-22：新建入口里 DeepSeek 默认使用 DSH；旧 Codex / Claude Code
 // 接入只留给历史会话恢复，ChatGPT 网页路由也不再作为新建成员出现。
 const LEGACY_DEEPSEEK_KINDS = new Set(['deepseek', 'deepseek-claude']);
@@ -43,6 +46,10 @@ let _projectLibraryError = null;
 let _projectLibraryLoading = null;
 let _projectLibraryOpen = false;
 let _creating = false;
+// 从「上次建群」恢复的成员原始配置：模型清单异步到了以后，用户还没动过成员就按完整清单重新套一次，
+// 免得清单没到时被回落成默认、把记住的模型冲掉。
+let _restoredSlotSpecs = null;
+let _slotsTouched = false;
 let _presentation = { embedded: false, onCreated: null };
 // AI 编排模式：成员 1 当负责人，用户预先选定工作成员，负责人安排其分工与参与阶段。
 let _orchestrationOn = false;
@@ -519,6 +526,11 @@ function _orchestrationPayload() {
 }
 
 function _bindEvents() {
+  // 用户动过任何成员设置（换 AI、模型、档位，加减成员）：之后不再用记忆覆盖。
+  const markTouched = () => { _slotsTouched = true; };
+  _modalEl.querySelector('.mcm-slots').addEventListener('change', markTouched, true);
+  _modalEl.querySelector('.mcm-slots').addEventListener('click', event => { if (event.target.closest('[data-remove-member]')) markTouched(); }, true);
+  _modalEl.querySelector('#mcm-add-member').addEventListener('click', markTouched, true);
   _modalEl.querySelector('.mcm-close').addEventListener('click', closeMeetingCreateModal);
   _modalEl.querySelector('.mcm-cancel').addEventListener('click', closeMeetingCreateModal);
   _modalEl.querySelector('.mcm-create').addEventListener('click', (event) => {
@@ -625,6 +637,15 @@ async function _onCreate() {
       ...(orchestration ? { orchestration } : {}),
     });
     if (!meeting || !meeting.id) throw new Error('create-meeting returned empty meeting');
+    try {
+      lastGroup.remember(_launchStorage(), {
+        slots: _groupSlots,
+        workspaceMode: _meetingWorkspaceMode,
+        workspace: _meetingWorkspace,
+        sceneHint,
+        orchestration: !!orchestration,
+      });
+    } catch (error) { console.warn('[meeting-create] 记住上次建群配置失败：', error && error.message); }
     const onCreated = _presentation.onCreated;
     closeMeetingCreateModal();
     if (typeof onCreated === 'function') {
@@ -681,12 +702,34 @@ function openMeetingCreateModal(mode = 'general', options = {}) {
     onCreated: typeof options.onCreated === 'function' ? options.onCreated : null,
   };
   _clearError();
+  // 接着用上次建群的配置；没有记录时和以前一样用默认成员、默认目录。
+  const remembered = lastGroup.recall(_launchStorage());
+  _restoredSlotSpecs = remembered && remembered.slots.length ? remembered.slots : null;
+  _slotsTouched = false;
   _orchestrationOn = false;
-  _setOrchestration(false);
   _resetMembers();
-  void _loadSceneHints();
-  _meetingWorkspaceMode = 'default';
-  _meetingWorkspace = null;
+  if (_restoredSlotSpecs) {
+    _groupSlots = _cloneSlots(_restoredSlotSpecs);
+    _renderSlots();
+  }
+  _setOrchestration(!!remembered?.orchestration);
+  void _loadSceneHints().then(() => {
+    const select = _modalEl && _modalEl.querySelector('#mcm-scene-hint');
+    if (select && remembered?.sceneHint && _sceneHints.some(s => s.id === remembered.sceneHint)) select.value = remembered.sceneHint;
+  });
+  _meetingWorkspaceMode = remembered?.workspaceMode || 'default';
+  _meetingWorkspace = remembered?.workspaceMode === 'existing' ? remembered.workspace : null;
+  if (_meetingWorkspaceMode === 'existing') {
+    const rememberedPath = _meetingWorkspace && _meetingWorkspace.path;
+    // 目录已经不在了：退回默认工作目录，不打扰用户。
+    require('fs').promises.access(rememberedPath).catch(() => {
+      if (_meetingWorkspaceMode === 'existing' && _meetingWorkspace && _meetingWorkspace.path === rememberedPath) {
+        _meetingWorkspaceMode = 'default';
+        _meetingWorkspace = null;
+        _paintWorkspace();
+      }
+    });
+  }
   _projectLibraryOpen = false;
   _paintWorkspace();
   // 项目库每次开弹窗都重新拉：别的终端刚 commit 过的项目要排到前面来。
@@ -709,13 +752,15 @@ function openMeetingCreateModal(mode = 'general', options = {}) {
   // 让 gpt-5.6 的 ultra / Fast 与旧模型的较短枚举始终准确。
   void window.WorkspaceController.loadSessionDefaults().then(() => {
     if (!_modalEl || _modalEl.style.display === 'none') return;
-    _syncGroupSlotsFromDom();
+    if (_restoredSlotSpecs && !_slotsTouched) _groupSlots = _cloneSlots(_restoredSlotSpecs);
+    else _syncGroupSlotsFromDom();
     _renderSlots();
   });
   if (_escListener) document.removeEventListener('keydown', _escListener);
   _escListener = null;
   if (!_presentation.embedded) {
     _escListener = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape' && _modalEl.style.display !== 'none') closeMeetingCreateModal();
     };
     document.addEventListener('keydown', _escListener);

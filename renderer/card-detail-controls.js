@@ -44,7 +44,8 @@ function renderImageAttachments(attachments, { escapeHtml: esc, cwd } = {}) {
       + '</div></details>' : '') + '</div>';
 }
 
-function createCardDetailControls({ document: doc, window: win, clipboard, resolveTurn, resolveResult, openAttachment, root = null }) {
+function createCardDetailControls({ document: doc, window: win, clipboard, resolveTurn, resolveResult, resolveInput, resolveToolImage, openAttachment,
+  openExternal = url => require('electron').shell.openExternal(url), root = null }) {
   const listeners = [];
   function listen(element, type, handler, opts) { element.addEventListener(type, handler, opts); listeners.push([element, type, handler, opts]); }
   const message = (owner, text) => {
@@ -97,7 +98,17 @@ function createCardDetailControls({ document: doc, window: win, clipboard, resol
     button.disabled = true;
     try {
       const full = await resolveResult(button), size = 50000;
-      const modal = dialog('工具返回 · 完整来源 ' + full.length.toLocaleString('zh-CN') + ' 字符');
+      // 入参读不到不挡输出：只少一块，不报错。
+      let input = '';
+      try { input = resolveInput ? String(await resolveInput(button) || '') : ''; } catch { input = ''; }
+      const modal = dialog('工具详情 · 输出 ' + full.length.toLocaleString('zh-CN') + ' 字符');
+      if (input) {
+        const box = doc.createElement('details'), summary = doc.createElement('summary'), inputPre = doc.createElement('pre');
+        box.className = 'card-detail-input'; box.open = input.length <= 4000;
+        summary.textContent = '入参 · ' + input.length.toLocaleString('zh-CN') + ' 字符';
+        inputPre.textContent = input;
+        box.append(summary, inputPre); modal.appendChild(box);
+      }
       const toolbar = doc.createElement('div'); toolbar.className = 'card-detail-dialog-tools';
       const label = doc.createElement('span'), prev = doc.createElement('button'), next = doc.createElement('button');
       const copy = doc.createElement('button'), download = doc.createElement('button'), pre = doc.createElement('pre');
@@ -138,14 +149,41 @@ function createCardDetailControls({ document: doc, window: win, clipboard, resol
       if (embedded && !/^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|svg\+xml)[;,]/i.test(embedded)) {
         throw new Error('图片引用无法解析');
       }
+      // 工具结果里的图片：路径来自模型或工具输出，未经用户确认。只在应用内弹窗里当图片显示，
+      // 先核对是本机位图文件（扩展名 + 文件头），绝不交给系统「打开」，免得借缩略图打开任意文件。
+      if (button.dataset.toolImageKey || button.dataset.imagePath || button.dataset.imageUrl) {
+        let src = '', source = '';
+        if (button.dataset.toolImageKey) {
+          src = resolveToolImage ? await resolveToolImage(button.dataset.toolImageKey) : '';
+          if (!/^data:image\/(?:png|jpe?g|gif|webp|bmp|avif)[;,]/i.test(src || '')) throw new Error('原图暂不可用');
+          source = '工具返回的内嵌图片';
+        } else if (button.dataset.imagePath) {
+          // 点开（含「点击重试」）前再异步核对一次，显示的是核对时从同一文件句柄读出的数据，不按路径重读。
+          src = (await require('../core/tool-images.js').checkLocalImage(button.dataset.imagePath, { read: true })).dataUrl;
+          source = button.dataset.imagePath;
+        } else {
+          // 外链图片：页面的安全策略（index.html CSP img-src）不许加载外部网址，改成点击后交给系统浏览器打开。
+          const url = button.dataset.imageUrl;
+          if (!/^https?:\/\//i.test(url || '')) throw new Error('图片地址无法解析');
+          if (typeof openExternal !== 'function') throw new Error('当前视图无法打开外部链接');
+          await openExternal(url);
+          return;
+        }
+        const modal = dialog(button.title || '图片'), img = doc.createElement('img'), caption = doc.createElement('p');
+        img.className = 'card-detail-image'; img.alt = button.title || '图片';
+        img.addEventListener('error', () => { img.hidden = true; message(modal, '图片暂不可用。'); });
+        img.src = src; caption.className = 'card-detail-image-source'; caption.textContent = source;
+        modal.append(img, caption); modal.showModal();
+        return;
+      }
       if (!turn && !embedded) throw new Error('图片所属消息已不在当前视图，请重新载入');
       const index = Number(button.dataset.imageIndex) || 0;
-      const a = embedded ? { url: embedded, name: button.textContent } : turn.attachments?.[index];
+      const a = embedded ? { url: embedded, name: button.title || button.textContent } : turn.attachments?.[index];
       if (!a) throw new Error('没有找到对应附件');
       const info = attachmentInfo(a, index, turn?.attachmentCwd);
       if (!info.src) throw new Error(info.error);
       if (a.path && typeof openAttachment === 'function') {
-        const result = await openAttachment(info.target, { cwd: turn.attachmentCwd, requireExistsForRel: false, fullscreen: true, throwOnError: true });
+        const result = await openAttachment(info.target, { cwd: turn?.attachmentCwd, requireExistsForRel: false, fullscreen: true, throwOnError: true });
         if (result?.ok === false) throw new Error(result.error || '图片预览失败');
         return;
       }

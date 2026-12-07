@@ -64,7 +64,7 @@ function mountSection({ document, window, ipcRenderer }) {
     '  <select id="cfg-notify-mode" aria-label="桌面回执">',
     '    <option value="pet">交给桌宠（推荐）：桌宠开着由它举卡片，没开时弹右下角小卡</option>',
     '    <option value="popup">右下角小卡：一律弹右下角，桌宠不举卡片</option>',
-    '    <option value="off">关闭：都不弹，只留到点提醒、出错这类要紧的</option>',
+    '    <option value="off">关闭：都不弹，只留你自己设的到点提醒</option>',
     '  </select>',
     '  <p class="config-reading-note" id="cfg-notify-mode-note">左栏的未读标记不受影响；小卡右上角的齿轮也能回到这里。</p>',
     '</div>',

@@ -143,8 +143,12 @@ function registerGroupChatForkIpc(ipcMain, deps) {
     }
     let result;
     try { result = await addMeetingSubInternal(meetingId, plan.kind, plan.opts); }
-    catch (error) { return { ok: false, error: 'member-create-failed', message: error.message }; }
+    catch (error) {
+      try { plan.opts.acpFork?.dispose?.(); } catch {}
+      return { ok: false, error: 'member-create-failed', message: error.message };
+    }
     if (!result || !result.session) {
+      try { plan.opts.acpFork?.dispose?.(); } catch {}
       return { ok: false, error: 'member-create-failed', message: '成员会话创建失败' };
     }
     return { ok: true, session: result.session, meeting: result.meeting, sourceSessionId: source.id };

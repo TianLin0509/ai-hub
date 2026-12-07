@@ -48,18 +48,42 @@ function createSessionContextMenuController({
   const roomAlreadyAsleep = meeting => meeting?.status === 'dormant'
     && !(meeting.subSessions || []).some(id => sessions.has(id) && sessions.get(id).status !== 'dormant');
   const canReference = session => typeof copyText === 'function' && referenceableRows([session]).length > 0;
+  const shareAvailable = () => {
+    try {
+      const dist = require('../core/distribution');
+      return dist.target !== 'company' && dist.featureEnabled('sessionShare');
+    } catch { return true; }
+  };
+
+  function positionMenuInViewport(menuEl, x, y) {
+    menuEl.style.left = `${x}px`;
+    menuEl.style.top = `${y}px`;
+    if (window && Number.isFinite(window.innerHeight) && window.innerHeight > 32) {
+      menuEl.style.maxHeight = `${Math.max(120, window.innerHeight - 16)}px`;
+      menuEl.style.overflowY = 'auto';
+    }
+    requestAnimationFrameFn(() => {
+      if (menuEl.style.display !== 'block' || !window) return;
+      const rect = menuEl.getBoundingClientRect();
+      const vw = Number(window.innerWidth) || 0;
+      const vh = Number(window.innerHeight) || 0;
+      let nextLeft = vw > 0 && rect.right > vw ? x - rect.width : x;
+      let nextTop = vh > 0 && rect.bottom > vh ? y - rect.height : y;
+      if (vw > 16 && rect.width > 0) {
+        nextLeft = Math.max(8, Math.min(nextLeft, Math.max(8, vw - rect.width - 8)));
+      }
+      if (vh > 16 && rect.height > 0) {
+        nextTop = Math.max(8, Math.min(nextTop, Math.max(8, vh - rect.height - 8)));
+      }
+      menuEl.style.left = `${nextLeft}px`;
+      menuEl.style.top = `${nextTop}px`;
+    });
+  }
 
   function open(sessionId, x, y) {
     contextMenuSessionId = sessionId;
     lastContextMenuPoint = { x, y };
     contextMenuEl.style.display = 'block';
-    contextMenuEl.style.left = `${x}px`;
-    contextMenuEl.style.top = `${y}px`;
-    requestAnimationFrameFn(() => {
-      const rect = contextMenuEl.getBoundingClientRect();
-      if (rect.right > window.innerWidth) contextMenuEl.style.left = `${x - rect.width}px`;
-      if (rect.bottom > window.innerHeight) contextMenuEl.style.top = `${y - rect.height}px`;
-    });
     const pinBtn = contextMenuEl.querySelector('[data-action="pin"]');
     const restartBtn = contextMenuEl.querySelector('[data-action="restart"]');
     const closeBtn = contextMenuEl.querySelector('[data-action="close"]');
@@ -70,6 +94,9 @@ function createSessionContextMenuController({
     const meeting = meetings[sessionId];
     const referenceBtn = contextMenuEl.querySelector('[data-action="reference"]');
     if (referenceBtn) referenceBtn.style.display = (canReference(session) || (meeting && typeof copyText === 'function')) ? '' : 'none';
+    // 分享给同事（2026-12-01）：能引用的会话/群聊都能分享；公司版没有 Claude，不显示。
+    const shareBtn = contextMenuEl.querySelector('[data-action="share"]');
+    if (shareBtn) shareBtn.style.display = shareAvailable() && (canReference(session) || meeting) ? '' : 'none';
     if (restartBtn) {
       const restartAllowed = !!(session && session.purpose !== 'xresearch-research');
       restartBtn.style.display = restartAllowed ? '' : 'none';
@@ -135,6 +162,14 @@ function createSessionContextMenuController({
       regBtn.style.display = session && !meeting && !isFront && teamUi && !teamUi.isLead(sessionId) && !teamUi.memberInfo(sessionId)
         && !/powershell|terminal/i.test(String(session.kind || '')) ? '' : 'none';
     }
+    // 三三制多级树（2026-12-07）：右键三项，所选几个由侧栏多选决定（renderer/sidebar-tree-ops.js）。前台不进任何树。
+    const tree = session && !meeting && !isFront ? window?.__sidebarTree?.menuState?.(sessionId) : null;
+    const treeNew = contextMenuEl.querySelector('[data-action="tree-new-parent"]');
+    const treeAttach = contextMenuEl.querySelector('[data-action="tree-attach-to"]');
+    const treeDetach = contextMenuEl.querySelector('[data-action="tree-detach"]');
+    if (treeNew) { treeNew.style.display = tree?.show ? '' : 'none'; treeNew.textContent = tree?.count > 1 ? `新建负责人统筹所选（${tree.count} 个）` : '新建负责人统筹所选'; }
+    if (treeAttach) { treeAttach.style.display = tree?.show ? '' : 'none'; treeAttach.textContent = tree?.count > 1 ? `挂到…下面（${tree.count} 个）` : '挂到…下面'; }
+    if (treeDetach) treeDetach.style.display = tree?.show && tree.hasParent ? '' : 'none';
     const joinGroupBtn = contextMenuEl.querySelector('[data-action="join-group"]');
     if (joinGroupBtn) {
       joinGroupBtn.style.display = session && !meeting && forkUi && session.purpose !== 'xresearch-research' ? '' : 'none';
@@ -143,6 +178,7 @@ function createSessionContextMenuController({
     if (forkMeetingBtn) {
       forkMeetingBtn.style.display = meeting && meeting.groupChat && forkUi ? '' : 'none';
     }
+    positionMenuInViewport(contextMenuEl, x, y);
   }
 
   function close() {
@@ -156,6 +192,22 @@ function createSessionContextMenuController({
         close();
       }
     });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && contextMenuEl.style.display === 'block') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        close();
+      }
+    });
+    document.addEventListener('wheel', (e) => {
+      if (contextMenuEl.style.display === 'block' && (!e?.target || !contextMenuEl.contains(e.target))) {
+        close();
+      }
+    }, { passive: true });
+    document.addEventListener('scroll', (e) => {
+      if (contextMenuEl.style.display === 'block' && (e?.target?.id === 'session-list' || e?.target?.classList?.contains?.('session-list'))) {
+        close();
+      }
+    }, true);
 
     for (const btn of contextMenuEl.querySelectorAll('.context-menu-item')) {
       btn.addEventListener('click', async () => {
@@ -188,6 +240,10 @@ function createSessionContextMenuController({
           showForkToast(document, hidden ? '已隐藏：记录和未读都在，可在「已收起」里搜到；它运行或等你时会临时出现' : '已取消隐藏：按上次活跃时间决定是否显示');
           return;
         }
+        if (action === 'tree-new-parent' || action === 'tree-attach-to' || action === 'tree-detach') {
+          window.__sidebarTree?.menuAction?.(action, sid, lastContextMenuPoint);
+          return;
+        }
         if (action === 'register-lead') { window.__teamUi?.openRegister?.(sid, session?.title || ''); return; }
         if (action === 'reference') {
           if (!canReference(session) && !(meeting && typeof copyText === 'function')) return;
@@ -209,6 +265,36 @@ function createSessionContextMenuController({
               : '已复制会话引用；源会话最新的内容可能还没写进记录');
           } catch (error) {
             showNotice('引用失败：' + (error?.message || String(error)));
+          }
+          return;
+        }
+
+        if (action === 'share') {
+          const target = meeting || session;
+          if (!target) return;
+          showForkToast(document, '正在生成分享包：后台读这个会话并整理，约 1–3 分钟，完成后右下角会出提示，可以继续干别的');
+          try {
+            const result = await ipcRenderer.invoke('session-share:generate', meeting ? { meetingId: sid } : { sessionId: sid });
+            if (!result?.ok) {
+              showNotice('分享包没有生成：' + (result?.message || result?.error || '未知原因'));
+              return;
+            }
+            const lines = [
+              '「' + (target.title || '会话') + '」的分享包已生成：',
+              '',
+              '给同事的 Agent 读：' + result.mdPath,
+              '给同事本人看：' + result.htmlPath,
+              '',
+              '本机路径、密钥、邮箱和 IP 已自动隐去；发出前建议打开卡片网页看一眼。',
+            ];
+            if (!result.cardOk) lines.push('卡片结构没生成成功，网页里先放了 md 全文。');
+            if (result.fresh === false) lines.push('源会话最新几条可能还没写进记录。');
+            require('./ui-feedback').showHubNotice({
+              document, title: '分享包已生成', text: lines.join('\n'), key: 'session-share:' + sid, timeoutMs: 20000,
+              actions: [{ label: '打开文件夹', primary: true, onClick: () => ipcRenderer.invoke('show-in-folder', result.htmlPath) }],
+            });
+          } catch (error) {
+            showNotice('分享包没有生成：' + (error?.message || String(error)));
           }
           return;
         }
@@ -403,10 +489,25 @@ function createTerminalContextMenuController({
     termCtxMenuEl.style.display = 'block';
     termCtxMenuEl.style.left = `${x}px`;
     termCtxMenuEl.style.top = `${y}px`;
+    if (window && Number.isFinite(window.innerHeight) && window.innerHeight > 32) {
+      termCtxMenuEl.style.maxHeight = `${Math.max(120, window.innerHeight - 16)}px`;
+      termCtxMenuEl.style.overflowY = 'auto';
+    }
     requestAnimationFrameFn(() => {
+      if (termCtxMenuEl.style.display !== 'block' || !window) return;
       const rect = termCtxMenuEl.getBoundingClientRect();
-      if (rect.right > window.innerWidth) termCtxMenuEl.style.left = `${x - rect.width}px`;
-      if (rect.bottom > window.innerHeight) termCtxMenuEl.style.top = `${y - rect.height}px`;
+      const vw = Number(window.innerWidth) || 0;
+      const vh = Number(window.innerHeight) || 0;
+      let nextLeft = vw > 0 && rect.right > vw ? x - rect.width : x;
+      let nextTop = vh > 0 && rect.bottom > vh ? y - rect.height : y;
+      if (vw > 16 && rect.width > 0) {
+        nextLeft = Math.max(8, Math.min(nextLeft, Math.max(8, vw - rect.width - 8)));
+      }
+      if (vh > 16 && rect.height > 0) {
+        nextTop = Math.max(8, Math.min(nextTop, Math.max(8, vh - rect.height - 8)));
+      }
+      termCtxMenuEl.style.left = `${nextLeft}px`;
+      termCtxMenuEl.style.top = `${nextTop}px`;
     });
   }
 
@@ -421,6 +522,17 @@ function createTerminalContextMenuController({
         close();
       }
     });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && termCtxMenuEl.style.display === 'block') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        close();
+      }
+    });
+    document.addEventListener('wheel', (e) => {
+      if (termCtxMenuEl.style.display === 'block' && (!e?.target || !termCtxMenuEl.contains(e.target))) {
+        close();
+      }
+    }, { passive: true });
 
     const previewBtn = termCtxMenuEl.querySelector('[data-action="preview"]');
     if (previewBtn) {

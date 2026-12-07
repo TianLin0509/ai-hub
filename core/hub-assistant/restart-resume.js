@@ -22,7 +22,8 @@ const USER_OVERRIDABLE = new Set(['asking-user', 'needs-input', 'delivered', 'le
 const { classifyReceipt } = require('../auto-resume/controller');
 const fingerprint = text => require('node:crypto').createHash('sha1').update(String(text || '')).digest('hex').slice(0, 16);
 const overrideKey = st => `${st.code}|${st.evidence || ''}`;
-const DONE_CARD_RE = /状态[:：]\s*(?:已完成|已交卷)/;
+// 行首的「状态：已完成」（旧卡「当前状态」段的写法）；不认「M1 状态：已完成」这类子项（12-02 起「当前位置」段也会读进来）。
+const DONE_CARD_RE = /^\s*[-*]?\s*状态[:：]\s*(?:已完成|已交卷)/m;
 // 成员把结果交给负责人后停下（「回执已交给负责人」「已交负责人返修」「交卷：」）。
 const DELIVERED_RE = /已交(?:给)?负责人|回执已交|已经?交卷|交卷[:：]|已提交给负责人|已交负责人/;
 // 这个时刻之前的打断线索都已处理或作废（存在助理的数据库里，多开 Hub 共用）。
@@ -159,7 +160,8 @@ class RestartResume {
     const card = { id: `${CARD}:${key}`, role: 'system', card: CARD, restartAt: at, sessions: rows, state: 'pending' };
     card.text = cardText(card);
     // 通知表的主键保证同一次重启只出一张卡（多开 Hub 时也只有一个写得进去）；手机经这条通知看到同一段文字。
-    if (!this.a.watches.addNotice({ id: card.id, title: 'Hub 重启', kind: CARD, label: '重启续跑', text: card.text })) return null;
+    // 2026-12-06 消息降噪 E1 第 2 条：只推桌面（续跑 Tab 和概览条），不推手机。
+    if (!this.a.watches.addNotice({ id: card.id, title: 'Hub 重启', kind: CARD, label: '重启续跑', text: card.text, pushTo: ['desktop'] })) return null;
     return this.a.logDialog(card);
   }
 
@@ -343,8 +345,8 @@ class RestartResume {
       if (looksLikeAskingUser(reply.text)) return skip('asking-user', '它最后一条回复在等你拍板，由你决定续不续', { canResume: true, evidence: ev });
       if (DELIVERED_RE.test(String(reply.text).slice(-600))) return skip('delivered', '它最后一条回复已交卷，等负责人或你安排', { canResume: true, evidence: ev });
     }
-    const cardState = this.progressOf(row.id, meta, fresh).state;
-    if (DONE_CARD_RE.test(cardState)) return skip('delivered', '进展卡写着已完成，确认没做完再续', { canResume: true, evidence: `card#${fingerprint(cardState)}` });
+    const prog = this.progressOf(row.id, meta, fresh), cardState = prog.state;
+    if (prog.done || DONE_CARD_RE.test(cardState)) return skip('delivered', '进展卡写着已完成，确认没做完再续', { canResume: true, evidence: `card#${fingerprint(cardState)}` });
     const why = `Hub ${beijingTime(card.restartAt)} 重启时它正在干活，被打断`;
     return { action: 'interrupted', code: 'interrupted', canResume: true, reason: last?.message ? `${why}（上次没发出去：${last.message}）` : why };
   }
@@ -354,12 +356,27 @@ class RestartResume {
     this.loadTeams();
     this._progress = new Map();
     this._replies = new Map();
-    try { for (const e of this.a.ledger?.entries?.() || []) { const old = this._replies.get(e.sessionId); if (!old || e.at > old.at) this._replies.set(e.sessionId, e); } }
-    catch { this._replies = null; }
+    const { isNoUpdateReply } = require('../team-silent-reply');
+    try {
+      for (const e of this.a.ledger?.entries?.() || []) {
+        if (!e || isNoUpdateReply(e.text)) continue;
+        const old = this._replies.get(e.sessionId);
+        if (!old || e.at > old.at) this._replies.set(e.sessionId, e);
+      }
+    } catch { this._replies = null; }
   }
   replyOf(id, fresh = false) {
     if (this._replies && !fresh) return this._replies.get(id) || null;
-    try { return this.a.lastReplyOf?.(id) || null; } catch { return null; }
+    const { isNoUpdateReply } = require('../team-silent-reply');
+    try {
+      const direct = this.a.lastReplyOf?.(id) || null;
+      if (direct && !isNoUpdateReply(direct.text)) return direct;
+      let best = null;
+      for (const e of this.a.ledger?.entries?.() || []) {
+        if (e && e.sessionId === id && !isNoUpdateReply(e.text) && (!best || e.at > best.at)) best = e;
+      }
+      return best;
+    } catch { return null; }
   }
 
   progressOf(id, meta, fresh = false) {
@@ -368,8 +385,9 @@ class RestartResume {
     try {
       const p = require('./slim').readProgress({ ...meta, id }, { cardPathFor: this.a.deps.progressCardPath, lastReply: sid => this.replyOf(sid, fresh) });
       const forYou = p.ok ? String(p.forYou || '') : '', status = p.ok ? String(p.status || '') : '';
-      const one = forYou.match(/一句话[:：]\s*(.+)/)?.[1] || (p.lastReply?.head || '').split('\n')[0] || '';
-      out = { state: `${forYou}\n${status}`, line: one.replace(/^[📌\s*]+/u, '').replace(/\*\*/g, '').trim().slice(0, 140) };
+      const plain = forYou ? require('../progress-card').parseProgressCard('## 给用户看\n' + forYou).plain : null;
+      const one = plain?.line || forYou.match(/一句话[:：]\s*(.+)/)?.[1] || (p.lastReply?.head || '').split('\n')[0] || '';
+      out = { state: `${forYou}\n${status}`, done: plain?.status === '已完成', line: one.replace(/^[📌\s*]+/u, '').replace(/\*\*/g, '').trim().slice(0, 140) };
     } catch {}
     if (!fresh) this._progress?.set(id, out);
     return out;
@@ -402,14 +420,15 @@ class RestartResume {
   }
 
   // Tab 上的「续跑」（单个）和「全部续跑」：卡片处理过也能点，只发给现在还该续的行（每行轮到名额时再判一次）。
-  async resumeRows({ id, sessionId = null } = {}) {
+  async resumeRows({ id, sessionId = null, exclude = [] } = {}) {
     const key = `${id}|${sessionId || '*'}`;
     if (this.running.has(key)) return this.running.get(key);
     const card = this.cards(Infinity).find(c => c.id === id);
     if (!card) throw new Error('这张卡已经不在对话记录里');
     this.rowCache.delete(id); this.prepare();
     const mode = sessionId ? 'single' : 'batch';
-    const picked = card.sessions.filter(row => !sessionId || row.id === sessionId).map(row => {
+    const skip = new Set(sessionId ? [] : exclude || []);
+    const picked = card.sessions.filter(row => (!sessionId || row.id === sessionId) && !skip.has(row.id)).map(row => {
       // 单行：点击这一刻读最新证据，记下当时的未续原因作为这次点击的授权范围。
       const a = this.allowed(row, card, mode, { fresh: mode === 'single', authorize: true });
       return a.ok ? { ...row, override: a.st.action === 'skipped' ? overrideKey(a.st) : null } : null;

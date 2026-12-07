@@ -15,6 +15,9 @@ function attentionQueue(list, now = Date.now(), { leadOf = null } = {}) {
   const escalations = new Map();
   for (const s of sessions) {
     if (!isWorkbenchSession(s)) continue;
+    // 休眠会话一律「不用你管」（休眠对所有后端都是硬覆盖，见 core/session-runtime-truth.js），也不会升级到负责人：
+    // 直接跳过，不为它们逐个算运行真相（3500+ 个休眠会话每 2 秒算一遍，2026-11-30 卡顿 RSI）。
+    if (s.status === 'dormant') continue;
     let item;
     try { item = makeSessionItem(s, now); } catch { continue; }
     if (!item.id) continue;
@@ -81,6 +84,8 @@ function summary(queue) {
   return parts.join('，') + (alerts.length ? `（${alerts.join('；')}）` : '');
 }
 
+const { isBlockingModalOpen } = require('./modal-layer-guard');
+
 function isJumpKey(event) {
   return !!(event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey
     && (event.key === 'j' || event.key === 'J' || event.code === 'KeyJ');
@@ -117,8 +122,11 @@ function mount({ document: doc, getSessions, getActiveSessionId, selectSession, 
   }
   button.addEventListener('click', jump);
   doc.addEventListener('keydown', event => {
-    if (!isJumpKey(event)) return;
-    event.preventDefault(); event.stopPropagation(); jump();
+    if (!isJumpKey(event) || isBlockingModalOpen(doc)) return;
+    if (jump()) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
   }, true);
   const timer = setIntervalFn(refresh, intervalMs);
   timer?.unref?.();

@@ -57,7 +57,7 @@ function qualifies(windows, { min5h, min7d }) {
 }
 
 function createClaudeQuotaPrecompact({
-  sessionManager, broker, profiles, sameRoute, requestAccount, notify = () => {}, isRiskFlagged = () => false,
+  sessionManager, broker, profiles, sameRoute, requestAccount, notify = () => {}, isRiskFlagged = () => false, sharedRank = () => 0,
   stateDir = STATE_DIR, now = Date.now, logger = console,
   triggerRemaining = 10, contextShare = 0.3, min5h = 50, min7d = 20, resetGraceMs = 30 * 60 * 1000,
   retries = 5, retryMs = 2000, transientRetryMs = 5 * 60 * 1000, skipWindowMs = 2 * 3600 * 1000,
@@ -70,7 +70,7 @@ function createClaudeQuotaPrecompact({
   const orphaned = new Map();   // 原生会话 id → { at, used }
   const short = id => String(id).slice(0, 8);
   const say = (id, message, level = 'info') => { try { notify(id, message, level); } catch {} };
-  const managed = s => s && /^claude(?:-resume)?$/.test(String(s.kind || '')) && s.agentRuntime === 'pty' && s.claudeRuntimeHome;
+  const managed = s => s && /^claude(?:-resume)?$/.test(String(s.kind || '')) && (s.agentRuntime === 'pty' || s.runtimeBackend === 'claude-stream-json') && s.claudeRuntimeHome;
   const signalFile = nativeId => path.join(stateDir, `quota-${nativeId}.json`);
   const account = id => (profiles() || []).find(p => p.id === id);
   const identity = s => ({ nativeId: s.ccSessionId, profile: s.claudeProfile, generation: s.claudeAuthGeneration || 0 });
@@ -114,7 +114,7 @@ function createClaudeQuotaPrecompact({
   function stillValid(sessionId, plan) {
     const session = sessionManager.getSession(sessionId);
     return plans.get(sessionId) === plan && sameIdentity(session, plan)
-      && (plan.mode !== 'switch' || session.claudeAutoSwitch === true);
+      && (plan.mode !== 'switch' || require('../core/seat-structured').autoSwitchAllowed(session));
   }
 
   async function findTarget(session) {
@@ -128,13 +128,14 @@ function createClaudeQuotaPrecompact({
       try {
         // 候选账号沿用上次读数（账号只在 Hub 里用，过了重置时间按已重置算），不再逐个查询。
         const windows = allWindows((await broker.usage(profile, { cacheOnly: true, why: 'precompact-target' }))?.usage);
-        if (qualifies(windows, { min5h, min7d })) rows.push({ profile, slack: Math.min(...windows.map(w => w.remaining)) });
+        let share = 0; try { share = Number(sharedRank(profile.id)) || 0; } catch {}
+        if (qualifies(windows, { min5h, min7d })) rows.push({ profile, share, slack: Math.min(...windows.map(w => w.remaining)) });
       } catch (error) {
         failed++;
         logger.log?.(`[quota-precompact] usage of ${profile.id} unavailable: ${error.code || error.message}`);
       }
     }
-    rows.sort((a, b) => b.slack - a.slack || a.profile.id.localeCompare(b.profile.id));
+    rows.sort((a, b) => a.share - b.share || b.slack - a.slack || a.profile.id.localeCompare(b.profile.id));
     if (rows[0]) return { target: rows[0] };
     if (failed) return { transient: true }; // 有账号没查到：不能断定「没有候选」，稍后重判
     return { reason: `其他账号都不满足「5 小时剩余 > ${min5h}%、7 天剩余 > ${min7d}%」${skippedRisk ? `（已跳过 ${skippedRisk} 个风控观察中的账号）` : ''}` };
@@ -166,7 +167,7 @@ function createClaudeQuotaPrecompact({
       const minTokens = Math.round(contextWindow(model) * contextShare);
       const remaining = Math.round(tightest.remaining);
       let found = { reason: '这个会话没有开「额度耗尽时自动换号」' };
-      if (session.claudeAutoSwitch === true) found = await findTarget(session);
+      if (require('../core/seat-structured').autoSwitchAllowed(session)) found = await findTarget(session);
       if (!sameIdentity(sessionManager.getSession(id), who)) return;
       if (found.transient) { retryAfter.set(id, now() + transientRetryMs); return; }
       retryAfter.delete(id);

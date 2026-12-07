@@ -3,7 +3,9 @@
 // \\?\C:\x and C:\x name the same file; neither spelling may detach the cards.
 const identity = session => JSON.stringify([session?.id, session?.kind, session?.runtimeBackend,
   session?.codexSid, session?.ccSessionId,
-  require('../core/plain-windows-path').plainWindowsPath(session?.transcriptPath)]);
+  require('../core/plain-windows-path').plainWindowsPath(session?.transcriptPath),
+  // Antigravity 的原生身份（P1-4）：换号续跑会换 chat / ACP 会话，旧视图缓存不能沿用。
+  session?.geminiChatId, session?.acpSid]);
 
 // A new session receives its native ID/path after the first local message is
 // already visible. Filling an unknown field binds that same conversation; it

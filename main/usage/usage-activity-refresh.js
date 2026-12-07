@@ -8,12 +8,15 @@
 function createUsageActivityRefresh({
   codexScopes = () => [], scanCodex = async () => null, codexReadingAt = () => 0, observeCodex = () => {},
   agyProfiles = () => [], agyActivityAt = () => 0, agyReadingAt = () => 0, refreshAgy = async () => null,
+  // 2026-12-03 轻量化：正在跑的 Hub 会话所用的 Antigravity 账号按 agyEveryMs 查；其余账号 agyIdleEveryMs 才查一次。
+  // 不传 agyActiveIds 时保持原行为（全部按 agyEveryMs）。agyReadings 可一次给出全部读数，免得每个账号各列一遍。
+  agyActiveIds = null, agyIdleEveryMs = 5 * 60_000, agyReadings = null,
   fallback = async () => {}, now = Date.now,
   codexEveryMs = 15_000, agyEveryMs = 20_000, quietMs = 45_000, minGapMs = 3 * 60_000,
   failBackoffMs = 30 * 60_000, fallbackMs = 30 * 60_000, log = () => {},
 } = {}) {
   const codexAt = new Map(), agyTried = new Map(), agyFailedAt = new Map();
-  let agyCheckedAt = 0, fallbackAt = now(), codexFlight = null, agyFlight = null, fallbackFlight = null;
+  let agyCheckedAt = 0, agyIdleCheckedAt = 0, agyPasses = 0, fallbackAt = now(), codexFlight = null, agyFlight = null, fallbackFlight = null;
 
   async function codexPass(t) {
     for (const scope of codexScopes()) {
@@ -30,12 +33,25 @@ function createUsageActivityRefresh({
 
   async function agyPass(t) {
     if (t - agyCheckedAt < agyEveryMs) return;
+    let active = null;
+    if (typeof agyActiveIds === 'function') {
+      try { active = new Set(agyActiveIds() || []); } catch { active = new Set(); }
+    }
+    const idleDue = !active || t - agyIdleCheckedAt >= agyIdleEveryMs;
+    // 没有在跑的会话、也没到低频检查的点：整轮跳过，连账号列表都不解析
+    if (active && !active.size && !idleDue) return;
     agyCheckedAt = t;
+    if (idleDue) agyIdleCheckedAt = t;
+    agyPasses += 1;
+    let readings = null;
+    if (typeof agyReadings === 'function') { try { readings = agyReadings() || null; } catch { readings = null; } }
+    const readingOf = (profile) => (readings ? readings.get(profile.id) : agyReadingAt(profile));
     for (const profile of agyProfiles()) {
       const id = profile?.id;
       if (!id) continue;
+      if (!idleDue && !active.has(id)) continue; // 没在用的账号等低频那一轮
       const activity = Number(agyActivityAt(profile)) || 0;
-      if (!activity || activity <= (Number(agyReadingAt(profile)) || 0)) continue; // 读数比最近一次使用还新
+      if (!activity || activity <= (Number(readingOf(profile)) || 0)) continue; // 读数比最近一次使用还新
       if (t - activity < quietMs) continue; // 还在用，等它停一会儿再读，读到的才是这轮用完的余量
       if (t - (agyTried.get(id) || 0) < minGapMs) continue;
       if (t - (agyFailedAt.get(id) || 0) < failBackoffMs) continue;
@@ -58,7 +74,7 @@ function createUsageActivityRefresh({
     }
     return Promise.all([codexFlight, agyFlight, fallbackFlight]);
   }
-  return { tick };
+  return { tick, stats: () => ({ agyPasses }) };
 }
 
 // conversations 目录里最新文件的修改时间（毫秒）；/usage 这类只读查询不写这里。

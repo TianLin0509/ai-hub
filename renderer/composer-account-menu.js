@@ -7,6 +7,7 @@
 // 这里只负责画；选择、排队、自动换号的逻辑仍在 composer-claude-account / composer-codex-account。
 const panel = require('./account-quota-panel.js');
 const accountRisk = require('./account-risk-state');
+const { blocksManual } = require('../core/account-risk-flags');
 
 const PROVIDER = { claude: 'claude', codex: 'codex' };
 
@@ -55,7 +56,9 @@ function paintAccountMenu({ document: doc, menu, kind, state, now = Date.now() }
   head.append(el(doc, 'strong', 'cam-title', kind === 'codex' ? '切换 Codex 账号' : '切换 Claude 账号'));
   head.append(el(doc, 'span', 'cam-sub', '工作中会等本轮结束再换'));
 
-  const rows = orderAccounts(kind, state.accounts);
+  // 当前账号或正在排队切换的号仍留着，免得看不见自己在用哪个号。到账号页或额度栏右键「恢复正常」后自动回来。
+  const rows = orderAccounts(kind, state.accounts).filter(({ account }) => account.id === state.currentId || account.id === state.pendingId
+    || !blocksManual(accountRisk.riskShown(PROVIDER[kind], account.id)));
   const withSessions = kind === 'claude';
   const list = el(doc, 'div', 'cam-list' + (withSessions ? '' : ' no-sessions'));
   list.setAttribute('role', 'group');

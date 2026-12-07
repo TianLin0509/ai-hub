@@ -18,6 +18,7 @@
 //   await gracefulQuit(hub);
 
 const { execFile: execFileCallback, spawn } = require('child_process');
+const confineSelf = async () => {};
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -39,6 +40,12 @@ const PARENT_CONTROL_ENV_KEYS = new Set([
   // 在 Hub 的 Claude 会话里跑测试时，它指向本会话的账号运行目录，带进隔离 Hub 会被判越界、启动失败
   // （2026-10-30）。测试要用就经 extraEnv 显式传，仍须在测试根目录内。
   'CLAUDE_CONFIG_DIR',
+  // 同理（2026-11-30）：本会话账号的凭据目录与标记。带进隔离 Hub，测试里的 Claude 会话全用本会话的号登录，
+  // 还会把测试账号副本的身份改写成本会话的号。
+  'CLAUDE_SECURESTORAGE_CONFIG_DIR',
+  'CLAUDE_HUB_ACCOUNT_STATE',
+  'CLAUDE_HUB_CLAUDE_PROFILE',
+  'CLAUDE_HUB_CLAUDE_SCOPE',
 ]);
 
 function scrubParentControlEnv(baseEnv = {}) {
@@ -139,6 +146,11 @@ function buildIsolatedHubEnv(dataDir, extraEnv = {}, baseEnv = process.env, {
     // 测试实例默认不定时检查、接入包目录圈进临时目录；要测它的用例显式传 CLAUDE_HUB_WIRELESS_HOME。
     CLAUDE_HUB_WIRELESS_TIMER: safeExtraEnv.CLAUDE_HUB_WIRELESS_TIMER || '0',
     CLAUDE_HUB_WIRELESS_HOME: safeExtraEnv.CLAUDE_HUB_WIRELESS_HOME || path.join(resolvedDataDir, 'wireless-home'),
+    // 2026-11-27：AI 网页的 ChatGPT / Gemini 默认改由真浏览器停靠（main/web-sessions.js 的 dock），会真的启动 Chrome。
+    // 测试实例默认仍用内嵌页，老用例照旧覆盖内嵌页，也不会意外开出浏览器窗口；测停靠的用例显式传 HUB_WEB_DOCK_SITES。
+    HUB_WEB_DOCK_SITES: safeExtraEnv.HUB_WEB_DOCK_SITES || 'none',
+    // 浏览器资料（含登录）圈进临时目录，不碰试验台里用户真实登录的那份。
+    HUB_WEB_DOCK_PROFILE_ROOT: safeExtraEnv.HUB_WEB_DOCK_PROFILE_ROOT || path.join(resolvedDataDir, 'web-dock', 'profiles'),
     DEEPSEEK_API_KEY: allowExternalState && requestedKey ? requestedKey : '',
     // 2026-11-03：v1.6.753 起新建 Codex 会话一律走独立账号目录，并校验账号目录在隔离区内；
     // 没显式传 CODEX_HOME 的用例默认圈进临时目录，避免被拦，也不碰真实 ~/.codex。
@@ -204,7 +216,7 @@ async function _verifyCdpPortOwner(port, expectedPid, execFile = execFileAsync) 
   try {
     const result = await execFile('netstat.exe', ['-ano', '-p', 'TCP'], {
       windowsHide: true,
-      timeout: 3000,
+      timeout: 10000, // 连接多的机器上 netstat 实测要 3.9 秒（2026-12-01），3 秒上限会把正常启动判成「端口不属于子进程」
       maxBuffer: 2 * 1024 * 1024,
     });
     const owners = String(result && result.stdout || '')
@@ -313,6 +325,8 @@ async function launchIsolatedHub({
     throw new Error('extraArgs must be strings and must not override --user-data-dir');
   }
   const args = [entryPath, `--remote-debugging-port=${port}`, ...extraArgs];
+  // 2026-12-02：先把本测试进程关进限流作业（避开前台核、低于正常、EcoQoS），之后起的 Electron 整棵树都继承。
+  await confineSelf({ eco: true, keepPriority: process.env.HUB_TEST_PRIORITY === 'normal' });
   // 关键：spawn 立即拿 PID，detached:false 让 child 跟随 parent 退出
   const child = spawn(executablePath, args, {
     env,
@@ -354,7 +368,7 @@ async function launchIsolatedHub({
   });
 
   // 等 CDP ready (最长 30s)
-  const ver = await _waitForCDP(port, 30000);
+  const ver = await _waitForCDP(port, Number(process.env.HUB_LAUNCH_CDP_TIMEOUT_MS) || 30000);
   if (spawnError || exited) {
     const termination = exited ? null : await _terminateSpawnedChild(child);
     const err = new Error(`[${label}] hub exited before CDP ready (code=${exitCode}, signal=${exitSignal || 'none'}): ${spawnError ? spawnError.message : 'early exit'}`);

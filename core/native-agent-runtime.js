@@ -20,7 +20,11 @@ function persistNativeRuntime(session) {
   // back unstarted instead of asking the user to reconcile a thread that never
   // existed.
   const connection = runtime.connection === 'unstarted' ? 'unstarted' : 'disconnected';
-  return { ...runtime, connection, requests: [], waitingFlags: [], recoveryReady: false };
+  // 负责人 #1569 P2-2：批准记录落盘只留工具名、结论、范围与时间，不留参数摘要和规则内容（Bash 原文等可能含密钥）。
+  const approvals = Array.isArray(runtime.approvals)
+    ? runtime.approvals.map(a => ({ tool: String(a?.tool || ''), decision: a?.decision === 'deny' ? 'deny' : 'allow', scope: a?.scope === 'session' ? 'session' : 'once', at: Number(a?.at) || 0 }))
+    : undefined;
+  return { ...runtime, connection, requests: [], waitingFlags: [], recoveryReady: false, ...(approvals ? { approvals } : {}) };
 }
 
 module.exports = { isNativeAgent, persistNativeRuntime, nativeRuntimeTruth };

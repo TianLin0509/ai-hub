@@ -1,9 +1,28 @@
 'use strict';
 
+// 打开会话时定位到最新提问（2026-11-27）：把最新一条真实提问顶到可视区上方，
+// 用户从回答开头往下读。剩余内容不足一屏时退化为滚到底，照常跟随最新输出。
+const LAND_MARGIN = 12, LAND_SETTLE_MS = 1500;
+// 等卡片的上限：超过这个时间还没找到提问（空会话、加载出错、根本没有真实提问）就放弃，照常跟随。
+const LAND_ARM_MS = 8000;
+// 超长提问最多占半屏：只露出提问的后半截，回答仍从屏幕中部开始。
+const LAND_QUESTION_MAX_SHARE = 0.5;
+function landingPosition({ cardTop, cardHeight, scrollHeight, clientHeight, margin = LAND_MARGIN }) {
+  const max = Math.max(0, scrollHeight - clientHeight);
+  let top = Math.max(cardTop - margin, cardTop + cardHeight - clientHeight * LAND_QUESTION_MAX_SHARE);
+  top = Math.max(0, Math.round(top));
+  return top >= max - 3 ? { top: max, bottom: true } : { top, bottom: false };
+}
+
 // Following is user intent, not a measurement recomputed after a card grows.
 // Only this controller writes automatic scroll positions for ordinary cards.
-function createCardFollowScroll({ element, window: win, document: doc, button: suppliedButton = null }) {
+function createCardFollowScroll({ element, window: win, document: doc, button: suppliedButton = null,
+  landingTarget = null, landOnOpen = () => false, armOnSwitch = true }) {
   let sessionId = null, following = true, epoch = 0, frame = 0, pendingTop = null;
+  // armed：等卡片挂好后定位到最新提问（armReady 为假时只等调用方 restore() 挂好新卡，不在旧卡上提前定位）；
+  // landedUntil：定位到提问后的排版稳定期，期间高度变化会重新对齐；landed：当前位置是程序定位的、用户还没动过。
+  // 任何用户滚动、跳转都会清掉这几项。
+  let armed = false, armReady = false, armedUntil = 0, landedUntil = 0, landed = false, landMissing = false;
   let userDirection = 0, dragging = false, touchY = null;
   const saved = new Map(), observed = new Set();
   element.tabIndex = 0;
@@ -21,16 +40,44 @@ function createCardFollowScroll({ element, window: win, document: doc, button: s
     // following, the explicit bottom pin owns positioning instead.
     element.style.overflowAnchor = following ? 'none' : 'auto';
   }
+  const now = () => (win.performance && win.performance.now ? win.performance.now() : Date.now());
+  const armedLive = () => armed && now() < armedUntil;
+  const landingLive = () => (armedLive() && armReady) || (landedUntil > 0 && now() < landedUntil);
+  function cancelLanding() { armed = false; armReady = false; armedUntil = 0; landedUntil = 0; landed = false; landMissing = false; }
+  function arm(ready) { cancelLanding(); armed = true; armReady = ready; armedUntil = now() + LAND_ARM_MS; following = true; pendingTop = null; }
+  function tryLand() {
+    const card = typeof landingTarget === 'function' ? landingTarget() : null;
+    if (!card || !card.isConnected || !card.getClientRects().length || !visible()) { landMissing = armed; return false; }
+    const top = card.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+    const pos = landingPosition({ cardTop: top, cardHeight: card.offsetHeight,
+      scrollHeight: element.scrollHeight, clientHeight: element.clientHeight });
+    // 回答不足一屏、退化成贴底跟随后不再重新定位：流式输出变长也照常跟随，不把人拉回提问处。
+    if (pos.bottom) landedUntil = 0;
+    else if (armed) landedUntil = now() + LAND_SETTLE_MS;
+    armed = false; armReady = false; landMissing = false;
+    following = pos.bottom; landed = !pos.bottom; pendingTop = null;
+    element.scrollTop = pos.bottom ? element.scrollHeight : pos.top;
+    return true;
+  }
   function request() {
     if (frame) return;
     frame = win.requestAnimationFrame(() => {
       frame = 0;
-      if (following && visible()) element.scrollTop = element.scrollHeight;
+      if (!(landingLive() && tryLand()) && following && visible()) element.scrollTop = element.scrollHeight;
       paint();
     });
   }
-  function pause() { following = false; pendingTop = null; epoch++; paint(); }
+  function pause() { cancelLanding(); following = false; pendingTop = null; epoch++; paint(); }
+  // 打开会话时的「看最新」：开关开着就定位到最新提问，关着照旧滚到底。
+  // defer：卡片还要重新加载时只做标记，等 restore() 挂好新卡再定位。
+  function openLatest({ defer = false } = {}) {
+    if (!landOnOpen()) { follow(); return; }
+    arm(!defer); userDirection = 0; epoch++;
+    if (!(armReady && tryLand()) && visible()) element.scrollTop = element.scrollHeight;
+    request();
+  }
   function follow() {
+    cancelLanding();
     following = true; pendingTop = null; userDirection = 0; epoch++;
     if (visible()) element.scrollTop = element.scrollHeight;
     request();
@@ -44,6 +91,7 @@ function createCardFollowScroll({ element, window: win, document: doc, button: s
   }
   function wheel(event) {
     if (event.ctrlKey || event.metaKey || !event.deltaY || nestedScroll(event.target, event.deltaY)) return;
+    cancelLanding();
     userDirection = Math.sign(event.deltaY);
     epoch++;
     if (userDirection < 0) pause();
@@ -64,11 +112,11 @@ function createCardFollowScroll({ element, window: win, document: doc, button: s
   function key(event) {
     if (event.target.closest?.('input,textarea,[contenteditable="true"]')) return;
     if (['ArrowUp','PageUp','Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) { userDirection = -1; pause(); }
-    else if (['ArrowDown','PageDown','End',' '].includes(event.key)) userDirection = 1;
+    else if (['ArrowDown','PageDown','End',' '].includes(event.key)) { cancelLanding(); userDirection = 1; }
   }
   function disclosure(event) {
     // 点开折叠（含相邻同类消息的组摘要行 .notice-group-bar）是在读上面的内容，停止自动跟到底部。
-    if (event.target.closest?.('summary, .body-expand-btn, [data-action="toggle-body"], .notice-group-bar')) pause();
+    if (event.target.closest?.('summary, .body-expand-btn, [data-action="toggle-body"], .notice-group-bar, .noupdate-run-bar')) pause();
   }
   function touchStart(event) { touchY = event.touches[0]?.clientY ?? null; }
   function touchMove(event) {
@@ -76,9 +124,13 @@ function createCardFollowScroll({ element, window: win, document: doc, button: s
     if (next == null || touchY == null) return;
     const delta = touchY - next; touchY = next;
     if (nestedScroll(event.target, delta)) return;
+    cancelLanding();
     userDirection = Math.sign(delta); if (delta < 0) pause();
   }
   function selection() {
+    // 在输入框里打字时每个按键都触发 selectionchange：焦点在卡片区外的可编辑框里，就不是在卡片里选字，直接跳过。
+    const active = doc.activeElement;
+    if (active && active.isContentEditable && !element.contains(active)) return;
     const selected = win.getSelection();
     if (selected && !selected.isCollapsed && element.contains(selected.anchorNode) && element.contains(selected.focusNode)) pause();
   }
@@ -102,26 +154,45 @@ function createCardFollowScroll({ element, window: win, document: doc, button: s
   doc.addEventListener('selectionchange', selection);
   button.addEventListener('click', follow);
   const api = {
-    request, pause, follow, isFollowing: () => following,
+    request, pause, follow, openLatest, isFollowing: () => following,
+    // 定位还在等最新提问那张卡（它不在首屏已加载的卡片里），调用方可再加载一页更早的卡片。
+    landingMissing: () => armedLive() && landMissing,
+    giveUpLanding() { if (armed) { cancelLanding(); request(); } },
     activate(id, { force = false } = {}) {
       if (id !== sessionId) {
-        if (sessionId) saved.set(sessionId, { following, top: element.scrollTop });
+        if (sessionId) saved.set(sessionId, { following, top: element.scrollTop, landed: landed || armed });
         const state = saved.get(id);
         sessionId = id; following = state?.following ?? true; pendingTop = state?.top ?? 0;
         userDirection = 0; epoch++;
+        cancelLanding();
+        // 用户自己翻到的阅读位置原样保留；新打开、或上次停在最新处的会话，按开关定位到最新提问。
+        if (!force && armOnSwitch && landOnOpen() && (!state || state.following || state.landed)) arm(false);
       }
-      if (force) follow();
+      if (force) openLatest();
       paint();
     },
+    epoch: () => epoch,
     capture: () => {
+      // 跟随最新时不量位置（2026-12-03 负责人 #252）：流式每次原位重画前都会来拍一次快照，跟随时 restore 只看 following，
+      // 在这里读 getBoundingClientRect / scrollTop 等于重画前先逼浏览器排一次版、重画后再排一次。top 留成用到才读。
+      if (following && pendingTop === null) {
+        return { sessionId, epoch, following, get top() { return element.scrollTop; }, anchorId: undefined, anchorOffset: 0 };
+      }
       const rect = element.getBoundingClientRect();
       const anchor = following || pendingTop !== null ? null : [...element.children].find(el => el.dataset.turnId && el.getBoundingClientRect().bottom > rect.top);
       return { sessionId, epoch, following, top: pendingTop ?? element.scrollTop,
         anchorId: anchor?.dataset.turnId, anchorOffset: anchor ? anchor.getBoundingClientRect().top - rect.top : 0 };
     },
     restore(snapshot) {
-      if (!snapshot || snapshot.sessionId !== sessionId || snapshot.epoch !== epoch) return;
-      if (following) { if (visible()) element.scrollTop = element.scrollHeight; request(); }
+      if (!snapshot || snapshot.sessionId !== sessionId) return;
+      // 新卡已挂好：等着定位的话现在定位（加载期间又被要求「看最新」时 epoch 会变，但仍是同一次打开）。
+      if (armedLive()) armReady = true;
+      if (landingLive() && tryLand()) { pendingTop = null; request(); paint(); return; }
+      if (snapshot.epoch !== epoch) return;
+      // 跟随最新时不在这里同步量布局：卡片刚换完 DOM，紧接着打字机还要藏字（再改一次 DOM），
+      // 这里读 clientHeight 等于为同一帧多排一次版（流式时每次重画约几十毫秒）。贴底交给下一帧绘制前的 request()。
+      // 跟随时连 paint() 也不在这里调：它要读 clientHeight（同样会强制排版），request() 的下一帧里会画。
+      if (following) { pendingTop = null; request(); return; }
       else {
         let anchor = snapshot.anchorId && [...element.children].find(el => el.dataset.turnId === snapshot.anchorId);
         // 锚点卡片在这期间被收进相邻消息组（隐藏、没有位置）时，改用它前面最近一张仍可见的卡片——通常就是组首那一行（2026-11-23 复审）。
@@ -145,4 +216,4 @@ function createCardFollowScroll({ element, window: win, document: doc, button: s
   element._cardFollowController = api; observeChildren();
   return api;
 }
-module.exports = { createCardFollowScroll };
+module.exports = { createCardFollowScroll, landingPosition };

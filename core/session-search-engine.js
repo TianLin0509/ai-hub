@@ -28,6 +28,9 @@ const {
 const { transcriptMdPath, writeTranscriptMarkdown } = require('./session-transcript-md.js');
 
 const PREWARM_AFTER_CHANGED_SOURCES = 32;
+// 全文索引整理最多每 24 小时一次（见 SqliteSessionSearchIndex.compactStorage）。
+const FTS_OPTIMIZE_INTERVAL_MS = 24 * 60 * 60_000;
+const FTS_OPTIMIZE_RETRY_MS = 60 * 60_000;
 
 // Non-Codex adapters still materialize source text and retain conservative
 // bounds. Codex uses a byte-filtered semantic stream, so its raw rollout size
@@ -59,6 +62,7 @@ function clipSource(source, options = {}) {
       }
       continue;
     }
+    if (doc.searchExcluded) { docs.push(doc); continue; }
     const remaining = maxSourceChars - chars;
     if (remaining <= 0) { truncated = true; break; }
     const limit = Math.min(maxDocChars, remaining);
@@ -488,6 +492,7 @@ class SessionSearchEngine {
         // 辅助索引是纯加速能力，失败只是回到顺序扫描，绝不该让 refresh 整体失败
         console.warn('[session-search] CJK aux backfill failed:', error && error.message);
       }
+      this.pendingMaintenance = this._maintenancePlan(parsedSources + metadataChanges);
       this.lastRefreshAt = Date.now();
       this.index.setMeta('lastRefreshAt', this.lastRefreshAt);
       // 刚重写过大量页，缓存被冲掉了，重新预热短词档。
@@ -519,6 +524,40 @@ class SessionSearchEngine {
       throw error;
     }).finally(() => { this.refreshPromise = null; });
     return this.refreshPromise;
+  }
+
+  // 整理（全文索引 optimize + 空闲页 VACUUM）不放在刷新请求里：首次在 2.6GB 库上要 3 分钟，
+  // 会撞上服务层的请求超时。写线程回完刷新结果后再单独跑（见 session-search-refresh-worker.js）。
+  _maintenancePlan(changedSources) {
+    const now = Date.now();
+    const optimizedAt = Number(this.index.getMeta('ftsOptimizedAt', 0)) || 0;
+    const attemptAt = Number(this.index.getMeta('ftsOptimizeAttemptAt', 0)) || 0;
+    const bulk = changedSources >= PREWARM_AFTER_CHANGED_SOURCES;
+    const optimizeFts = now - optimizedAt >= FTS_OPTIMIZE_INTERVAL_MS && now - attemptAt >= FTS_OPTIMIZE_RETRY_MS
+      && (bulk || !optimizedAt);
+    return optimizeFts || bulk ? { optimizeFts } : null;
+  }
+
+  runMaintenance(plan) {
+    if (!plan) return null;
+    const lease = this.index.acquireWriterLease(this.writerLeaseToken || undefined);
+    if (!lease) return null;
+    const previous = { phase: this.statusValue.phase, refreshing: this.statusValue.refreshing };
+    try {
+      // refreshing:true 让服务层不在整理期间空闲退出、不发后台补录。
+      this._emit({ phase: 'compacting', refreshing: true });
+      if (plan.optimizeFts) this.index.setMeta('ftsOptimizeAttemptAt', Date.now());
+      const compacted = this.index.compactStorage(plan);
+      if (compacted.optimizedFts || compacted.freedBytes) console.warn(`[session-search] index maintenance: fts=${compacted.optimizedFts} freed=${Math.round(compacted.freedBytes / 1048576)}MB in ${compacted.ms}ms`);
+      return compacted;
+    } catch (error) {
+      // 整理只省磁盘，失败不影响索引内容；隔 FTS_OPTIMIZE_RETRY_MS 再试。
+      console.warn('[session-search] index maintenance failed:', error && error.message);
+      return null;
+    } finally {
+      this.index.releaseWriterLease(lease);
+      this._emit({ phase: previous.phase === 'compacting' ? 'ready' : previous.phase, refreshing: false, index: this.index.getStats() });
+    }
   }
 
   async search(request = {}, snapshot = {}) {
@@ -575,7 +614,9 @@ class SessionSearchEngine {
     if (!this.options.transcriptDir) return null;
     const row = request.key
       ? this.index.db.prepare('SELECT key,source_key,title FROM sessions WHERE key=?').get(String(request.key))
-      : this.index.db.prepare('SELECT key,source_key,title FROM sessions WHERE hub_session_id=? ORDER BY updated_at DESC LIMIT 1').get(String(request.hubSessionId || ''));
+      : this.index.db.prepare('SELECT key,source_key,title FROM sessions WHERE hub_session_id=? ORDER BY updated_at DESC LIMIT 1').get(String(request.hubSessionId || ''))
+        // 组队成员等不进搜索池的会话没有 sessions 行，按旁表找它的聊天记录 md（2026-12-02）。
+        || (request.hubSessionId ? this.index.db.prepare('SELECT source_key AS key,source_key,title FROM hidden_sessions WHERE hub_session_id=? ORDER BY updated_at DESC LIMIT 1').get(String(request.hubSessionId)) : null);
     if (!row) return null;
     const file = transcriptMdPath(this.options.transcriptDir, row.source_key);
     return { key: row.key, title: row.title, path: file, exists: fs.existsSync(file) };

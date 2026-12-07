@@ -89,7 +89,7 @@ function sameText(recText, itemText) {
 function askMatches(rec, sessionId, question, recommendation) { return !!rec && rec.sessionId === sessionId && sameText(rec.question, question) && sameText(rec.recommendation, recommendation); }
 
 // sessions：会话号 → { open, closedByUser }（可缺省，缺省时不做「会话已关」判断）。appVersion：当前 Hub 版本。
-function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], answered = [], parks = {}, skips = [], sessions = null, appVersion = '', now = Date.now() } = {}) {
+function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], answered = [], parks = {}, skips = [], sessions = null, appVersion = '', spoke = {}, now = Date.now() } = {}) {
   const cardOf = new Map((cards || []).filter(c => c && c.sessionId).map(c => [c.sessionId, c]));
   const rowOf = new Map((tasks || []).map(r => [r.id, r]));
   const { leadOf, teamOfLead } = teamIndex(teams);
@@ -97,7 +97,7 @@ function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], ans
   const titleOf = sid => rowOf.get(sid)?.title || info(sid)?.title || teamOfLead.get(sid)?.title || clip(sid, 8);
   const projectOf = sid => { const lead = leadOf.get(sid) || (teamOfLead.has(sid) ? sid : null); return lead ? { leadSid: lead, project: titleOf(lead) } : { leadSid: null, project: '独立会话' }; };
   const cardDecision = sid => { const c = cardOf.get(sid); return c && c.plain && !c.decisionAnsweredAt ? realDecision(c.plain.decision) : null; };
-  const busy = sid => rowOf.get(sid)?.state === 'run';
+  const busy = sid => ['run', 'bg'].includes(rowOf.get(sid)?.state);
   const manualPark = sid => { const p = parks[sid]; const at = rowOf.get(sid)?.at || 0; return !!(p && p.at && !(at > p.at)); };
 
   const verOf = cardVersion;
@@ -131,7 +131,9 @@ function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], ans
     }
     return '';
   };
-  const items = [], queued = [], skipped = [], seenMain = new Set(), seenUnv = new Set(), seenSkip = new Set();
+  const items = [], queued = [], skipped = [], seenMain = new Set(), seenUnv = new Set(), seenSkip = new Set(), decidedByUser = [];
+  // 以及发话那一刻记下的同一问，一律算已决策，不进「待你定」，也不出侧栏红标。
+  const askKey = (q, r) => norm(q).slice(0, 80) + '|' + norm(r).slice(0, 40);
   let parked = 0, members = 0;
   const push = (base) => {
     // 成员、子会话的问题由负责人汇总后再报，这里不出现。
@@ -141,6 +143,14 @@ function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], ans
     const q = base.fullQuestion ?? base.question, r = base.fullRecommendation ?? base.recommendation;
     // 跳过身份用能拿到的最全文本：编号若能对上卡片，就用卡片全文（见下方编号补全文）。
     const aq = base.askQuestion ?? q, ar = base.askRecommendation ?? r;
+    const sp = spoke && spoke[base.sessionId];
+    if (sp) {
+      const key = askKey(aq, ar);
+      // 问句记忆只管进展卡（卡一改 mtime 就变，同一问会「看起来是新的」），且只管发话后 24 小时；
+      // 待定编号每次都是负责人新回复里判出的新一问，不靠问句记忆压（复审 2026-12-03）。
+      const sameCardAsk = base.source === 'card' && !base.code && (sp.asks || []).includes(key) && now - (sp.at || 0) < 24 * 3600000;
+      if ((base.waitingSinceAt || 0) <= (sp.at || 0) || sameCardAsk) { decidedByUser.push({ sessionId: base.sessionId, key }); return; }
+    }
     const manual = skipOf(base.sessionId, aq, ar), auto = manual || keptOf(base.sessionId, aq, ar) ? '' : expiredWhy(base);
     if (!manual && !auto) seen.add(base.sessionId);
     if (!manual && !auto && manualPark(base.sessionId)) { parked++; return; }
@@ -229,11 +239,13 @@ function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], ans
     const status = closed ? 'done'
       : askingNow.has(r.id) || (r.state === 'wait' && !quieted.has(r.id)) ? 'waiting'
       : r.state === 'error' || (plain && plain.status === '卡住') || ms.some(m => m.state === 'error') ? 'stuck'
-      : r.state === 'run' || ms.some(m => m.state === 'run' || m.state === 'wait') || cardOpen ? 'running' : 'done';
+      : ['run', 'bg', 'quota', 'timer'].includes(r.state) || ms.some(m => ['run', 'bg', 'quota', 'timer', 'wait'].includes(m.state)) || cardOpen ? 'running' : 'done';
     const at = Math.max(r.at || 0, ...ms.map(m => m.at || 0));
     firstLevel.push({ sessionId: r.id, title: r.title, status, closed,
       warn: status !== 'done' && (status === 'stuck' || !!(card && card.stale) || ms.some(m => m.state === 'error')),
       line: clip((plain && plain.line) || r.line || '', 80),
+      task: clip((plain && plain.task) || '', 50),
+      explain: clip((plain && plain.explain) || '', 160),
       lastActiveAt: at, lastActive: at ? ago(now - at) + (now - at < 60000 ? '' : '前') : '' });
   }
   const SR = { waiting: 0, stuck: 1, running: 2, done: 3 };
@@ -242,15 +254,29 @@ function buildOverview({ tasks = [], teams = [], cards = [], decisions = [], ans
   const counts = { waiting: 0, stuck: 0, running: 0, done: done.length };
   for (const x of active) counts[x.status]++;
 
+  // 12-06 去噪：进展卡「等你拍板」写的是要你动手（重启、扫码、登录…）或推荐和不回一样的，不进待你定、不亮红、不推手机，
+  // 在当前概览里轻量一行；「办完了」只记在本机界面（renderer/assistant-overview.js），不通知负责人。成员的由负责人汇总，不单列。
+  const todos = [];
+  for (const c of cards || []) {
+    const t = c && c.sessionId && c.plain && c.plain.todo;
+    if (!t || !t.text || leadOf.has(c.sessionId) || info(c.sessionId)?.closedByUser) continue;
+    if (now - (c.mtimeMs || now) > EXPIRE_MS) continue;
+    todos.push({ id: 'todo:' + c.sessionId + ':' + cardVersion(t.text, t.recommendation || ''), sessionId: c.sessionId, title: titleOf(c.sessionId),
+      kind: t.kind === 'default' ? 'default' : 'action', text: clip(t.text, 80), recommendation: clip(t.recommendation || '', 60),
+      ifNoReply: clip(t.ifNoReply || '', 60), reason: t.reason || '', at: c.mtimeMs || now, waited: ago(Math.max(0, now - (c.mtimeMs || now))) });
+  }
+  todos.sort((a, b) => (a.kind === 'action' ? 0 : 1) - (b.kind === 'action' ? 0 : 1) || b.at - a.at);
+
   // 红点＝全部有依据、还没回的（含折叠的、等太久的），和左栏「待你定」同一口径（审查第 4 项）。
   const badge = verified.length;
   return {
     ok: true, at: now,
-    decisions: { main, more, unverified, replied, badge, skipKeysInUse: [...inUse],
+    decisions: { main, more, unverified, replied, badge, skipKeysInUse: [...inUse], decidedByUser,
       skipped: skipped.sort((a, b) => (a.skipKind === 'manual' ? 0 : 1) - (b.skipKind === 'manual' ? 0 : 1) || (b.skippedAt - a.skippedAt) || (a.waitedMs - b.waitedMs)),
       filtered: { unverified: unverified.length, parked, stale: verified.filter(x => x.stale).length, members,
-        skipped: skipped.filter(x => x.skipKind === 'manual').length, expired: skipped.filter(x => x.skipKind === 'auto').length } },
+        skipped: skipped.filter(x => x.skipKind === 'manual').length, expired: skipped.filter(x => x.skipKind === 'auto').length, decidedByUser: decidedByUser.length } },
     progress: { rows: active, done, counts, total: active.length, summary: plainSummary(counts) },
+    todos,
   };
 }
 

@@ -67,6 +67,7 @@ function createConfigModalController({
     return normalizeCardDisplayConfig({
       cardFontSize: configEl('cfg-card-font-size')?.value,
       cardFontFamily: configEl('cfg-card-font-family')?.value,
+      cardOpenAt: configEl('cfg-card-open-at-question') && !configEl('cfg-card-open-at-question').checked ? 'bottom' : 'question',
     });
   }
 
@@ -75,6 +76,7 @@ function createConfigModalController({
     if (configEl('cfg-card-font-size')) configEl('cfg-card-font-size').value = String(normalized.cardFontSize);
     if (configEl('cfg-card-font-size-value')) configEl('cfg-card-font-size-value').textContent = `${normalized.cardFontSize}px`;
     if (configEl('cfg-card-font-family')) configEl('cfg-card-font-family').value = normalized.cardFontFamily;
+    if (configEl('cfg-card-open-at-question')) configEl('cfg-card-open-at-question').checked = normalized.cardOpenAt !== 'bottom';
     if (apply) applyCardDisplaySettings(normalized);
     return normalized;
   }
@@ -410,6 +412,28 @@ function createConfigModalController({
       document.getElementById('cfg-codex-url').value = cfg.codexApiBaseUrl || '';
       document.getElementById('cfg-codex-model').value = cfg.codexApiModel || '';
       savedCardDisplay = setCardDisplayForm(cfg);
+      // 哪几家可勾由 registry.STRUCTURED_AVAILABLE 决定；本版默认开的那家（registry.structuredDefaults()）不再显示「实验」。
+      const channelRegistry = (() => { try { return require('../core/channel/registry') || {}; } catch { return {}; } })();
+      const structuredAvailable = channelRegistry.STRUCTURED_AVAILABLE || {};
+      const structuredDefaultsMap = typeof channelRegistry.structuredDefaults === 'function'
+        ? channelRegistry.structuredDefaults() : (channelRegistry.STRUCTURED_DEFAULTS || {});
+      for (const kind of ['claude', 'codex', 'gemini']) {
+        const box = configEl('cfg-structured-primary-' + kind);
+        if (!box) continue;
+        const available = structuredAvailable[kind] !== false;
+        const defaultOn = structuredDefaultsMap[kind] === true;
+        box.checked = cfg.structuredPrimaryByKind?.[kind] === true;
+        box.disabled = !available;
+        const label = box.closest?.('label');
+        label?.classList?.toggle('is-unavailable', !available);
+        const note = label?.querySelector?.('.config-structured-note');
+        // Antigravity 结构化只给本人打字的会话，组队成员 / AI 派活仍用终端。
+        if (note) {
+          note.textContent = typeof channelRegistry.structuredNoteText === 'function'
+            ? channelRegistry.structuredNoteText(kind, { available, defaultOn })
+            : (!available ? '验收中，暂不可开' : defaultOn ? (kind === 'gemini' ? '组队成员仍用终端' : '') : (kind === 'gemini' ? '实验 · 组队成员仍用终端' : '实验'));
+        }
+      }
       setNotificationForm(cfg);
       setOperationsForm(cfg);
       updateClaudeBackendControls();
@@ -497,6 +521,7 @@ function createConfigModalController({
     if (!modal || modal.dataset.configBound) return;
     modal.dataset.configBound='true';
     configEl('account-config-save')?.addEventListener('click',saveAccountConfig);
+    configEl('btn-config-accounts')?.addEventListener('click', closeConfigModal);
     document.getElementById('config-close').addEventListener('click', closeConfigModal);
     document.getElementById('config-cancel').addEventListener('click', closeConfigModal);
     const backBtn = document.getElementById('config-back');
@@ -518,10 +543,17 @@ function createConfigModalController({
     if (cardFamily) cardFamily.addEventListener('change', previewCardDisplay);
     const notificationTest = configEl('config-notification-test');
     if (notificationTest) notificationTest.addEventListener('click', testCompletionNotification);
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeConfigModal(); });
+    let backdropPointerDown = null;
+    modal.addEventListener('mousedown', (e) => { backdropPointerDown = e.target === modal; });
+    modal.addEventListener('click', (e) => {
+      const allowClose = backdropPointerDown !== false;
+      backdropPointerDown = null;
+      if (e.target === modal && allowClose) closeConfigModal();
+    });
     document.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (e.key === 'Escape' && !modal.classList.contains('hidden')) {
-        e.preventDefault(); closeConfigModal();
+        e.preventDefault(); e.stopPropagation(); closeConfigModal();
       }
     });
   
@@ -533,6 +565,10 @@ function createConfigModalController({
       const newConfig = {
         proxy: document.getElementById('cfg-proxy').value.trim() || undefined,
         ...readCardDisplayForm(),
+        // 置灰（今晚不可开）的那几家不提交，已存的值原样保留。
+        ...(configEl('cfg-structured-primary-claude') ? { structuredPrimaryByKind: Object.fromEntries(['claude', 'codex', 'gemini']
+          .filter(kind => !configEl('cfg-structured-primary-' + kind)?.disabled)
+          .map(kind => [kind, !!configEl('cfg-structured-primary-' + kind)?.checked])) } : {}),
         notificationIncludePreview: notificationForm.notificationIncludePreview,
         notificationNotifyGroupChats: notificationForm.notificationNotifyGroupChats,
         feishuTarget: notificationForm.feishuTarget,

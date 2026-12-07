@@ -157,9 +157,12 @@ function normalizeRequest(request, now = Date.now()) {
       filter[key] = [...new Set(ids.filter(id=>typeof id==='string' && id))].sort();
     }
   }
+  const excludeHubSessionIds = Array.isArray(request.excludeHubSessionIds)
+    ? [...new Set(request.excludeHubSessionIds.filter(id => typeof id === 'string' && id))].sort()
+    : [];
   const sort = query ? normalizeSort(request.sort, query) : normalizeSort(request.sort === 'relevance' ? 'conversationTime' : request.sort);
   return { query, providers:[...new Set(Array.isArray(request.providers)?request.providers:[])].sort(), scopes,
-    project:normalize(request.project), projectFilter:normalizeProjectFilter(request.projectFilter), sessionFilter:filter, sort,
+    project:normalize(request.project), projectFilter:normalizeProjectFilter(request.projectFilter), sessionFilter:filter, excludeHubSessionIds, sort,
     direction: request.direction || (sort==='title'?'asc':'desc'),
     time:{field:time.field === 'conversationTime' ? 'conversationTime':'eventTime',from,to,timeZone:time.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone},
     limit:Math.min(200,Math.max(1,Number(request.limit || request.pageSize)||50)), now };
@@ -215,11 +218,13 @@ class QuerySnapshot {
       this.timed = from != null || to != null;
       this.rangeSessions = this.timed ? (cached ? this.rangeFromCatalog(from ?? 0, to ?? Number.MAX_SAFE_INTEGER)
         : new Set(this.db.prepare(`SELECT DISTINCT session_key FROM docs WHERE scope IN ('user','assistant') AND event_id<>'last-output-preview' AND timestamp>0 AND timestamp>=? AND timestamp<=?`).all(from ?? 0,to ?? Number.MAX_SAFE_INTEGER).map(r=>r.session_key))) : null;
+      const excluded = request.excludeHubSessionIds && request.excludeHubSessionIds.length ? new Set(request.excludeHubSessionIds) : null;
       this.allowed = new Set([...this.sessions.values()].filter(s=>
         matchesSearchProvider(s.provider, request.providers)
         && (!request.project || normalize(`${s.projectLabel||''} ${s.cwd||''}`).includes(request.project))
         && matchesProjectFilter(s.cwd, request.projectFilter)
         && (!request.sessionFilter || request.sessionFilter.hubSessionIds.includes(s.hubSessionId) || request.sessionFilter.meetingIds.includes(s.meetingId))
+        && !(excluded && s.hubSessionId && excluded.has(s.hubSessionId))
         && (!this.timed || field!=='conversationTime' || (s.lastConversationAt && s.lastConversationAt >= (from??0) && s.lastConversationAt <= (to??Number.MAX_SAFE_INTEGER)))
       ).map(s=>s.key));
       this.allAllowed = this.allowed.size === this.sessions.size;
@@ -485,7 +490,9 @@ class SearchCursorStore {
         try { cursor=JSON.parse(Buffer.from(String(request.cursor),'base64url').toString()); } catch { throw new Error('搜索游标无效，请重新搜索'); }
         snapshot=this.snapshots.get(cursor.id);
         if(!snapshot) throw new Error('搜索快照已过期，请重新搜索');
-        if(JSON.stringify(normalizeRequest(request,snapshot.request.now))!==JSON.stringify(snapshot.request)) throw new Error('搜索条件已改变，请重新搜索');
+        // 成员名单由主进程每次现取，翻页期间有人入队也不算「条件已改变」。
+        const sameConditions=(a)=>JSON.stringify({...a,excludeHubSessionIds:undefined});
+        if(sameConditions(normalizeRequest(request,snapshot.request.now))!==sameConditions(snapshot.request)) throw new Error('搜索条件已改变，请重新搜索');
         if(!['scan','page'].includes(cursor.kind) || !Number.isInteger(cursor.offset) || cursor.offset<0 || (cursor.kind==='page' && !snapshot.done)) throw new Error('搜索游标无效');
       } else {
         if(this.snapshots.size>=4) { const [id,old]=this.snapshots.entries().next().value; old.close(); this.snapshots.delete(id); }

@@ -137,6 +137,7 @@ function createTerminalLinkRegistrar({ getCwd, openPathInHub, onContextMenu, onE
     // Those are valid URL/path continuation characters; rejecting them before
     // the shared candidate parser sees the joined token splits valid links.
     const LINK_BOUNDARY_RE = /[^\r\n\s'"`<>|]/;
+    const CONTINUATION_MARK_RE = /[\\/.?=&#%:~]/;
     let provider = null;
     let hoveredLink = null;
     let pressedLink = null;
@@ -289,7 +290,11 @@ function createTerminalLinkRegistrar({ getCwd, openPathInHub, onContextMenu, onE
       // evidence that this was a visual wrap. A path-looking token alone is not
       // enough: otherwise the next independent output line gets swallowed into
       // a perfectly valid but incorrect URL/path.
-      return nearRightEdge;
+      // 没贴满整行（差几列）时还要有一条续行证据：一行网址恰好停在离右边几列处、下一行是顶格的独立单词
+      // （如 PTY_PATH_LINKS_DONE、Done）时，原来会被拼成一个错的网址（2026-12-03 #298）。
+      // 证据二选一：下一行有缩进（Claude Code / Codex 等 TUI 自己折行时续行带缩进，哈希、无标点的名字也能接上），
+      // 或下一行开头的词带路径/网址分隔符。顶格又不带分隔符的，多半是 shell 的独立输出（真折行 xterm 会标 isWrapped）。
+      return nearRightEdge && (/^\s/.test(curRaw) || CONTINUATION_MARK_RE.test(curToken));
     };
 
     provider = {

@@ -7,9 +7,10 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
   // 记忆、手机连接、新开助理）、通知和「打开前台」；旧入口按钮不存在时用一个不挂到页面上的占位，省得处处判空。
   const nav = document.getElementById('btn-assistant') || Object.assign(document.createElement('button'), { innerHTML: '<span class="btn-label">助理</span>' });
   let epoch = 0, opening = null, overview = null, sequence = 0, switching = false;
-  const resumeBar = require('./assistant-resume-card').mountResumeBar({ document, ipcRenderer, showMessage,
-    openSession: async id => { closeOtherPanels(); await openSession(id); } });
-  void resumeBar.load();
+  // 重启 / 自动续跑的记录照旧进「当前概览」的「续跑」Tab，提醒只在全局概览条上显示数字（assistant-overview-strip.js）。
+  // 全局概览条：常驻窗口最上方的工具栏，任何会话、任何页面都在。
+  // 公司版关着旧助理（features.assistant=false）：没有前台数据，不挂概览条。
+  if (require('../core/distribution').featureEnabled('assistant')) require('./assistant-overview-strip').mountOverviewStrip({ document, window, overview: overviewModal() });
   // 背后的通知照旧：交卷与请拍板仍记进前台对话记录、推到手机，请拍板仍计入概览「待你定」红点；只是不再挂顶部浮条。
   // 模块保留（单测与以后想恢复时用）。
   const setClass = (element, name, value) => { if (element.classList.contains(name) !== value) element.classList.toggle(name, value); };
@@ -52,19 +53,14 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
     // 换成「当前概览」一个按钮（待我决策 + 任务进展弹窗，renderer/assistant-overview.js）和「⋯」，低频功能都收进「⋯」，一项不丢。
     const tools = document.getElementById('toolbar-actions');
     if (!tools) return;
-    if (!active) { tools.querySelectorAll(':scope > .assistant-overview-btn, :scope > .assistant-more').forEach(el => el.remove()); document.querySelector('.assistant-more-menu')?.remove(); return; }
+    if (!active) { tools.querySelectorAll(':scope > .assistant-more').forEach(el => el.remove()); document.querySelector('.assistant-more-menu')?.remove(); return; }
     const more = tools.querySelector('.assistant-more');
     if (more) { more.dataset.kind = session.kind; more.disabled = switching; return; }
-    const ov = document.createElement('button'); ov.type = 'button'; ov.className = 'btn-zoom assistant-overview-btn';
-    ov.innerHTML = '当前概览<span class="ov-badge" hidden></span><span class="ov-badge ov-badge-stall" hidden></span>'; ov.title = '待我决策：真要你拍板的事，可以直接回复；任务进展：各任务一句话进展；续跑：疑似停住的会话';
-    overviewModal().registerBadge(ov.querySelector('.ov-badge:not(.ov-badge-stall)'));
-    overviewModal().registerStallBadge?.(ov.querySelector('.ov-badge-stall'));
-    ov.addEventListener('click', () => { void overviewModal().open(); });
+    // 2026-11-27：「当前概览」按钮改成全局概览条（assistant-overview-strip.js），这里只留「⋯」。
     const dots = document.createElement('button'); dots.type = 'button'; dots.className = 'btn-zoom assistant-more'; dots.textContent = '⋯';
     dots.title = '前台的低频功能：切换后端、关注回复记录、工作档案、助理记忆、手机连接、新开助理'; dots.dataset.kind = session.kind;
     dots.addEventListener('click', event => { event.stopPropagation(); toggleMore(dots); });
-    tools.prepend(ov, dots);
-    void overviewModal().load().catch(() => {});
+    tools.prepend(dots);
   }
   function overviewModal() {
     return require('./assistant-overview').getAssistantOverview({ document, window, ipcRenderer, showMessage,
@@ -79,6 +75,7 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
     menu.innerHTML = `<button type="button" data-assistant-more="notices">关注回复记录${unread ? `（${unread} 条未读）` : ''}<small>你说过「有新回复时提醒我」的任务</small></button><div class="assistant-notifications" hidden><div class="assistant-notice-list"></div></div>`
       + '<button type="button" data-assistant-more="workbench">工作档案<small>助理的 Markdown 工作档案</small></button>'
       + '<button type="button" data-assistant-more="memory">助理记忆<small>助理积累的偏好（USER.md），可直接编辑</small></button>'
+      + '<button type="button" data-assistant-more="always-on">助理常驻：读取中…<small>手机或助理面板等入口最近 30 分钟用过时，助理不被自动休眠、退出会后台拉起；久不用就释放内存，用到再拉起</small></button>'
       + '<button type="button" data-assistant-more="rotate">新开助理<small>写好交接后换一个新会话，旧会话保留</small></button>'
       + `<hr><small style="padding:2px 10px">前台后端（当前 ${esc(label)}）</small>`
       + BACKENDS.map(k => `<button type="button" data-assistant-backend="${esc(k)}"${k === kind ? ' aria-current="true"' : ''}>${k === kind ? '✓ ' : ''}${esc(getKindLabel(k))}</button>`).join('');
@@ -92,6 +89,7 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
       if (read) { void call('assistant:mark-notification-read', { id: read.dataset.assistantRead }).then(refresh).catch(error => showMessage?.(error.message)); return; }
       const m = event.target.closest('[data-assistant-more]')?.dataset.assistantMore;
       if (!m) return;
+      if (m === 'always-on') { void toggleAlwaysOn(event.target.closest('[data-assistant-more]')); return; }
       if (m === 'notices') { const box = menu.querySelector('.assistant-notifications'); box.hidden = !box.hidden; if (!box.hidden) { paintNotices(); void refresh(); } return; }
       menu.remove();
       if (m === 'workbench') void call('assistant:open-workbench').catch(error => showMessage?.(error.message));
@@ -100,6 +98,26 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
     });
     document.body.append(menu);
     menu.querySelector('button')?.focus();
+    void paintAlwaysOn(menu.querySelector('[data-assistant-more="always-on"]'));
+  }
+  // 助理常驻（2026-11-27，默认开）：菜单里直接切换，状态存在助理自己的记录里。
+  function alwaysOnLabel(button, on) {
+    if (!button) return;
+    button.dataset.on = on ? '1' : '0';
+    button.firstChild.textContent = on ? '✓ 助理常驻（用时常驻）：已开启' : '助理常驻：已关闭（点击开启）';
+  }
+  async function paintAlwaysOn(button) {
+    try { const r = await call('assistant:always-on'); alwaysOnLabel(button, r?.alwaysOn !== false); }
+    catch { alwaysOnLabel(button, true); }
+  }
+  async function toggleAlwaysOn(button) {
+    const next = button?.dataset.on !== '1';
+    try {
+      const r = await call('assistant:set-always-on', { enabled: next });
+      if (r && r.ok === false) throw new Error(r.error || '未能切换');
+      alwaysOnLabel(button, r.alwaysOn);
+      showMessage?.(r.alwaysOn ? '助理常驻已开启：最近 30 分钟用过助理或手机等入口时不被自动休眠，退出会自动拉起；久不用时释放，用到再拉起。' : '助理常驻已关闭：助理和普通会话一样，闲置 60 分钟会自动休眠。');
+    } catch (error) { showMessage?.(`助理常驻未切换：${error.message}`); }
   }
   // 手动换班：让当前助理写交接，再换一个干净的新会话（平时由 Hub 在你空闲时自动进行）。
   async function rotateNow() {
@@ -146,6 +164,8 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
       try {
         const result = await call('assistant:ensure-session');
         if (ticket !== epoch) return;
+        // 点开助理页 = 看过通知（2026-12-06 消息降噪 E1 第 10 条），也算人在电脑前。
+        void call('assistant:mark-notification-read', { all: true }).catch(() => {});
         closeOtherPanels();
         await openSession(result.sessionId, result.session);
         void refresh();
@@ -162,18 +182,10 @@ function createAssistantPanel({ document, ipcRenderer, getSession, getActiveSess
     // 会话进展来得勤：助理页开着时那一行就在眼前，不再点亮红点；页关着才亮，提示去看。
     if (notice?.kind === 'session-progress') { if (!isOpen()) { nav.classList.add('assistant-has-unread'); nav.title = '助理 · 有会话停下来了，进展在助理对话里'; } }
     else { nav.classList.add('assistant-has-unread'); nav.title = '助理 · 关注任务有新回复'; }
+    // 重启 / 自动续跑、负责人交卷与请拍板、关注回复都只体现在全局概览条的数字和红点上，细节在「当前概览」弹窗与前台对话记录里。
     if (notice?.kind === 'reminder') showMessage?.(notice.text);
-    // 重启后续跑：窗口顶部出提示条，「全部继续」一键给被打断的会话各发一句继续（assistant-resume-card.js）。
-    else if (notice?.kind === 'restart-resume') { if (!resumeBar.current()) void resumeBar.load(); }
-    // 自动续跑：卡片随助理对话记录推到顶部提示条（assistant-resume-card.js），不再弹一句提示。
-    else if (notice?.kind === 'auto-resume') { if (!resumeBar.current()) void resumeBar.load(); }
-    // 会话进展：那一行已经在助理对话里，会话答完时 Hub 另有完成通知，这里不再弹提示条。
-    else if (notice?.kind === 'session-progress') {}
-    else if (notice?.kind === 'lead-handoff' || notice?.kind === 'lead-decide') {}
-    else if (notice?.text) showMessage?.(`${notice.title || '关注任务'}有新回复，可在前台查看。`);
     if (isOpen()) void refresh();
-    // 负责人请拍板 / 交卷：当前概览的红点和弹窗跟着刷新。
-    if (notice?.kind === 'lead-decide' || notice?.kind === 'lead-handoff') void overviewModal().refresh().catch(() => {});
+    if (notice?.kind !== 'session-progress') void overviewModal().refresh().catch(() => {});
   });
   return { open, close, refresh, syncSession, isOpen, switchBackend, openPage: open, isPageOpen: isOpen };
 }

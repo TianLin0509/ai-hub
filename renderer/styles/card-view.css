@@ -256,7 +256,7 @@
 }
 .view-toggle-btn.active {
   background: var(--ui-purple-1);
-  color: white;
+  color: var(--brand-ink, #fff);
 }
 
 /* Narrow main panels need a dedicated control row. The old absolute offsets
@@ -884,6 +884,7 @@
 .turn-activity-status.completed { color: var(--mark-green); border-color: rgba(var(--rgb-success), .38); }
 .turn-activity-status.failed { color: var(--mark-red); border-color: rgba(var(--rgb-danger), .42); }
 .turn-activity-status.cancelled { color: var(--mark-slate); }
+.turn-activity-status.unknown { color: var(--text-primary); background: rgba(var(--rgb-neutral), .12); border-color: rgba(var(--rgb-neutral), .42); }
 
 /* ROI #3: deterministic delivery capsule. No model call is involved; all
    fields come from tool events, command outcomes and verified local paths. */
@@ -1167,6 +1168,43 @@
   padding: 5px 9px;
   font-size: 11px;
 }
+/* W-H：只读的「无新进展」回合折成卡头一行，正文气泡与底部用量行不显示。 */
+.turn-card.no-update-compact .turn-primary,
+.turn-card.no-update-compact .turn-foot-meta { display: none; }
+.turn-card.no-update-compact .turn-noupdate-line { color: var(--text-secondary, #6b7280); font-size: 12px; margin-left: 4px; }
+/*
+   不显示头像和名字、气泡、速度与操作按钮，贴在上一条回复下面；「工具 N 条」保留，点开看步骤。 */
+.turn-card.no-update-compact .chat-message-bubble,
+.turn-card.no-update-compact .turn-who,
+.turn-card.no-update-compact .turn-speed,
+.turn-card.no-update-compact .turn-actions { display: none; }
+.msg-overlay .turn-card.no-update-compact > .turn-avatar,
+.msg-overlay .turn-card[data-chat-style='message'].no-update-compact > .turn-avatar { visibility: hidden; height: 0; min-height: 0; margin-top: 0; }
+.msg-overlay .turn-card[data-chat-style='message'].no-update-compact { margin-top: -18px; margin-bottom: 10px; }
+.msg-overlay .turn-card[data-chat-style='message'].no-update-compact .turn-head { margin-bottom: 0; min-height: 0; }
+.turn-card.no-update-compact .turn-head .turn-meta { order: 0; }
+/* 相邻几张再并成一行「无新进展 ×N · 起–止 · 共 M 步」（renderer/noupdate-runs.js）；收起时组首只留这一行，组员藏起。 */
+.msg-overlay > .turn-card.noupdate-run-member:not(.noupdate-run-open) { display: none; }
+.turn-card.noupdate-run-head:not(.noupdate-run-open) > .turn-content > .turn-head > :not(.noupdate-run-bar) { display: none; }
+/* 组首自己带的思考进展、改文件标签、经典卡片里的工具簇等也一起收起，只留合并行（agy 审查 P1）。 */
+.turn-card.noupdate-run-head:not(.noupdate-run-open) > .turn-content > :not(.turn-head) { display: none; }
+.noupdate-run-bar { order: -1; cursor: pointer; color: var(--text-secondary, #6b7280); font-size: 12px; margin-left: 4px; }
+.noupdate-run-bar:hover, .noupdate-run-bar:focus-visible { color: var(--fg-strong, #1f2937); outline: none; }
+.noupdate-run-caret { display: inline-block; width: 1em; }
+.msg-overlay .turn-card[data-chat-style='message'].noupdate-run-member.noupdate-run-open { margin-top: -6px; }
+/* W-H「绝不沉默」兜底行：紧跟「工作中」，灰字一行；可能卡住时转为提醒色并出现「看后台」「停止」。 */
+.msg-overlay > .live-silence-line {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 6px 10px; font-size: 11.5px; line-height: 1.5; color: var(--text-secondary, #6b7280);
+}
+.live-silence-line .live-silence-acts { display: none; gap: 6px; }
+.live-silence-line[data-stuck="1"] { color: var(--status-warning, #9a6a06); }
+.live-silence-line[data-stuck="1"] .live-silence-acts { display: inline-flex; }
+.live-silence-btn {
+  height: 20px; padding: 0 8px; border: 1px solid var(--border-color, #d5dae2); border-radius: 4px;
+  background: var(--surface-canvas, #fff); color: var(--text-primary, #1f2937); font-size: 11px; cursor: pointer;
+}
+.live-silence-btn:hover { border-color: var(--accent-blue, #3478f6); color: var(--accent-blue, #3478f6); }
 /* Explicit working feedback stays active: a small rotating ring and a color
    pulse, without scaling or moving text. General UI motion rules stay separate. */
 /* === Spec 3 · 长 markdown 文本默认折叠 === */
@@ -1391,6 +1429,13 @@
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+.card-history-soft {
+  color: var(--fg-muted);
+  font-size: 12px;
+}
+.card-history-status.card-history-soft {
+  padding: 4px 20px;
+}
 .card-history-more {
   display: block;
   margin: 8px auto 16px;
@@ -1593,7 +1638,7 @@
 .msg-overlay:hover::-webkit-scrollbar-thumb { background: rgba(var(--rgb-neutral), 0.4); }
 
 /* header：视图切换高亮去紫换蓝 */
-.view-toggle-btn.active { background: var(--link); color: var(--fg-inverse); }
+.view-toggle-btn.active { background: var(--brand); color: var(--brand-ink, #fff); }
 
 /* === 卡片多选（微信式「多选 → 逐条转发」） ===
    进入多选后：每张卡片前面长出一个小圆圈（用 ::before 而不是插真节点，
@@ -1634,7 +1679,7 @@
 .msg-overlay.multi-select-active .turn-card.multi-selected::before {
   border-color: var(--ui-purple-2);
   background: var(--ui-purple-2);
-  color: var(--fg-inverse);
+  color: var(--brand-ink, #fff);
 }
 .msg-overlay.multi-select-active .turn-card.multi-selected {
   background: rgba(var(--rgb-brand), 0.12);
@@ -1729,6 +1774,41 @@
 .msg-overlay .turn-card.user.team-notice:not(:has(.team-notice-fold[open])) .turn-actions { display: none; }
 
 /*
+   折叠时不显示卡片头里的时间、送达勾、字数——它们在悬停提示里，展开后照常出现。 */
+.turn-card.user.team-notice .turn-head { min-width: 0; max-width: 42%; flex: 0 0 auto; }
+/* 气泡里横排：概要占满、时间贴在行尾；展开后照旧上下排。 */
+.turn-card.user.team-notice:not(:has(.team-notice-fold[open])) .chat-message-bubble { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.turn-card.user.team-notice:not(:has(.team-notice-fold[open])) .chat-message-bubble > .turn-body { flex: 1 1 auto; min-width: 0; }
+.turn-card.user.team-notice:has(.team-notice-fold[open]) .turn-head { max-width: none; }
+.turn-card.user.team-notice .notice-sender { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; max-width: 100%; font-weight: 600; color: var(--fg-strong); }
+.turn-card.user.team-notice .notice-sender-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.turn-card.user.team-notice .notice-sender-more { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--fg-muted, inherit); }
+.turn-card.user.team-notice .notice-sender-link { cursor: pointer; }
+.turn-card.user.team-notice .notice-sender-link:hover .notice-sender-name,
+.turn-card.user.team-notice .notice-sender-link:focus-visible .notice-sender-name { color: var(--accent, #3478f6); text-decoration: underline; outline: none; }
+.turn-card.user.team-notice .turn-content { cursor: pointer; }
+.turn-card.user.team-notice:has(.team-notice-fold[open]) .turn-content { cursor: auto; }
+.turn-card.user.team-notice:has(.team-notice-fold[open]) .turn-head { cursor: pointer; }
+.turn-card.user.team-notice .team-notice-line { color: var(--fg-strong); }
+.team-notice-time { flex: none; font-size: 11.5px; color: var(--fg-muted, inherit); opacity: .75; white-space: nowrap; }
+.turn-card.user.team-notice:has(.team-notice-fold[open]) .team-notice-time { display: none; }
+.turn-card.user.team-notice:not(:has(.team-notice-fold[open])) .turn-head .turn-meta,
+.turn-card.user.team-notice:not(:has(.team-notice-fold[open])) .turn-head .turn-prompt-receipt,
+.turn-card.user.team-notice:not(:has(.team-notice-fold[open])) .turn-head .chat-word-count { display: none; }
+/* 合并的团队消息展开后逐条列出「发件人 + 概要」，每条再点开看原文；最后是给模型看的原始格式。 */
+.notice-items { margin: 2px 0 6px; padding: 0; list-style: none; }
+.notice-items > li { margin: 0; padding: 2px 0; border-bottom: 1px solid var(--border-subtle, rgba(0,0,0,.06)); }
+.notice-item > summary { cursor: pointer; list-style: none; display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.notice-item > summary::-webkit-details-marker { display: none; }
+.notice-item-from { flex: none; font-weight: 600; }
+.notice-item-line { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notice-item[open] .notice-item-line { white-space: normal; }
+.notice-item-at { flex: none; font-size: 11.5px; color: var(--fg-muted, inherit); }
+.notice-item-body { padding: 4px 0 6px 12px; }
+.notice-raw { margin-top: 4px; font-size: 12px; color: var(--fg-muted, inherit); }
+.notice-raw > summary { cursor: pointer; }
+
+/*
    展开后组员按原顺序逐条显示、各自原文展开。renderer/notice-groups.js 加减这些 class。 */
 .msg-overlay > .turn-card.notice-group-member:not(.notice-group-open) { display: none; }
 /* 收起的组首固定成一行：不管组首那条自己是否展开过，都不撑成上下两行、不露操作按钮。 */
@@ -1748,3 +1828,147 @@
 .turn-card.notice-group-head.notice-group-open .notice-group-bar { white-space: normal; align-self: stretch; }
 /* 展开后组员左侧一条细线，看得出是同一组。 */
 .msg-overlay > .turn-card.notice-group-member.notice-group-open { box-shadow: inset 3px 0 0 var(--border-subtle, rgba(0,0,0,.12)); }
+
+/* ── 结构化 Claude 卡片实况（2026-11-30 方案 A，u-02）：实况条 / 卡内批准 / 改动文件 / 结束用量行 / 流式光标 ── */
+.turn-live { margin: 0 0 8px; font-size: 12px; color: var(--fg-default); min-width: min(620px, 100%); }
+.turn-live > summary.turn-live-line {
+  display: flex; align-items: center; gap: 10px; min-width: 0; cursor: pointer; list-style: none;
+  padding: 6px 12px; border-radius: 10px; background: var(--surface-sunken); border: 1px solid var(--border-subtle);
+}
+.turn-live > summary::-webkit-details-marker { display: none; }
+.turn-live > summary:hover { border-color: var(--brand-tint-border); }
+.turn-live-badge {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 1px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; background: rgba(var(--rgb-info), .12); color: var(--link, #3478f6);
+}
+.turn-live-badge.think { background: rgba(var(--rgb-brand), .12); color: var(--brand); }
+.turn-live-badge.wait { background: var(--status-warning-tint); color: var(--status-warning); }
+.turn-live-now { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono, Consolas, monospace); font-size: 11.5px; }
+.turn-live-done { flex: none; color: var(--fg-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.turn-live-spin { width: 9px; height: 9px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: turn-live-spin .8s linear infinite; }
+@keyframes turn-live-spin { to { transform: rotate(360deg); } }
+.turn-live-steps { margin-top: 6px; padding: 6px 10px; border-radius: 10px; background: var(--surface-sunken); max-height: 40vh; overflow: auto; }
+.turn-live-empty { color: var(--fg-muted); padding: 2px 0; }
+
+.turn-perm {
+  margin: 0 0 8px; padding: 9px 12px; border-radius: 10px; font-size: 12.5px;
+  border: 1px solid rgba(var(--rgb-warning), .45); background: var(--status-warning-tint); color: var(--fg-default);
+}
+.turn-perm-line code { font-family: var(--font-mono, Consolas, monospace); font-size: 12px; padding: 1px 5px; border-radius: 4px; background: rgba(var(--rgb-neutral), .14); overflow-wrap: anywhere; }
+.turn-perm-desc { margin-top: 3px; color: var(--fg-muted); font-size: 11.5px; }
+.turn-perm-acts { display: flex; align-items: center; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+.turn-perm-btn { font: inherit; font-size: 12px; padding: 3px 12px; border-radius: 7px; cursor: pointer; border: 1px solid var(--border-subtle); background: var(--surface-raised); color: var(--fg-default); }
+.turn-perm-btn.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink, #fff); }
+.turn-perm-btn:disabled { opacity: .55; cursor: default; }
+.turn-perm-error { color: var(--status-danger); font-size: 11.5px; }
+/* W-E：批准框里的完整命令 / 改动预览 / 参数，拒绝理由与计划审批 */
+.turn-perm-full { margin-top: 6px; }
+.turn-perm-full > summary { cursor: pointer; color: var(--fg-muted); font-size: 11.5px; }
+.turn-perm-full > summary i { color: var(--status-success); font-style: normal; }
+.turn-perm-full > summary u { color: var(--status-danger); text-decoration: none; }
+.turn-perm-full .turn-diff, .turn-perm-pre { margin: 4px 0 0; max-height: 30vh; overflow: auto; }
+.turn-perm-pre { font-family: var(--font-mono, Consolas, monospace); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; padding: 6px 8px; border-radius: 6px; background: rgba(var(--rgb-neutral), .10); }
+.turn-perm-note { font: inherit; font-size: 12px; padding: 3px 8px; border-radius: 7px; border: 1px solid var(--border-subtle); background: var(--surface-raised); color: var(--fg-default); min-width: 180px; flex: 1 1 180px; }
+textarea.turn-perm-note { display: block; width: 100%; box-sizing: border-box; margin-top: 7px; resize: vertical; }
+.turn-perm-plan-body { margin-top: 6px; padding: 6px 10px; border-radius: 8px; background: var(--surface-raised); max-height: 40vh; overflow: auto; }
+
+.turn-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.turn-file > summary.turn-file-chip {
+  list-style: none; cursor: pointer; display: inline-flex; gap: 5px; align-items: baseline;
+  padding: 2px 9px; border-radius: 7px; font-size: 11.5px; font-family: var(--font-mono, Consolas, monospace);
+  border: 1px solid var(--border-subtle); background: var(--surface-raised);
+}
+.turn-file > summary::-webkit-details-marker { display: none; }
+.turn-file > summary:hover { border-color: var(--brand-tint-border); }
+.turn-file.running > summary { border-style: dashed; }
+.turn-file-chip i { font-style: normal; color: var(--status-success); }
+.turn-file-chip u { text-decoration: none; color: var(--status-danger); }
+.turn-file[open] { flex-basis: 100%; }
+.turn-file-diff { margin-top: 6px; padding: 8px 10px; border-radius: 10px; background: var(--surface-sunken); }
+.turn-file-path { font-size: 11px; margin-bottom: 4px; overflow-wrap: anywhere; }
+.turn-diff { margin: 0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; background: transparent; }
+.turn-diff .da { color: var(--status-success); background: var(--status-success-tint); display: inline-block; width: 100%; }
+.turn-diff .dr { color: var(--status-danger); background: var(--status-danger-tint); display: inline-block; width: 100%; }
+.turn-diff .dc { color: var(--fg-muted); }
+.turn-diff-sep { border: 0; border-top: 1px dashed var(--border-subtle); margin: 6px 0; }
+
+.turn-done-chip { flex: none; font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: var(--status-success-tint); color: var(--status-success); }
+.turn-done-chip.interrupted { background: rgba(var(--rgb-neutral), .14); color: var(--fg-muted); }
+.turn-done-chip.failed { background: var(--status-danger-tint); color: var(--status-danger); }
+/* 卡片头「等待回执」（2026-12-02）：一轮答完但还在等别的会话 / 成员回执；悬停展开名单，30 分钟无回执换提醒色并露出「看进展」。 */
+.turn-wait { position: relative; display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.turn-wait-chip { font-size: 10.5px; padding: 0 7px; border-radius: 999px; background: rgba(var(--rgb-info), .12); color: var(--status-info); cursor: default; white-space: nowrap; }
+.turn-wait-chip.warn { background: var(--status-danger-tint); color: var(--status-warning); font-weight: 600; }
+/* 2026-12-06 白等消除：只剩待验收（成员已回报、空闲）——绿色静态徽标，不进提醒色。 */
+.turn-wait-chip.review { background: rgba(var(--rgb-success, 47, 125, 79), .12); color: var(--status-success, #2f7d4f); }
+.turn-wait-item.review b { color: var(--status-success, #2f7d4f); }
+.turn-wait-pop { display: none; position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; min-width: 280px; max-width: 420px; padding: 8px 10px;
+  background: var(--surface-raised); border: 1px solid var(--border-subtle); border-radius: 8px; box-shadow: 0 6px 18px rgba(0,0,0,.12); font-size: 12px; }
+.turn-wait:hover .turn-wait-pop, .turn-wait:focus-within .turn-wait-pop { display: flex; flex-direction: column; gap: 4px; }
+.turn-wait-pop-head { color: var(--fg-muted); font-size: 11px; margin-bottom: 2px; }
+.turn-wait-item { display: flex; flex-direction: column; gap: 1px; padding: 4px 6px; border-radius: 6px; text-decoration: none; color: inherit; }
+.turn-wait-item:hover { background: rgba(var(--rgb-info), .08); }
+.turn-wait-item b { font-weight: 600; color: var(--status-info); }
+.turn-wait-item em, .turn-wait-item span, .turn-wait-bg { font-style: normal; color: var(--fg-muted); font-size: 11px; }
+.turn-wait-progress { font-size: 10.5px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--status-warning); background: transparent; color: var(--status-warning); cursor: pointer; }
+.turn-wait-progress:hover { background: var(--status-danger-tint); }
+.turn-foot-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 4px 0; font-size: 11px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.turn-foot-meta .sep { opacity: .55; }
+.turn-foot-meta .good { color: var(--status-success); }
+.turn-foot-meta .bad { color: var(--status-danger); }
+
+/* 流式光标：正在逐字输出的回答末尾闪一个竖条 */
+.chat-message-bubble.is-streaming .turn-body > :last-child::after,
+.chat-message-bubble.is-streaming .turn-body:not(:has(> *))::after {
+  content: ''; display: inline-block; width: 7px; height: 1.05em; margin-left: 2px; vertical-align: -0.15em;
+  background: var(--brand); animation: turn-caret-blink 1s steps(1) infinite;
+}
+@keyframes turn-caret-blink { 50% { opacity: 0; } }
+/* 卡片打字机（2026-12-02，renderer/card-stream-typer.js）：打字时光标跟着最后一个已出的字走，CSS 尾部光标让位；
+   还没打到的整块先藏起。思考实况框只露最近两行浅色小字；参数正在写的工具动作末尾一个小光标。 */
+.chat-message-bubble.is-streaming .turn-body.st-typing > :last-child::after,
+.chat-message-bubble.is-streaming .turn-body.st-typing:not(:has(> *))::after { content: none; }
+.st-typing .st-hide { display: none !important; }
+/* 正在流的回答以进展行的形态临时顶在正文位置：流的时候不压成两行（否则新字都在折叠线以下，看不到在动），流完照旧。 */
+.chat-message-bubble.is-streaming .conversation-progress-row:not(.progress-expanded) > .conversation-progress-content {
+  display: block; -webkit-line-clamp: unset; max-height: none; overflow: visible;
+}
+.chat-message-bubble.is-streaming .conversation-progress-row:not(.progress-expanded) > .conversation-progress-content :is(p, ul, ol, pre, blockquote, table, h1, h2, h3, h4) { margin-top: revert; margin-bottom: revert; }
+.stream-cursor {
+  display: inline-block; width: 7px; height: 1.05em; margin-left: 2px; vertical-align: -0.15em;
+  background: var(--brand); animation: turn-caret-blink 1s steps(1) infinite;
+}
+.turn-live-think {
+  margin: -2px 0 8px; padding: 4px 12px; min-width: min(620px, 100%); box-sizing: border-box;
+  display: flex; flex-direction: column; justify-content: flex-end; height: calc(2 * 1.55em + 8px); overflow: hidden;
+  font-size: 11.5px; line-height: 1.55; color: var(--fg-muted); opacity: .85;
+  border-left: 2px solid rgba(var(--rgb-brand), .35);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 45%);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 45%);
+}
+.turn-live-think-text { overflow-wrap: anywhere; }
+.turn-live-step-timer, .turn-live-tok { font-variant-numeric: tabular-nums; }
+.turn-live-step-timer { color: var(--fg-muted); font-family: inherit; }
+.turn-live-now.typing::after {
+  content: ''; display: inline-block; width: 6px; height: 1em; margin-left: 2px; vertical-align: -0.12em;
+  background: currentColor; opacity: .7; animation: turn-caret-blink 1s steps(1) infinite;
+}
+/* 进行中还没有正文时不留一个空气泡（实况条已说明在做什么） */
+.turn-card:has(> .turn-content > .turn-live) .chat-message-bubble:has(.turn-body-empty):not(:has(.turn-delivery-summary)) { display: none; }
+/* W-E：回退到此轮的就地确认 */
+.turn-rewind-confirm { margin: 6px 0 2px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; border: 1px solid var(--border-subtle); background: var(--surface-sunken); }
+.turn-rewind-note { color: var(--fg-default); line-height: 1.55; }
+
+/* 方案 A（2026-12-01）：卡片底部「等后台」一行——前台已答完，后台任务还在跑，跑完会自动接着汇报。 */
+.turn-bg-wait { display: flex; align-items: center; gap: 6px; margin-top: 10px; padding: 6px 10px; border-radius: 8px;
+  background: #f3f7fe; color: #2c4f8f; font-size: 12.5px; line-height: 1.5; min-width: 0; }
+.turn-bg-wait b { font-weight: 600; flex: none; }
+.turn-bg-wait .turn-bg-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.turn-bg-wait .turn-bg-meta { flex: none; color: #6b84b0; }
+.turn-bg-ring { flex: none; box-sizing: border-box; width: 11px; height: 11px; border-radius: 50%; border: 1.6px dashed #6f9cf0;
+  animation: turn-bg-spin 2.6s linear infinite; }
+:root[data-theme='dark'] .turn-bg-wait { background: rgba(111, 156, 240, .12); color: #a9c4f5; }
+:root[data-theme='dark'] .turn-bg-wait .turn-bg-meta { color: #8fa6cc; }
+@keyframes turn-bg-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .turn-bg-ring { animation: none; } }
+.turn-card:has(.turn-info-compact) .chat-message-bubble:has(.turn-body-empty):not(:has(.turn-delivery-summary)) { display: none; }

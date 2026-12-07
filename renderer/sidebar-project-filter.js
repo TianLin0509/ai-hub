@@ -6,7 +6,7 @@ function createSidebarProjectFilter({ document: doc, storage, ipcRenderer, onCha
   const control = doc.getElementById?.('session-project-filter');
   if (!control) return { matches: () => true, reveal() {}, refresh() {} };
   const note = doc.getElementById('session-project-filter-note');
-  let selected = 'all', projects = [], loaded = false, pending = null;
+  let selected = 'all', projects = [], loaded = false, pending = null, lastSignature = '', lastMatchSignature = '';
   try { selected = storage.getItem('hubSidebarProjectFilter') || 'all'; }
   catch (error) { console.warn('[sidebar] project preference could not be read:', error.message); }
   function save() {
@@ -21,6 +21,12 @@ function createSidebarProjectFilter({ document: doc, storage, ipcRenderer, onCha
     }
     // A removed/unavailable project must not silently turn into “all”.
     if (!entries.some(([value]) => value === selected)) entries.push([selected, '项目暂不可用', selected]);
+    const sig = JSON.stringify([selected, loaded, entries]);
+    const matchSig = JSON.stringify([sig, projects.map(p => p.searchRoots || [])]);
+    const matchChanged = matchSig !== lastMatchSignature;
+    lastMatchSignature = matchSig;
+    if (sig === lastSignature) return matchChanged;
+    lastSignature = sig;
     control.replaceChildren();
     for (const [value, label, title] of entries) {
       const option = doc.createElement('option');
@@ -30,6 +36,7 @@ function createSidebarProjectFilter({ document: doc, storage, ipcRenderer, onCha
     }
     control.value = selected;
     control.title = entries.find(([value]) => value === selected)?.[2] || '按项目路径筛选';
+    return true;
   }
   function matches(item) {
     if (selected === 'all') return true;
@@ -41,6 +48,7 @@ function createSidebarProjectFilter({ document: doc, storage, ipcRenderer, onCha
   function refresh() {
     if (pending) return pending;
     control.setAttribute('aria-busy', 'true');
+    let failed = false;
     pending = (async () => {
       try {
         const response = await ipcRenderer.invoke('workspace:prepared-projects', { searchRoots: true });
@@ -49,15 +57,16 @@ function createSidebarProjectFilter({ document: doc, storage, ipcRenderer, onCha
         loaded = true;
         if (note) { note.hidden = true; note.textContent = ''; }
       } catch (error) {
+        failed = true;
         projects = []; loaded = false;
         const message = `项目库读取失败${loaded ? '，暂用上次名单' : '，无法判断项目归属'}；重新点击项目筛选可重试。`;
         if (note) { note.textContent = message; note.hidden = false; }
         console.warn('[sidebar] project library:', error.message);
       } finally {
-        renderOptions();
+        const domChanged = renderOptions();
         control.removeAttribute('aria-busy');
         pending = null;
-        onChange();
+        if (domChanged || failed) onChange();
       }
     })();
     return pending;

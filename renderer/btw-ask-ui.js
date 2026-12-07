@@ -134,7 +134,7 @@ function createBtwAskUi({ document, ipcRenderer, getSession, getTitle = session 
   setInterval(() => {
     if (drawer.hidden) return;
     for (const el of history.querySelectorAll('[data-wait-since]')) el.textContent = elapsed(Number(el.dataset.waitSince));
-  }, 1000);
+  }, 1000).unref?.();
   function open() {
     const session = getSession(); if (!session || button.disabled) return;
     if (sessionId !== session.id) { sessionId = session.id; input.value = ''; history.replaceChildren(); stick = true; }
@@ -146,7 +146,10 @@ function createBtwAskUi({ document, ipcRenderer, getSession, getTitle = session 
   button.onclick = () => (drawer.hidden ? open() : hide());
   drawer.querySelector('form').onsubmit = event => { event.preventDefault(); void send(); };
   drawer.querySelector('[data-btw-close]').onclick = hide;
-  drawer.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); hide(); } });
+  drawer.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape') { event.stopPropagation(); hide(); }
+  });
   input.addEventListener('focus', () => inputBox.classList.add('is-focus'));
   input.addEventListener('blur', () => inputBox.classList.remove('is-focus'));
   document.defaultView?.addEventListener?.('resize', () => { if (!drawer.hidden) place(); });
@@ -158,15 +161,22 @@ function createBtwAskUi({ document, ipcRenderer, getSession, getTitle = session 
   return { sync(visible) {
     const session = getSession(); button.hidden = !visible || !session;
     if (visible && !button.isConnected) document.getElementById('toolbar-actions').appendChild(button);
-    if (sessionId && session?.id !== sessionId) hide();
+    if (!visible || !session || (sessionId && session.id !== sessionId)) hide();
     if (!session || !visible) return;
     const version = ++capabilityVersion;
     const codex = /^codex(?:-resume)?$/.test(session.kind || ''), dsh = /^deepseek-acp(?:-resume)?$/.test(session.kind || '');
     const readyTitle = codex ? '在 Codex 临时分叉里只读作答，问答不进入主控对话'
       : dsh ? '使用 DSH 自带的 /btw 旁问，问答不进入主控对话' : '使用 Claude /btw，问答不进入主控对话';
-    const unsupported = !(codex || dsh || /^claude(?:-resume)?$/.test(session.kind || '')) || session.agentRuntime !== 'pty' || !!session.runtimeBackend;
+    const channelSession = session.channelPrimary === 'structured';
+    const unsupported = !(codex || dsh || /^claude(?:-resume)?$/.test(session.kind || ''))
+      || (!channelSession && (session.agentRuntime !== 'pty' || !!session.runtimeBackend));
     // 工具栏每次重绘都会重新核对；同一会话先沿用上次结果，免得按钮在核对期间闪灰、吞掉点击。
-    if (unsupported) { button.disabled = true; button.title = '问一下支持 Claude、Codex 和 DSH 终端会话，原生后端和其他 CLI 暂不支持'; }
+    if (unsupported) {
+      button.disabled = true;
+      button.title = /^gemini(?:-resume)?$/.test(session.kind || '')
+        ? 'Antigravity 暂不支持旁问（/btw）'
+        : '问一下支持 Claude、Codex 和 DSH 终端会话，原生后端和其他 CLI 暂不支持';
+    }
     else if (lastSupport?.id === session.id) { button.disabled = !lastSupport.supported; button.title = lastSupport.title; }
     else { button.disabled = false; button.title = readyTitle; }
     void call('support', { sessionId: session.id }).then(result => {
@@ -192,7 +202,7 @@ function mountBtwAskUi(win = typeof window !== 'undefined' ? window : null) {
   new win.MutationObserver(() => {
     if (queued) return; queued = true;
     win.requestAnimationFrame(() => { queued = false; ui.sync(visible()); });
-  }).observe(area, { childList: true });
+  }).observe(area, { childList: true, attributes: true, attributeFilter: ['hidden'] });
   // Codex 要等首轮绑定原生记录后才能问；能否提问随会话状态变化，不只随工具栏重绘。
   let lastKey = '';
   require('electron').ipcRenderer.on('session-updated', (_event, payload) => {

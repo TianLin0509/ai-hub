@@ -183,8 +183,16 @@ function createLaunchCenterController({
   }
 
   if (menuEl) {
+    let lcComposing = false;
+    menuEl.addEventListener('compositionstart', () => { lcComposing = true; });
+    menuEl.addEventListener('compositionend', () => { lcComposing = false; });
+    menuEl.addEventListener('focusout', () => { lcComposing = false; });
     menuEl.addEventListener('keydown', event => {
       if (event.key === 'Escape') {
+        if (event.isComposing || event.keyCode === 229 || lcComposing) {
+          event.stopPropagation();
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         close();

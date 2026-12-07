@@ -1238,56 +1238,6 @@
 .xterm-viewport:hover::-webkit-scrollbar-thumb { background: rgba(139, 148, 158, 0.3); }
 .xterm-viewport::-webkit-scrollbar-thumb:hover { background: rgba(139, 148, 158, 0.45); }
 
-.terminal-minimap {
-  display: none;
-}
-
-.minimap-ticks {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;  /* let strip handle clicks except on individual ticks */
-}
-
-.minimap-tick {
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 6px;
-  background: #ffb84d;
-  pointer-events: auto;
-  cursor: pointer;
-  opacity: 1;
-  box-shadow: 0 0 4px rgba(255, 184, 77, 0.7);
-}
-.minimap-tick:hover { height: 8px; opacity: 1; background: #ffc869; }
-
-.minimap-viewport {
-  position: absolute;
-  left: 0;
-  right: 0;
-  background: rgba(88, 166, 255, 0.20);
-  border-top: 1px solid rgba(88, 166, 255, 0.55);
-  border-bottom: 1px solid rgba(88, 166, 255, 0.55);
-  pointer-events: none;
-}
-
-.prompt-marker-layer {
-  position: absolute;
-  top: 4px;
-  left: 0;
-  right: 0;
-  bottom: 4px;
-  pointer-events: none;
-  z-index: 3;
-}
-
-.prompt-line-marker {
-  display: none;
-}
-
-.prompt-line-marker-active {
-  display: none;
-}
 
 .prompt-highlight {
   position: absolute;

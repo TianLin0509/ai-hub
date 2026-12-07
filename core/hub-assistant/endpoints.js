@@ -6,7 +6,8 @@ const PROFILES = Object.freeze({
   phone: { label: '手机', maxChars: 200, push: true, hint: '（来自手机。回复约 200 字以内，先说结论；细节留给电脑。）' },
 });
 const MORE = '…详情在电脑';
-const DESKTOP_ACTIVE_MS = 10 * 60000;
+// 2026-12-06 消息降噪 E1 第 8 条：10 分钟 → 30 分钟；activity.desktop 由前台入口合并任意会话输入、窗口焦点、点开概览（notice-policy.deskAt）。
+const DESKTOP_ACTIVE_MS = 30 * 60000;
 const WECHAT_WINDOW_MS = 0;
 
 const normalizeEndpoint = value => (Object.hasOwn(PROFILES, value) ? value : 'desktop');

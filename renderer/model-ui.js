@@ -368,7 +368,9 @@ function createModelUiController({
     } else if (strategy === 'codeagent-picker') {
       menuNote(menu, `${session && session._codeagentModelAccount === 'pool' ? '这个号池号' : (ownList ? '个人账号' : '本机 CodeAgent')}可用的模型 · 选择后 Hub 在 CodeAgent 的 /model 菜单里替你选中，几秒内生效，对话不中断；回答进行中不能切换。`);
     } else if (strategy === 'agy-inline') {
-      menuNote(menu, '当前 Google 账号的 Antigravity 模型 · 在 CLI 内原地切换，收到“Model set to”回执后更新显示。');
+      menuNote(menu, session?.runtimeBackend === 'agy-acp'
+        ? '当前 Google 账号的 Antigravity 模型 · 选择后由 Antigravity 原生确认，再更新显示。'
+        : '当前 Google 账号的 Antigravity 模型 · 在 CLI 内原地切换，收到“Model set to”回执后更新显示。');
     } else if (strategy === 'codex-picker') {
       const live = options.some(option => option.source === 'codex-app-server');
       menuNote(menu, `${live ? '当前账号实时目录' : 'Codex CLI 本地缓存'} · `
@@ -474,7 +476,7 @@ function createModelUiController({
   const commandText = id => commandScreens.get(id)?.text() ?? getTerminalScreenText(id);
   async function beginCommandScreen(sessionId, session) {
     if (!openCommandScreen || !['codex-picker','claude-inline','agy-inline'].includes(modelSwitchStrategy(session.kind))
-        || ['codex-app-server','claude-stream-json','acp'].includes(session.runtimeBackend)) return;
+        || require('./runtime-backend').writerIsStructured(session)) return;
     if (isSessionBusy(session)) throw new Error('当前回答仍在运行，请结束后再切换');
     const reader = await openCommandScreen(sessionId);
     commandScreens.set(sessionId, reader);
@@ -520,6 +522,13 @@ function createModelUiController({
 
   async function switchAntigravityModel(sessionId, session, option) {
     if (isSessionBusy(session)) throw new Error('当前回答仍在运行，请结束后再切换模型');
+    if (require('./runtime-backend').isAgyAcp(session) && require('./runtime-backend').writerIsStructured(session)) {
+      // 与 ACP 家族的换模型同一入口：codex:native-action configure → AgyAcpSession.configure()（评审 P0-5）。
+      const response = await ipcRenderer.invoke('codex:native-action', { sessionId, action: 'configure', model: option.id });
+      if (!response?.ok) throw new Error(response?.message || response?.error || 'Antigravity 未确认模型');
+      const r = response.result || {};
+      return { modelId: r.modelId || option.id, displayName: r.displayName || option.label };
+    }
     if (!terminalAcceptsModelCommand(commandText(sessionId), 'agy-inline')) {
       throw new Error('Antigravity 输入框有未发送内容或当前不在主提示符；请先处理后再切换模型');
     }
@@ -784,7 +793,7 @@ function createModelUiController({
     if (!message) {
       menuNote(menu, `${modelLabel} 支持的思考档 · `+(session?.runtimeBackend==='acp' || session?.agentRuntime==='pty' && /^deepseek-acp(?:-resume)?$/.test(session.kind) ? '由原生 Harness 确认后生效。' : session?.runtimeBackend==='codex-app-server'
         ? '选择后由 Codex 确认，再更新显示。' : modelSwitchStrategy(session?.kind)==='agy-inline'
-        ? '将通过 Antigravity /model 切换到同系列对应思考档，收到确认后更新显示。' : '将打开 Codex 原生面板，Hub 确认终端回执后再更新档位。'));
+        ? (session?.runtimeBackend === 'agy-acp' ? '选择后由 Antigravity 原生确认，再更新显示。' : '将通过 Antigravity /model 切换到同系列对应思考档，收到确认后更新显示。') : '将打开 Codex 原生面板，Hub 确认终端回执后再更新档位。'));
     }
     for (const effort of efforts) {
       const nativeChoice = require('../core/acp-model-catalog').acpThoughtChoices(session).find(o=>o.value===effort);
@@ -893,7 +902,9 @@ function createModelUiController({
     let commandScreen;
     try {
       commandScreen = await beginCommandScreen(sessionId, session);
-      const switched = modelSwitchStrategy(session.kind) === 'agy-inline'
+      // Antigravity 结构化且引擎报了思考档配置项：直接让引擎实时切（ACP set_config_option），不拼静态型号表（P0-1）。
+      const agyLive = session.runtimeBackend === 'agy-acp' && !!require('../core/acp-model-catalog').acpThoughtOption(session);
+      const switched = !agyLive && modelSwitchStrategy(session.kind) === 'agy-inline'
         ? await (async () => {
           const { parseModelEffort } = require('../core/antigravity-config');
           const { base } = parseModelEffort(modelId);
@@ -906,7 +917,7 @@ function createModelUiController({
           const res = await switchAntigravityModel(sessionId, session, match);
           return { ...res, effort: level };
         })()
-        : session.runtimeBackend === 'acp' || session.agentRuntime === 'pty' && /^deepseek-acp(?:-resume)?$/.test(session.kind)
+        : agyLive || session.runtimeBackend === 'acp' || session.agentRuntime === 'pty' && /^deepseek-acp(?:-resume)?$/.test(session.kind)
         ? await (async () => {
           const response = await ipcRenderer.invoke('codex:native-action', {sessionId, action:'configure', effort});
           if (!response?.ok) throw new Error(response?.message || '原生 Harness 未确认思考深度');

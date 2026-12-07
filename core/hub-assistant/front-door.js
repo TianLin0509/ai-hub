@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Decisions, parseLine } = require('./decisions');
 const endpoints = require('./endpoints');
+const policy = require('./notice-policy');
+const marks = require('./user-input-marks');
 
 const ACTIVITY_KEY = 'endpointActivity';
 const USAGE_KEY = 'endpointUsage';
@@ -36,6 +38,12 @@ class FrontDoor {
   format(endpoint, text) { return endpoints.format(endpoint, text); }
   registerPusher(endpoint, fn) { this.pushers.set(endpoints.normalizeEndpoint(endpoint), fn); }
   activity() { return this.assistant.store.get(ACTIVITY_KEY) || {}; }
+  // 推送路由用的活跃表：desktop 取前台发话、任意会话输入、窗口焦点 / 点开概览、此刻窗口在前台中最晚的那个（第 8 条）。
+  routeActivity() {
+    const activity = this.activity();
+    let desk = {}; try { desk = this.assistant.deps.deskState?.() || {}; } catch {}
+    return { ...activity, desktop: policy.deskAt({ activity, inputAt: marks.lastAnyAt(), presenceAt: marks.presenceAt(), windowFocused: !!desk.windowFocused, idleMs: desk.idleMs ?? Infinity, now: this.now() }) };
+  }
   usage() { return this.assistant.store.get(USAGE_KEY) || {}; }
   touch(endpoint) {
     const at = this.now(), day = dayOf(at), usage = { ...this.usage() };
@@ -157,10 +165,15 @@ class FrontDoor {
   late(rec, text) { void this.push({ id: `decision-late:${rec.no}:${this.now()}`, title: '待你决定', text, kind: 'decision-receipt', label: '拍板回执' }); }
   // 按路由推送一条。微信失败改推手机；电脑的通知记录始终有。
   // extra：附在通知上的结构字段（如简述卡的 jump=要跳去的会话号、brief=两行简述），电脑顶部简述条用。
-  async push({ id, title = '前台', text, kind = 'front-relay', label = '前台转告', route: routeKind = 'handoff', extra = {} }) {
-    let targets = endpoints.route(this.activity(), { now: this.now(), kind: routeKind });
-    const phoneText = endpoints.format('phone', text);
-    this.assistant.watches.addNotice({ ...extra, id, title, kind, label, text, pushTo: targets, ...(phoneText !== text ? { phoneText } : {}) });
+  // 此刻按在桌与否该推到哪些端（不推送，只算路由；交卷合并卡重新路由用）。
+  routeTargets(routeKind = 'handoff') { return endpoints.route(this.routeActivity(), { now: this.now(), kind: routeKind }); }
+  // phoneText：调用方给手机的短文（如请拍板附回法）；没给就按手机字数截全文。
+  // severity：'high' 的深夜也推（额度用尽、登录失效、请拍板、派活失败）；没给时从正文认（notice-policy.severityOf）。
+  async push({ id, title = '前台', text, phoneText: shortText = null, kind = 'front-relay', label = '前台转告', route: routeKind = 'handoff', severity = null, extra = {} }) {
+    let targets = this.routeTargets(routeKind);
+    const level = severity || policy.severityOf(text);
+    const phoneText = endpoints.format('phone', shortText || text);
+    this.assistant.watches.addNotice({ ...extra, id, title, kind, label, text, pushTo: targets, ...(level ? { severity: level } : {}), ...(phoneText !== text ? { phoneText } : {}) });
     return targets;
   }
   reportHealth({ endpoint, ok, reason = '' }) {

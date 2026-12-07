@@ -32,6 +32,31 @@ function shortDate(at) {
   const date = new Date(at);
   return `${date.getMonth() + 1}-${date.getDate()}`;
 }
+// 共享号属性的对外视图：rank 1 = 共享号，2 = 共享号且尽量避开（自动选号排最后）。
+// avoid 同时存在行级 shareAvoid：旧版 Hub 的 holdShare 会整对象重建 shareHold，行级字段不会被它抹掉。
+function shareView(hold, row) {
+  const avoid = !!(hold.avoid || row?.shareAvoid);
+  return { note: String(hold.note || ''), since: hold.flaggedAt || null, avoid, rank: avoid ? 2 : 1,
+    label: avoid ? '共享号·尽量避开' : '共享号' };
+}
+const LEGACY_SHARE_NOTE = /(?!)/;
+const SHARE_NOTE = '共享号';
+const legacyShare = flag => !!flag && flag.status == null && flag.updatedAt == null && LEGACY_SHARE_NOTE.test(flag.note || '');
+// 写真实状态前先把旧共享占位转成 shareHold，否则会被新状态覆盖、清除后共享属性丢失。
+function promoteLegacy(row, at) {
+  if (!legacyShare(row?.active)) return;
+  const legacy = row.active;
+  row.history = [...(row.history || []), { ...legacy, endedAt: at }];
+  row.active = null;
+  if (!row.shareHold) row.shareHold = { flaggedAt: legacy.flaggedAt || at, until: null, note: String(legacy.note || '').slice(0, NOTE_MAX), status: 'shared', updatedAt: at };
+}
+// 行的真实状态（排除旧共享占位）与共享号属性（shareHold，或旧共享占位）。
+const realActive = (row, at) => (inForce(row?.active, at) && !legacyShare(row.active) ? row.active : null);
+function shareOfRow(row, at) {
+  if (inForce(row?.shareHold, at)) return shareView(row.shareHold, row);
+  if (inForce(row?.active, at) && legacyShare(row.active)) return shareView(row.active, row);
+  return null;
+}
 // 给推荐、点名、换号失败用的一句原因：「会员到期（11-24 标记：备注）」。
 function reasonText(flag) {
   if (!flag) return '';
@@ -97,11 +122,12 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
   function snapshot() {
     const at = now(), result = {};
     for (const [key, row] of Object.entries(read().accounts)) {
-      const current = inForce(row.active, at) ? row.active : row.shareHold;
-      const active = inForce(current, at) ? { ...current, status: statusOf(current) } : null;
+      const real = realActive(row, at);
+      const active = real ? { ...real, status: statusOf(real) } : null;
+      const share = shareOfRow(row, at);
       const expired = row.active && !inForce(row.active, at) ? { ...row.active, endedAt: row.active.until } : null;
       const last = expired || (row.history || []).at(-1) || null;
-      if (active || last) result[key] = { active, last };
+      if (active || last || share) result[key] = { active, last, share };
     }
     return result;
   }
@@ -120,6 +146,7 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
       const data = read();
       for (const item of items) {
         const key = keyOf(item.kind, item.profileId), row = data.accounts[key] || { history: [] };
+        promoteLegacy(row, now());
         // 已有标记被改成别的状态时，旧的一条进历史，留下何时从什么改成什么。
         if (row.active) row.history = [...(row.history || []), { ...row.active, endedAt: inForce(row.active, now()) ? now() : row.active.until }];
         row.active = { flaggedAt, until, note: String(note).trim().slice(0, NOTE_MAX), status, updatedAt: now() };
@@ -137,6 +164,7 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
       let changed = false;
       for (const item of items) {
         const row = data.accounts[keyOf(item.kind, item.profileId)];
+        if (legacyShare(row?.active)) { promoteLegacy(row, now()); changed = true; continue; }
         if (!row?.active) continue;
         const endedAt = inForce(row.active, now()) ? now() : row.active.until;
         row.history = [...(row.history || []), { ...row.active, endedAt }];
@@ -147,10 +175,16 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
       return snapshot();
     });
   }
+  // 只看真实状态（会员到期、风控、暂停等）；共享号属性另由 shareOf 读，不算风控。
   function activeFlag(kind, profileId) {
     try {
-      const row = read().accounts[keyOf(kind, profileId)], at = now();
-      return inForce(row?.active, at) ? row.active : inForce(row?.shareHold, at) ? row.shareHold : null;
+      return realActive(read().accounts[keyOf(kind, profileId)], now());
+    }
+    catch (error) { logger.warn?.('[account-risk] 账号状态读取失败：' + error.message); return null; }
+  }
+  function shareOf(kind, profileId) {
+    try {
+      return shareOfRow(read().accounts[keyOf(kind, profileId)], now());
     }
     catch (error) { logger.warn?.('[account-risk] 账号状态读取失败：' + error.message); return null; }
   }
@@ -158,7 +192,7 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
   const isFlagged = (kind, profileId) => !!activeFlag(kind, profileId);
   // 不推荐、不自动选的原因（没有标记时为空串）。
   const reasonOf = (kind, profileId) => reasonText(activeFlag(kind, profileId));
-  // 会员到期、风控封禁：手动切换与点名也拦下，返回原因；其余状态返回空串。
+  // 会员到期、风控封禁、登录过期：号本身用不了，手动切换与点名也拦下，返回原因；
   function manualBlock(kind, profileId) {
     const flag = activeFlag(kind, profileId);
     if (!blocksManual(flag)) return '';
@@ -176,20 +210,70 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
     try { accounts = read().accounts; } catch (error) { logger.warn?.('[account-risk] 账号状态读取失败：' + error.message); }
     const at = now(), out = new Map();
     for (const id of ids || []) {
-      const row = accounts[keyOf(kind, id)];
-      const flag = inForce(row?.active, at) ? row.active : row?.shareHold;
-      if (inForce(flag, at)) out.set(id, reasonText(flag));
+      const real = realActive(accounts[keyOf(kind, id)], at);
+      if (real) out.set(id, reasonText(real));
+    }
+    return out;
+  }
+  function shareMap(kind, ids) {
+    let accounts = {};
+    try { accounts = read().accounts; } catch (error) { logger.warn?.('[account-risk] 账号状态读取失败：' + error.message); }
+    const at = now(), out = new Map();
+    for (const id of ids || []) {
+      const share = shareOfRow(accounts[keyOf(kind, id)], at);
+      if (share) out.set(id, share);
     }
     return out;
   }
   // 共用占位独立保存在同一份风控记录里：真实风控到期或手动解除后，自动换号仍须跳过共享中的账号。
   // 有真实状态时继续优先展示它；最后一台设备取消只结束共用占位，不解除真实状态。
-  function holdShare({ profileId, note }) {
+  // avoid 不传时沿用原值：管家重新共享同一个号不会抹掉「尽量避开」。
+  function holdShare({ profileId, note, avoid }) {
     validate('claude', profileId);
     return withWriteLock(() => {
       const data = read(), key = keyOf('claude', profileId), row = data.accounts[key] || { history: [] };
-      row.shareHold = { flaggedAt: row.shareHold?.flaggedAt || now(), until: null, note: String(note).slice(0, NOTE_MAX), status: 'risk', updatedAt: now() };
+      const keepAvoid = avoid === undefined ? !!(row.shareHold?.avoid || row.shareAvoid) : !!avoid;
+      row.shareHold = { flaggedAt: row.shareHold?.flaggedAt || now(), until: null, note: String(note || row.shareHold?.note || SHARE_NOTE).slice(0, NOTE_MAX),
+        status: 'shared', ...(keepAvoid ? { avoid: true } : {}), updatedAt: now() };
+      if (keepAvoid) row.shareAvoid = true; else delete row.shareAvoid;
       data.accounts[key] = row; write(data); return snapshot();
+    });
+  }
+  function markShare(payload = {}) {
+    const items = itemsOf(payload);
+    return withWriteLock(() => {
+      const data = read();
+      for (const item of items) {
+        const key = keyOf(item.kind, item.profileId), row = data.accounts[key] || { history: [] };
+        const legacy = legacyShare(row.active) ? row.active : null;
+        if (legacy) { row.history = [...(row.history || []), { ...legacy, endedAt: now() }]; row.active = null; }
+        const old = row.shareHold || legacy;
+        const avoid = payload.avoid === undefined ? !!(old?.avoid || row.shareAvoid) : !!payload.avoid;
+        const note = String(payload.note || '').trim() || old?.note || SHARE_NOTE + '（手动标记）';
+        row.shareHold = { flaggedAt: old?.flaggedAt || now(), until: null, note: note.slice(0, NOTE_MAX), status: 'shared', ...(avoid ? { avoid: true } : {}), updatedAt: now() };
+        if (avoid) row.shareAvoid = true; else delete row.shareAvoid;
+        data.accounts[key] = row;
+      }
+      write(data);
+      return snapshot();
+    });
+  }
+  function unmarkShare(payload = {}) {
+    const items = itemsOf(payload);
+    return withWriteLock(() => {
+      const data = read();
+      let changed = false;
+      for (const item of items) {
+        const row = data.accounts[keyOf(item.kind, item.profileId)];
+        const legacy = legacyShare(row?.active) ? row.active : null;
+        if (!row?.shareHold && !legacy) continue;
+        row.history = [...(row.history || []), { ...(row.shareHold || legacy), endedAt: now() }];
+        delete row.shareHold; delete row.shareAvoid;
+        if (legacy) row.active = null;
+        changed = true;
+      }
+      if (changed) write(data);
+      return snapshot();
     });
   }
   function endShareHold({ profileId }) {
@@ -207,7 +291,7 @@ function createAccountRiskStore({ dataDir, now = Date.now, logger = console }) {
       return snapshot();
     });
   }
-  return { file, snapshot, flag, clear, holdShare, endShareHold, isFlagged, reasonOf, manualBlock, pausesRefresh, reasonMap };
+  return { file, snapshot, flag, clear, holdShare, endShareHold, markShare, unmarkShare, isFlagged, reasonOf, manualBlock, pausesRefresh, reasonMap, shareOf, shareMap };
 }
 
-module.exports = { BATCH_MAX, DAY_MS, DEFAULT_STATUS, FILE_NAME, STATUSES, blocksManual, createAccountRiskStore, inForce, keyOf, reasonText, statusLabel, statusOf };
+module.exports = { BATCH_MAX, DAY_MS, DEFAULT_STATUS, FILE_NAME, STATUSES, blocksManual, createAccountRiskStore, inForce, keyOf, reasonText, shareView, statusLabel, statusOf };

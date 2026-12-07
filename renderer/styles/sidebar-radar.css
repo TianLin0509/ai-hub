@@ -1,0 +1,164 @@
+/*
+   会话行高与改版前一致，不再有第二行；只把行尾时间槽做成「状态感知」：
+     *
+     运行中：蓝色呼吸点 + 计时「● 3:20」；等你批准：琥珀「待批」，点开小浮层处理；其他等你：琥珀「等你」；出错：红色「!」（负责人 mock #1434）。
+   时间槽固定 48px 宽、右对齐：状态变来变去时标题宽度不抖。
+   会话列表上方一行计数：在跑 / 等你 / 待读 / 出错，点一下只看这一类。 */
+
+/* ———— 顶部计数条 ———— */
+#session-sidebar .sidebar-radar { display: flex; gap: 4px; padding: 2px 8px 4px; flex: 0 0 auto; }
+#session-sidebar .sidebar-radar[hidden] { display: none; }
+#session-sidebar .sidebar-radar-chip {
+  flex: 1 1 0; min-width: 0; display: flex; align-items: baseline; justify-content: center; gap: 3px;
+  height: 22px; padding: 0 2px; box-sizing: border-box;
+  border: 1px solid var(--border-color, #dfe3ea); border-radius: 5px; background: var(--surface-canvas, #fff);
+  color: var(--fg-muted, #6b7280); font: 11px/20px var(--font-sans, "Microsoft YaHei", sans-serif); cursor: pointer;
+}
+#session-sidebar .sidebar-radar-chip b { font: 700 12.5px/20px "Segoe UI", var(--font-sans, sans-serif); font-variant-numeric: tabular-nums; color: var(--text-primary, #1f2937); }
+#session-sidebar .sidebar-radar-chip[data-count="0"] { opacity: .55; }
+#session-sidebar .sidebar-radar-chip[data-radar-filter="run"]:not([data-count="0"]) b { color: var(--status-info, #3478f6); }
+#session-sidebar .sidebar-radar-chip[data-radar-filter="bg"]:not([data-count="0"]) b { color: #6f9cf0; }
+#session-sidebar .sidebar-radar-chip[data-radar-filter="wait"]:not([data-count="0"]) b { color: var(--status-warning, #b7791f); }
+#session-sidebar .sidebar-radar-chip[data-radar-filter="unread"]:not([data-count="0"]) b { color: var(--status-success, #2f9e5b); }
+#session-sidebar .sidebar-radar-chip[data-radar-filter="error"]:not([data-count="0"]) b { color: var(--status-danger, #d14343); }
+#session-sidebar .sidebar-radar-chip:hover { border-color: var(--accent-blue, #3478f6); }
+#session-sidebar .sidebar-radar-chip[aria-pressed="true"] { border-color: var(--accent-blue, #3478f6); background: rgba(52, 120, 246, .09); color: var(--accent-blue, #3478f6); opacity: 1; }
+#session-sidebar .sidebar-radar-chip:focus-visible { outline: 2px solid var(--accent-blue, #3478f6); outline-offset: 1px; }
+
+#session-list .sidebar-radar-filter-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+#session-list .sidebar-radar-clear {
+  border: 0; background: transparent; padding: 0 2px; color: var(--accent-blue, #3478f6); font: inherit; cursor: pointer;
+}
+
+/* ———— 行尾时间槽：固定宽度、右对齐（普通会话行、子会话、项目行都一样） ———— */
+#session-list .session-item[data-runtime-state] .sl-time {
+  box-sizing: border-box; width: 48px; min-width: 48px; max-width: 48px; overflow: hidden;
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; text-align: right;
+}
+#session-list .session-item[data-runtime-state] .sl-time.sl-state { font-family: Consolas, var(--font-mono, ui-monospace, monospace); font-variant-numeric: tabular-nums; }
+
+/* 运行中：蓝色呼吸点 + 计时。呼吸只用 opacity（合成层，不改布局 / 颜色 / 阴影），只有运行中的行有这个点。 */
+/* 选择器带上 .session-item[data-runtime-state] .sl-time：权重高过深色主题 d4-workspace.css 的「:root[data-theme='dark'] #session-list .sl-time」灰色（负责人 #1725）。 */
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="run"] { color: #3478f6; contain: layout paint style; } /* 计时文字变化只在这一格里重排 */
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="run"] { color: #7fb0ff; }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-state-dot { background: #7fb0ff; }
+#session-list .sl-state-dot {
+  flex: none; width: 6px; height: 6px; border-radius: 50%; background: #3478f6;
+  animation: sl-radar-pulse 1.2s ease-in-out infinite; will-change: opacity;
+}
+/* 窗口隐藏或失焦：暂停呼吸（session-list-renderer 在根元素加 sl-radar-paused）。 */
+:root.sl-radar-paused #session-list .sl-state-dot { animation-play-state: paused; }
+
+/* 待批 / 等你 / 出错：小标。小标本身窄，左边用外边距补满 48px，网格列宽不变、标题不抖。 */
+#session-list .session-item[data-runtime-state] .sl-time.sl-state:is([data-radar-slot="approve"], [data-radar-slot="wait"]) {
+  width: 32px; min-width: 32px; max-width: 32px; margin: 0 0 0 16px; height: 17px; padding: 0; border-radius: 4px;
+  justify-content: center; font: 500 11px/15px var(--font-sans, "Microsoft YaHei", sans-serif);
+  color: #9a6a06; background: #fdf3dc; border: 1px solid #f0d58e;
+}
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="err"] {
+  width: 17px; min-width: 17px; max-width: 17px; margin: 0 0 0 31px; height: 17px; padding: 0; border-radius: 4px; border: 0;
+  justify-content: center; font: 700 11.5px/17px var(--font-sans, "Microsoft YaHei", sans-serif); color: #c2412d; background: #fbe9e6;
+}
+/* W-G：出错「!」可点开浮层（忽略 / 打开会话）；已看过的问题是灰色「!」，不再红。 */
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="seen"] {
+  width: 17px; min-width: 17px; max-width: 17px; margin: 0 0 0 31px; height: 17px; padding: 0; border-radius: 4px; border: 0;
+  justify-content: center; font: 700 11.5px/17px var(--font-sans, "Microsoft YaHei", sans-serif); color: #8a93a0; background: #eef0f3;
+}
+#session-list button.sl-state:is([data-radar-slot="err"], [data-radar-slot="seen"]) { cursor: pointer; }
+#session-list button.sl-state[data-radar-slot="err"]:hover { background: #f6d5cf; }
+#session-list button.sl-state[data-radar-slot="seen"]:hover { background: #e2e6eb; }
+#session-list button.sl-state:is([data-radar-slot="err"], [data-radar-slot="seen"]):focus-visible { outline: 2px solid #3478f6; outline-offset: 1px; }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-state[data-radar-slot="seen"] { color: #9aa3af; background: rgba(160, 170, 180, .16); }
+.sl-radar-pop .sl-radar-pop-reason { font-family: var(--font-sans, "Microsoft YaHei", sans-serif); max-height: 6em; overflow: auto; }
+#session-list button.sl-state[data-radar-slot="approve"] { cursor: pointer; }
+#session-list button.sl-state[data-radar-slot="approve"]:hover { background: #fbe7b8; }
+#session-list button.sl-state[data-radar-slot="approve"]:focus-visible { outline: 2px solid #3478f6; outline-offset: 1px; }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-state:is([data-radar-slot="approve"], [data-radar-slot="wait"]) { color: #f5c46b; background: rgba(240, 160, 40, .16); border-color: rgba(240, 160, 40, .45); }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-state[data-radar-slot="err"] { color: #ff8a7a; background: rgba(220, 70, 50, .2); }
+
+/* ———— 待批浮层（挂在 body 上） ———— */
+.sl-radar-pop {
+  position: fixed; z-index: 9000; width: 284px; box-sizing: border-box; padding: 10px 12px;
+  background: var(--surface-overlay, #fff); color: var(--text-primary, #1f2937);
+  border: 1px solid #e3e7ee; border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .13);
+  font: 12.5px/1.45 var(--font-sans, "Microsoft YaHei", sans-serif);
+}
+.sl-radar-pop-head { font-weight: 600; }
+.sl-radar-pop-detail {
+  margin-top: 4px; padding: 3px 6px; border-radius: 4px; background: var(--surface-sunken, #f3f5f8);
+  font: 11px/1.4 var(--font-mono, ui-monospace, Consolas, monospace); word-break: break-all;
+  max-height: 4.2em; overflow: hidden;
+}
+.sl-radar-pop-acts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.sl-radar-pop .sl-radar-btn {
+  height: 22px; padding: 0 9px; box-sizing: border-box; border: 1px solid var(--border-color, #d5dae2); border-radius: 4px;
+  background: var(--surface-canvas, #fff); color: var(--text-primary, #1f2937); font: 11.5px/20px var(--font-sans, "Microsoft YaHei", sans-serif); cursor: pointer;
+}
+.sl-radar-pop .sl-radar-btn.primary { background: var(--cta-bg, var(--brand, #3478f6)); border-color: var(--cta-border, var(--brand, #3478f6)); color: var(--cta-fg, var(--brand-ink, #fff)); }
+.sl-radar-pop .sl-radar-btn:disabled { opacity: .5; cursor: default; }
+.sl-radar-pop .sl-radar-btn:focus-visible { outline: 2px solid var(--accent-blue, #3478f6); outline-offset: 1px; }
+
+@keyframes sl-radar-pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { #session-list .sl-state-dot { animation: none !important; will-change: auto; } }
+/* 负责人 #1619 P1：打开时焦点在浮层本身（不在「允许」上），不画焦点框 */
+.sl-radar-pop:focus { outline: none; }
+/* 2026-12-02 卡顿排查：窗口隐藏或失焦时，界面上所有常驻动画（等待点、负责人头像旋转、终端状态点、角标光圈等）一并暂停，
+   GPU 进程不再在后台每帧重绘；回到窗口即恢复。
+   只剩两处带起点透明的出场动画（填充 both）不停，免得失焦时新出现的元素一直看不见。 */
+:root.sl-radar-paused *:not(.session-resume-pending):not(.ws-dock-note), :root.sl-radar-paused *::before, :root.sl-radar-paused *::after { animation-play-state: paused !important; }
+
+/*
+   等后台：慢转的浅蓝虚线圈 + 已等分钟（「12m」）；和「自己在干活」的实心呼吸点区分：一个闪、一个转。
+   定时：灰色时钟 + 唤醒时刻；等额度：琥珀沙漏 + 恢复时刻；待核对：琥珀虚线「?」。图标都是 CSS 画的，不依赖字体。 */
+#session-list .session-item[data-runtime-state] .sl-time.sl-state:is([data-radar-slot="bg"], [data-radar-slot="timer"], [data-radar-slot="quota"]) {
+  font-family: Consolas, var(--font-mono, ui-monospace, monospace); font-variant-numeric: tabular-nums;
+}
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="bg"] { color: #6f9cf0; contain: layout paint style; }
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="timer"] { color: #8a8f98; }
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="quota"] { color: #b4690e; }
+#session-list .sl-state-ring {
+  flex: none; box-sizing: border-box; width: 10px; height: 10px; border-radius: 50%;
+  border: 1.6px dashed currentColor; animation: sl-radar-spin 2.6s linear infinite; will-change: transform;
+}
+#session-list .sl-state-clock {
+  flex: none; position: relative; box-sizing: border-box; width: 10px; height: 10px; border-radius: 50%; border: 1.3px solid currentColor;
+}
+#session-list .sl-state-clock::before { content: ""; position: absolute; left: 3.2px; top: 1.2px; width: 1.3px; height: 3.4px; background: currentColor; border-radius: 1px; }
+#session-list .sl-state-clock::after { content: ""; position: absolute; left: 3.2px; top: 3.6px; width: 2.8px; height: 1.3px; background: currentColor; border-radius: 1px; }
+#session-list .sl-state-glass {
+  flex: none; box-sizing: border-box; width: 8px; height: 10px; border-top: 1.3px solid currentColor; border-bottom: 1.3px solid currentColor;
+  background: linear-gradient(to bottom right, transparent 45%, currentColor 46% 56%, transparent 57%) left / 50% 100% no-repeat,
+              linear-gradient(to bottom left, transparent 45%, currentColor 46% 56%, transparent 57%) right / 50% 100% no-repeat;
+}
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="check"] {
+  width: 17px; min-width: 17px; max-width: 17px; margin: 0 0 0 31px; height: 17px; padding: 0; border-radius: 4px; box-sizing: border-box;
+  justify-content: center; font: 700 11px/15px var(--font-sans, "Microsoft YaHei", sans-serif); color: #9a6a06; background: #fff; border: 1px dashed #d9a441;
+}
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="bg"] { color: #8fb4f5; }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="timer"] { color: #9aa3af; }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="quota"] { color: #f5c46b; }
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="check"] { color: #f5c46b; background: transparent; border-color: rgba(240, 160, 40, .55); }
+:root.sl-radar-paused #session-list .sl-state-ring { animation-play-state: paused; }
+@keyframes sl-radar-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #session-list .sl-state-ring { animation: none !important; will-change: auto; } }
+
+/*
+   时间前的状态小图标换成红色实心圆带白色「!」：与出错（红字「!」）、未读（蓝点 / 加粗时间）、运行中（呼吸点）都不同。
+   */
+#session-sidebar .sl-decide {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  width: 14px; height: 14px; margin-right: 4px; border-radius: 50%;
+  background: #e5484d; color: #fff; font: 700 10px/14px "Segoe UI", var(--font-sans, sans-serif);
+  box-shadow: 0 0 0 2px rgba(229, 72, 77, .18); cursor: help; align-self: center;
+}
+#session-sidebar .sl-time.has-decide { display: inline-flex; align-items: center; justify-content: flex-end; white-space: nowrap; }
+#session-sidebar .pj-chips .sl-decide { margin-left: 2px; }
+
+/* 2026-12-06 白等消除（C1）：待验收——成员都已回报、空闲，球在负责人手里。静态绿色小标「待验收 N」，不转圈、不计时跳动；
+   宽度占满 48px 槽，网格列宽不变。 */
+#session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="review"] {
+  width: 48px; min-width: 48px; max-width: 48px; margin: 0; height: 17px; padding: 0 2px; border-radius: 4px; box-sizing: border-box;
+  justify-content: center; white-space: nowrap; overflow: hidden; font: 500 10.5px/15px var(--font-sans, "Microsoft YaHei", sans-serif);
+  color: #2f7d4f; background: #e8f5ec; border: 1px solid #b9dfc6;
+}
+:root[data-theme='dark'] #session-list .session-item[data-runtime-state] .sl-time.sl-state[data-radar-slot="review"] { color: #8fd3a8; background: transparent; border-color: rgba(120, 200, 150, .5); }

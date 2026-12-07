@@ -19,7 +19,8 @@ function measureTurnSpeed(turn) {
   if (!Number.isFinite(tokensPerSecond)) return null;
   return { outputTokens: output, elapsedMs, startedAt, endedAt, tokensPerSecond,
     speedTier: speedTier(turn.speedTier),
-    includesReasoning: count(turn.usage?.reasoning_output_tokens) && turn.usage.reasoning_output_tokens > 0,
+    includesReasoning: (count(turn.usage?.reasoning_output_tokens) && turn.usage.reasoning_output_tokens > 0)
+      || (count(turn.usage?.thinking_tokens) && turn.usage.thinking_tokens > 0),
     generation: measureGeneration(turn.generation, elapsedMs) };
 }
 

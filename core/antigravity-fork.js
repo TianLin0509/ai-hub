@@ -67,16 +67,28 @@ function copyTreeRewriting(from, to, pairs) {
 }
 
 /** Clone conversation `sourceId`; returns the new conversation id. */
-function forkConversation(sourceId, {env = process.env, profile, newId = crypto.randomUUID()} = {}) {
+// 换号续跑（2026-12-02）：sourceRoot / targetRoot 给两个账号各自的 antigravity-cli 目录时，把会话克隆到另一个账号名下
+// （新 id，与同号分支同一套改写），原账号的会话只读不动。
+function forkConversation(sourceId, {env = process.env, profile, newId = crypto.randomUUID(), sourceRoot, targetRoot, allowMissing = false} = {}) {
   if (!UUID.test(sourceId || '') || !UUID.test(newId)) throw new Error('Antigravity conversation ID 无效');
-  const accounts = require('./antigravity-subscription-profiles');
-  if (profile) env = accounts.applyProfileEnv(env, profile);
-  accounts.assertProfileEnv(env);
-  const root = configRoot(env);
+  let root = sourceRoot;
+  if (!root) {
+    const accounts = require('./antigravity-subscription-profiles');
+    if (profile) env = accounts.applyProfileEnv(env, profile);
+    accounts.assertProfileEnv(env);
+    root = configRoot(env);
+  }
+  const dest = targetRoot || root;
   const sourceDb = path.join(root, 'conversations', sourceId + '.db');
-  if (!fs.existsSync(sourceDb)) throw new Error('找不到 Antigravity 原生会话记录，无法创建分支');
-  const targetDb = path.join(root, 'conversations', newId + '.db');
-  const targetBrain = path.join(root, 'brain', newId);
+  try { fs.statSync(sourceDb); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (allowMissing) return null;
+    throw new Error('找不到 Antigravity 原生会话记录，无法创建分支');
+  }
+  const targetDb = path.join(dest, 'conversations', newId + '.db');
+  const targetBrain = path.join(dest, 'brain', newId);
+  fs.mkdirSync(path.dirname(targetDb), {recursive: true});
   if (fs.existsSync(targetDb) || fs.existsSync(targetBrain)) throw new Error('分支会话 ID 已存在');
   const {DatabaseSync} = require('node:sqlite');
   const created = [];
@@ -96,7 +108,8 @@ function forkConversation(sourceId, {env = process.env, profile, newId = crypto.
     if (fs.existsSync(sourceBrain)) { created.push(targetBrain); copyTreeRewriting(sourceBrain, targetBrain, pairs); }
     const annotation = path.join(root, 'annotations', sourceId + '.pbtxt');
     if (fs.existsSync(annotation)) {
-      const target = path.join(root, 'annotations', newId + '.pbtxt');
+      const target = path.join(dest, 'annotations', newId + '.pbtxt');
+      fs.mkdirSync(path.dirname(target), {recursive: true});
       created.push(target);
       fs.writeFileSync(target, replaceAll(fs.readFileSync(annotation), pairs));
     }

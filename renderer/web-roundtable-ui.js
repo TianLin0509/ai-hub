@@ -235,7 +235,7 @@ function createWebRoundtableUi({ document, window, ipcRenderer, beforeShow = () 
     const site = t.closest('[data-wrt-open-site]')?.dataset.wrtOpenSite;
     if (site) {
       try {
-        const created = await call('web-sessions:create', { site, identity: 'main' });
+        const created = await call('web-sessions:create', { site, identity: 'main', engine: 'embed' });
         picked.add(created.id);
         accept(await call('web-roundtable:list'));
         showToast(`已打开 ${SITE_NAMES[site]}。第一次用请到侧栏「网页」分组点开它登录。`);

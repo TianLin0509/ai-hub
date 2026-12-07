@@ -16,7 +16,7 @@ const CATALOG = Object.freeze({
 // defaults 只给隔离测试用（main.js 在用环境变量强开助理/论坛的隔离实例里传 true，老的端到端测试照旧能直接用）。
 function createOptionalFeatures({ dataDir, logger = console, defaults = {} } = {}) {
   const file = path.join(dataDir, FILE);
-  let value = { assistant: defaults.assistant === true, forum: defaults.forum === true };
+  let value = { assistant: defaults.assistant === true, forum: defaults.forum === true, remote: defaults.remote !== false };
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     for (const k of Object.keys(value)) if (typeof raw?.[k] === 'boolean') value[k] = raw[k];

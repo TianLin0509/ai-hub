@@ -63,7 +63,10 @@ class AntigravityVpsLogin {
     const entry = {};
     this.flights.set(profile.id, entry);
     entry.done = this.round(row, profile, env, entry).then(
-      () => this.closeBrowser(profile.loginEnv),
+      () => {
+        require('./agy-acp-pool').invalidateDefaultPool({ profileId: profile.id, reason: 'login-complete' });
+        return this.closeBrowser(profile.loginEnv);
+      },
       e => this.onComplete({ id: row.id, profileId: profile.id, success: false, message: 'Antigravity 授权未完成：' + e.message }))
       .finally(() => { if (this.flights.get(profile.id) === entry) this.flights.delete(profile.id); });
     try { await entry.opened; } catch {}

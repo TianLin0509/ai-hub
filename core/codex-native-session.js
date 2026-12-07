@@ -1,10 +1,11 @@
 'use strict';
+const fs = require('fs');
 const { EventEmitter } = require('events');
 const { createHash, randomUUID } = require('crypto');
 const { CodexAppServerClient } = require('../main/codex-app-server-client');
 const { BACKEND, TERMINAL, createNativeRuntime, reduceNativeRuntime, isUnstartedRuntime } = require('./codex-native-runtime');
 const startJournal = require('./codex-start-journal');
-const { claimThread, releaseThread, assertNoOtherHubOwner } = require('./codex-thread-ownership');
+const { claimThreadAsync: claimThread, releaseThread, assertNoOtherHubOwner } = require('./codex-thread-ownership');
 const { CodexTerminalPresentation } = require('./codex-terminal-presentation');
 const pool = new Map();
 const threadOwners = new Map();
@@ -33,7 +34,8 @@ function acquire(options) {
   let entry = pool.get(key);
   if (!entry || entry.client.closed) {
     const client = options.clientFactory ? options.clientFactory(options)
-      : new CodexAppServerClient({cwd:options.cwd,env:options.env,args:options.processArgs});
+      : new CodexAppServerClient({cwd:options.cwd,env:options.env,args:options.processArgs,
+        transport:options.transport || (options.sharedBroker ? 'stdio' : 'ws')});
     entry = {client,refs:0,key,owners:new Map()};
     pool.set(key,entry);
   }
@@ -44,6 +46,14 @@ function release(entry) {
   if (!entry || --entry.refs > 0) return;
   if (pool.get(entry.key) === entry) pool.delete(entry.key);
   entry.client.close();
+}
+function pastedImages(text) {
+  try {
+    const nodePath = require('node:path');
+    const dir = nodePath.resolve(require('./data-dir').getHubDataDir(), 'images').toLowerCase() + nodePath.sep;
+    return require('./acp-attachments').imagePaths(text)
+      .filter(file => nodePath.resolve(file.path).toLowerCase().startsWith(dir)).slice(0, 4);
+  } catch { return []; }
 }
 function textInput(text, attachments = []) {
   const input = [{type:'text',text,text_elements:[]}];
@@ -73,7 +83,7 @@ class CodexNativeSession extends EventEmitter {
       ...createNativeRuntime(),...options.restoredRuntime,epoch:(Number(options.restoredRuntime.epoch)||0)+1,
       revision:Number(options.restoredRuntime.revision)||0,
       endedTurns:Array.isArray(options.restoredRuntime.endedTurns) ? options.restoredRuntime.endedTurns.slice(-128) : [],
-      requests:[],waitingFlags:[],connection:'connecting',
+      requests:[],waitingFlags:[],terminalApprovalPending:false,terminalTurnDraining:false,connection:'connecting',
       state:TERMINAL.has(options.restoredRuntime.state) ? options.restoredRuntime.state : 'unknown',
       reason:'正在核对上次 Codex 会话',
       submission: options.restoredRuntime.submission?.status === 'submitting'
@@ -98,6 +108,9 @@ class CodexNativeSession extends EventEmitter {
     this.queue = Promise.resolve();
     this.sendController = new AbortController();
     this.requestReplies = new Set();
+    // W-B（负责人 #1825 ①）：Hub（卡片）经 app-server 发起的回合。热附着时这些回合的审批由卡片批，
+    // 终端里发起的回合仍在终端批（审批归属按发起连接，不按「终端挂着」一刀切）。
+    this.cardTurns = new Set();
     this.completed = new Map();
     this.receipts = new Map();
     this.buffered = [];
@@ -180,6 +193,7 @@ class CodexNativeSession extends EventEmitter {
         this.emit('diagnostic',message);
         return;
       }
+      if(this.terminalAttached && !this.cardOwnsTurn(msg.params?.turnId)){this.apply({type:'terminal-approval',pending:true});return;}
       if (!INPUT_REQUESTS.has(msg.method)) {
         client.rejectRequest(msg.id,'AI Hub 尚未支持该交互：'+msg.method)
           .catch(error => this.apply({type:'disconnect',reason:error.message}));
@@ -219,6 +233,7 @@ class CodexNativeSession extends EventEmitter {
     try {
       await client.start();
       if (this.closed) return;
+      this.apply({type:'transport',transport:client.activeTransport || 'stdio',fallback:client.transportFallback || null});
       const o = this.options;
       if (o.picker) {
         const threads = await this.listThreads();
@@ -263,6 +278,24 @@ class CodexNativeSession extends EventEmitter {
   hasNoTurnEvidence() {
     const r = this.runtime;
     return !r.turnId && !r.startedAt && !r.completedAt && !r.submission && !r.endedTurns.length && !this.history.size;
+  }
+  canStartFreshThread(historyPath = this.options.resumePath) {
+    if (!this.hasNoTurnEvidence() || this.receipts.size) return false;
+    if (!this.threadId) return isUnstartedRuntime(this.runtime);
+    if (this.freshThreadId !== this.threadId) return false;
+    if (this.runtime.lazyStart && !startJournal.provesUnsubmitted(this.options, this.threadId)) return false;
+    if (historyPath) {
+      try {
+        const lines = fs.readFileSync(historyPath, 'utf8').split(/\r?\n/).filter(line => line.trim());
+        // A flushed session_meta alone is still not a materialized conversation.
+        // Any other record, partial JSON, or foreign identity blocks replacement.
+        if (!lines.length || !lines.every(line => {
+          const record = JSON.parse(line);
+          return record.type === 'session_meta' && record.payload?.id === this.threadId;
+        })) return false;
+      } catch (error) { if (error.code !== 'ENOENT') return false; }
+    }
+    return true;
   }
   resetEmptyIdentity(previousThreadId) {
     if (!this.hasNoTurnEvidence()) throw new Error('Codex 已有执行或提交记录，不能替换为空会话');
@@ -319,16 +352,29 @@ class CodexNativeSession extends EventEmitter {
       // subscribers to this instance, so the legacy cross-Hub card scan would
       // reject the very sharing the broker guarantees. The durable SQLite
       // lease below remains authoritative against an older live writer.
-      if (!this.options.sharedBroker) await assertNoOtherHubOwner(this.options,id);
-      this.ownershipLease = claimThread(this.options,id,this.pid);
+      if (this.options.ownership !== 'external') {
+        if (!this.options.sharedBroker) await assertNoOtherHubOwner(this.options,id);
+        this.ownershipLease = await claimThread(this.options,id,this.pid);
+      }
     }
     if (method === 'thread/resume') { entry.owners.set(id,this); threadOwners.set(ownerKey,this); }
     let result;
     try {
-      result = await this.requestNative(entry.client,method,{
+      const params = {
         ...this.options.threadParams, ...(id ? {threadId:id} : {}),
         ...(['thread/resume','thread/fork'].includes(method) && this.options.resumePath ? {path:this.options.resumePath} : {}),
-      });
+      };
+      const deadline = Date.now()+8000;
+      for (;;) {
+        try { result = await this.requestNative(entry.client,method,params,
+          method === 'thread/resume' ? Math.max(1,deadline-Date.now()) : undefined); break; }
+        catch (error) {
+          if (method !== 'thread/resume' || error.code !== -32600 || !/active writer/i.test(error.message)
+              || Date.now()+500 > deadline || this.closed) throw error;
+          await new Promise(resolve=>setTimeout(resolve,500));
+          if (this.closed) throw new Error('Codex 会话已关闭，取消恢复');
+        }
+      }
     } catch (error) {
       if (entry.owners.get(id) === this) entry.owners.delete(id);
       if (threadOwners.get(ownerKey) === this) threadOwners.delete(ownerKey);
@@ -347,8 +393,8 @@ class CodexNativeSession extends EventEmitter {
     if (entry.owners.has(result.thread.id) && entry.owners.get(result.thread.id) !== this) {
       throw new Error('Codex 返回了已被其他会话接管的 thread');
     }
-    if (!this.ownershipLease) {
-      try { this.ownershipLease = claimThread(this.options,result.thread.id,this.pid); }
+    if (!this.ownershipLease && this.options.ownership !== 'external') {
+      try { this.ownershipLease = await claimThread(this.options,result.thread.id,this.pid); }
       catch (error) {
         // Only retire the new thread opened by this request, never another owner.
         if (method !== 'thread/resume') {
@@ -365,6 +411,9 @@ class CodexNativeSession extends EventEmitter {
     threadOwners.set(ownershipKey(this.options,result.thread.id),this);
     this.unsubscribed = false;
     this.threadId = result.thread.id;
+    // Only this instance's thread/start proves the allocation is unused. Resume
+    // and fork never acquire this permission; a write attempt retires it.
+    this.freshThreadId = method === 'thread/start' && !result.thread.turns?.length ? result.thread.id : null;
     if (result.thread.path) this.options.resumePath = result.thread.path;
     this.backstage.bind();
     for (const turn of result.thread.turns || []) this.history.set(turn.id,turn);
@@ -414,8 +463,61 @@ class CodexNativeSession extends EventEmitter {
     if(scope.home)usage.rememberCodexAccountFacts(scope.home,result,Date.now(),scope.accountKey);
     return usage.normalizeCodexRateLimitsResponse(result,Date.now(),{exactPercent:true});
   }
+  // MCP 服务登录（app-server 协议 mcpServer/oauth/login，0.171.0 schema 核对）：卡片旁「登录」按钮调这里，
+  // 返回授权网址由界面在浏览器打开；完成后 mcpServer/oauthLogin/completed 通知回来，再刷新一次状态。
+  noteMcpAuth(servers) {
+    const previous = new Map((this.runtime.mcpAuth || []).map(item => [item.name, item]));
+    const need = (servers || []).filter(server => server?.authStatus === 'notLoggedIn' && server.name)
+      .map(server => ({ name: server.name, environmentId: server.environmentId || null,
+        status: previous.get(server.name)?.status === 'started' ? 'started' : 'needed' }));
+    this.apply({ type: 'mcp-auth', servers: need });
+  }
+  async mcpLogin(name) {
+    await this.start();
+    const target = (this.runtime.mcpAuth || []).find(item => item.name === name);
+    if (!target) throw new Error('这个 MCP 服务当前不需要登录，或已登录');
+    const client = this.entry?.client;
+    if (!client || this.runtime.connection !== 'connected') throw new Error('Codex 未连接，稍后再试');
+    const result = await this.requestNative(client, 'mcpServer/oauth/login',
+      { name, ...(target.environmentId ? { environmentId: target.environmentId } : {}) });
+    if (!result?.authorizationUrl || !/^https?:\/\//i.test(result.authorizationUrl)) throw new Error('Codex 没有返回可打开的登录网址');
+    this.apply({ type: 'mcp-auth', servers: (this.runtime.mcpAuth || []).map(item => item.name === name ? { ...item, status: 'started' } : item) });
+    return { authorizationUrl: result.authorizationUrl, loginId: result.loginId || null };
+  }
+  async mcpReload() {
+    await this.start();
+    const client = this.entry?.client;
+    if (!client || this.runtime.connection !== 'connected') throw new Error('Codex 未连接，稍后再试');
+    await this.requestNative(client, 'config/mcpServer/reload', null);
+    await this.refreshMcpAuth(client);
+    return { ok: true };
+  }
+  async refreshMcpAuth(client = this.entry?.client) {
+    if (!client || !this.threadId) return;
+    const all = []; let cursor;
+    do {
+      const result = await this.requestNative(client, 'mcpServerStatus/list', { threadId: this.threadId, ...(cursor ? { cursor } : {}), limit: 100 });
+      all.push(...(result?.data || [])); cursor = result?.nextCursor;
+    } while (cursor);
+    this.noteMcpAuth(all);
+  }
   notification(msg,quotaIdentity) {
     const p = msg.params || {};
+    if (msg.method === 'mcpServer/startupStatus/updated' && p.failureReason === 'reauthenticationRequired' && p.name) {
+      // 启动时就发现要重新登录：不等用户敲 /mcp，卡片旁直接给「登录」。
+      const list = (this.runtime.mcpAuth || []).filter(item => item.name !== p.name);
+      this.apply({ type: 'mcp-auth', servers: [...list, { name: p.name, environmentId: p.environmentId || null, status: 'needed' }] });
+      this.backstage.notification?.(msg);
+      return;
+    }
+    if (msg.method === 'mcpServer/oauthLogin/completed') {
+      if (p.success) this.backstage?.note?.('MCP 登录', `${p.name} 已登录`);
+      else this.emit('action-error', `MCP 服务 ${p.name} 登录未完成：${p.error || '未知原因'}`);
+      this.apply({ type: 'mcp-auth', servers: (this.runtime.mcpAuth || []).filter(item => !(p.success && item.name === p.name))
+        .map(item => item.name === p.name ? { ...item, status: 'failed' } : item) });
+      this.refreshMcpAuth().catch(() => undefined);
+      return;
+    }
     // Account notifications deliberately have no threadId. Handle them before
     // thread binding/filtering, including notifications during initialization.
     if(msg.method==='account/rateLimits/updated'){
@@ -429,6 +531,7 @@ class CodexNativeSession extends EventEmitter {
     }
     if (p.threadId !== this.threadId) return;
     const type = msg.method;
+    if (['turn/started','turn/completed'].includes(type) && p.turn?.id) this.freshThreadId = null;
     // Record only this thread/current turn. Late old-turn events cannot repaint
     // or contaminate the active task, and capture never owns runtime state.
     if ((!p.turnId || p.turnId === this.runtime.turnId)
@@ -465,11 +568,16 @@ class CodexNativeSession extends EventEmitter {
       this.terminalPresentation.finish(p.turn.status);
     } else if (type === 'thread/status/changed') {
       this.apply({type:'status',threadId:this.threadId,status:p.status});
+      if(this.terminalAttached && !this.cardOwnsTurn(this.runtime.turnId)){
+        this.apply({type:'terminal-approval',pending:p.status?.type==='active'
+          && (p.status.activeFlags || []).some(flag=>/waitingOnApproval|waitingOnUserInput/.test(flag))});
+      }
       if ((p.status?.type === 'idle' && ['running','waiting'].includes(this.runtime.state))
           || (p.status?.type === 'active' && this.runtime.state === 'unknown')) {
         this.reconcile().catch(error => this.emit('diagnostic',error.message));
       }
     } else if (type === 'serverRequest/resolved') {
+      if(this.terminalAttached)this.apply({type:'terminal-approval',pending:false});
       this.requestReplies.delete(p.requestId);
       this.apply({type:'resolved',threadId:this.threadId,requestId:p.requestId});
     } else if (p.turnId && p.turnId !== this.runtime.turnId) {
@@ -504,6 +612,39 @@ class CodexNativeSession extends EventEmitter {
         this.contentRevision++;
         this.emit('items', this.blocks());
       }
+    } else if (type === 'item/reasoning/summaryTextDelta' || type === 'item/reasoning/textDelta'
+        || type === 'item/reasoning/summaryPartAdded') {
+      // 思考摘要边想边出（差距清单 #23）：卡片和后台视图吃同一份增量；item/completed 的完整快照到来时整体覆盖，不会重复。
+      const field = type === 'item/reasoning/textDelta' ? 'content' : 'summary';
+      const index = Math.max(0, Math.min(64, Number(field === 'content' ? p.contentIndex : p.summaryIndex) || 0));
+      const item = this.items.get(p.itemId) || {id:p.itemId,type:'reasoning',summary:[],content:[],hubStartedAt:Date.now()};
+      if (item.type !== 'reasoning' || item.hubCompletedAt) return;
+      const parts = Array.from({length:Math.max(index + 1, (item[field] || []).length)}, (_, i) => typeof item[field]?.[i] === 'string' ? item[field][i] : '');
+      if (typeof p.delta === 'string') parts[index] += p.delta;
+      this.items.set(p.itemId,{...item,[field]:parts});
+      this.contentRevision++;
+      this.emit('items',this.blocks());
+    } else if (type === 'item/plan/delta') {
+      // 计划模式的计划正文（plan 条目）同样边写边显示。
+      const item = this.items.get(p.itemId) || {id:p.itemId,type:'plan',text:'',hubStartedAt:Date.now()};
+      if (item.type !== 'plan' || item.hubCompletedAt || typeof p.delta !== 'string') return;
+      this.items.set(p.itemId,{...item,text:(item.text || '') + p.delta});
+      this.contentRevision++;
+      this.emit('items',this.blocks());
+    } else if (type === 'turn/plan/updated' || type === 'turn/diff/updated') {
+      // 本轮计划步骤（待办进度）与整轮累计 diff（差距清单 #10）：挂在本轮记录上，卡片按轮显示。
+      const turn = this.history.get(p.turnId || this.runtime.turnId);
+      if (!turn) return;
+      if (type === 'turn/plan/updated') {
+        turn.hubPlan = { explanation: typeof p.explanation === 'string' ? p.explanation.slice(0, 2000) : null,
+          steps: (Array.isArray(p.plan) ? p.plan : []).slice(0, 100).map(step => ({ step: String(step?.step ?? '').slice(0, 500),
+            status: String(step?.status ?? '').slice(0, 32) })) };
+      } else if (typeof p.diff === 'string') {
+        const limit = 256 * 1024;
+        turn.hubDiff = { text: p.diff.length > limit ? p.diff.slice(0, limit) : p.diff, bytes: p.diff.length, truncated: p.diff.length > limit };
+      }
+      this.contentRevision++;
+      this.emit('items',this.blocks());
     } else if (type === 'thread/tokenUsage/updated') {
       const turn = p.turnId && this.history.get(p.turnId);
       if (turn) {
@@ -577,9 +718,28 @@ class CodexNativeSession extends EventEmitter {
     if (!this.threadId || this.entry.client.closed) throw new Error('Codex 连接不可核对');
     const epoch = this.runtime.epoch;
     const revision = this.runtime.revision;
-    this.reconciling = this.requestNative(this.entry.client,'thread/read',{threadId:this.threadId,includeTurns:true})
+    const threadId = this.threadId, client = this.entry.client;
+    let metadataOnly = false;
+    this.reconciling = this.requestNative(client,'thread/read',{threadId,includeTurns:true})
+      .catch(async error => {
+        const current = () => !this.closed && this.entry?.client === client && !client.closed
+          && this.threadId === threadId && this.runtime.epoch === epoch && this.runtime.revision === revision;
+        const emptyHistoryError = !error.uncertain && (this.isMissingRollout(error, threadId)
+          || /\blist_turns is not supported\b/i.test(String(error.message)));
+        if (!current() || !emptyHistoryError || !this.canStartFreshThread()) throw error;
+        // An allocated, unused thread may not have a rollout until its first
+        // user turn. Verify its live identity/status without listing disk turns.
+        const result = await this.requestNative(client,'thread/read',{threadId,includeTurns:false});
+        if (!current()) throw error;
+        if (!result.thread || result.thread.id !== threadId) throw new Error('Codex 回查返回了不同会话');
+        if ((result.thread.status?.type || result.thread.status) !== 'idle'
+            || result.thread.turns?.length || !this.canStartFreshThread(result.thread.path)) throw error;
+        metadataOnly = true;
+        return { ...result, thread: { ...result.thread, turns: [] } };
+      })
       .then(result => {
-        if (this.runtime.epoch !== epoch || this.runtime.revision !== revision) return this.runtime;
+        if (this.entry?.client !== client || this.threadId !== threadId
+            || this.runtime.epoch !== epoch || this.runtime.revision !== revision) return this.runtime;
         if (!result.thread || result.thread.id !== this.threadId) throw new Error('Codex 回查返回了不同会话');
         const last = (result.thread.turns || []).find(t => t.id === this.runtime.turnId);
         if (last && TERMINAL.has(last.status) && !TERMINAL.has(this.runtime.state)) {
@@ -589,6 +749,7 @@ class CodexNativeSession extends EventEmitter {
         for (const turn of result.thread.turns || []) this.history.set(turn.id,turn);
         const current = this.history.get(this.runtime.turnId);
         if (current) this.items = new Map((current.items || []).map(i=>[i.id,i]));
+        if (metadataOnly) { this.lastRecoveryRead = null; return this.runtime; }
         this.recoverSubmission(result.thread);
         this.lastRecoveryRead = { epoch, revision:this.runtime.revision, threadId:this.threadId,
           client:this.entry.client, matchedUnknown:this.runtime.submission?.status === 'unknown'
@@ -647,6 +808,26 @@ class CodexNativeSession extends EventEmitter {
   send(text, options = {}) {
     return this.enqueueSend(intent=>this._send(text,options,intent));
   }
+  setTerminalAttached(attached) {
+    const wasAttached=this.terminalAttached;
+    this.terminalAttached=!!attached;
+    if(!attached && wasAttached && ['running','waiting'].includes(this.runtime.state)){
+      this.apply({type:'terminal-draining',pending:true});
+    }
+    const client=this.entry?.client;
+    if(client)client.terminalAttached=!!attached;
+    if(attached && [...(client?.serverRequests?.values() || [])].some(message=>message.params?.threadId===this.threadId
+      && !this.cardOwnsTurn(message.params?.turnId))){
+      this.apply({type:'terminal-approval',pending:true});
+    }
+    if(!attached){
+      this.apply({type:'terminal-approval',pending:false});
+      for(const message of client?.serverRequests?.values() || []){
+        if(message.params?.threadId===this.threadId)this.onRequest(message);
+      }
+      client?.rejectOrphans();
+    }
+  }
   checkSendable(intent) {
     this.checkSendIntent(intent);
     if (this.options.resolveAccount && !['running','waiting'].includes(this.runtime.state)) {
@@ -674,7 +855,7 @@ class CodexNativeSession extends EventEmitter {
     intent.threadId ||= this.threadId;
     if (!options.resolvedCommand && String(text).trimStart().startsWith('/')) return this.slash(String(text).trim(),intent,options);
     this.checkSendable(intent);
-    if (options.requireReady !== false) await this.idle(0,intent.signal);
+    if (options.requireReady !== false || this.runtime.terminalTurnDraining) await this.idle(0,intent.signal);
     if (require('./chatgpt-web-models').isChatgptWebModel(this.options.turnParams?.model)) {
       await require('./chatgpt-web-startup').ensureWebReady(this.options.turnParams.model, this.options.env);
     }
@@ -682,7 +863,8 @@ class CodexNativeSession extends EventEmitter {
     const client = intent.client, epoch = intent.epoch, threadId = intent.threadId;
     const submittedAt = Date.now();
     const id = options.clientSubmissionId || randomUUID();
-    const input = textInput(text,options.attachments);
+    // 卡片里粘贴的截图（Hub 存到数据目录 images/ 后以路径插入正文）按 Codex 原生图片输入一并发送，与终端粘贴图片一致。
+    const input = textInput(text,options.attachments || pastedImages(text));
     if (options.commandSkill) input.push({type:'skill',name:options.commandSkill.name,path:options.commandSkill.path});
     const digest = createHash('sha256').update(text).digest('hex');
     const payloadDigest = inputDigest(input);
@@ -698,11 +880,16 @@ class CodexNativeSession extends EventEmitter {
     this.receipts.set(id,receipt);
     while (this.receipts.size > 100) this.receipts.delete(this.receipts.keys().next().value);
     const submission = {id,status:'submitting',digest,inputDigest:payloadDigest,submittedAt};
+    intent.submissionId=id;
     this.apply({type:'submission',submission});
     const method = active ? 'turn/steer' : 'turn/start';
     const params = {threadId:this.threadId,input,clientUserMessageId:id,
       ...(active ? {expectedTurnId:this.runtime.turnId}
         : {...this.options.turnParams,...modeParams})};
+    // #1825 ①：卡片的 turn/start 在途时到达的状态 / 审批也属于卡片（两边都空闲才会发起，期间终端不会另起一轮）。
+    let starting = !active;
+    const startSettled = () => { if (starting) { starting = false; this.cardTurnStarting = Math.max(0, (this.cardTurnStarting || 1) - 1); } };
+    if (starting) this.cardTurnStarting = (this.cardTurnStarting || 0) + 1;
     try {
       this.terminalPresentation.prompt(text, { reset: !active });
       const result = await this.requestNative(client,method,params,undefined,{beforeWrite:()=>{
@@ -710,6 +897,7 @@ class CodexNativeSession extends EventEmitter {
         if (active ? this.runtime.turnId !== params.expectedTurnId : !TERMINAL.has(this.runtime.state) && this.runtime.state !== 'idle') {
           throw new Error('Codex 活跃轮次已变化，未发送排队消息');
         }
+        this.freshThreadId = null;
         if (this.runtime.lazyStart) startJournal.write(this.options, threadId, true, {submissionId:id});
         intent.sent = true;
       }});
@@ -718,6 +906,7 @@ class CodexNativeSession extends EventEmitter {
       }
       const turn = active ? {id:result.turnId || this.runtime.turnId,status:'inProgress'} : result.turn;
       if (!turn || !turn.id) throw Object.assign(new Error('Codex 提交响应缺少轮次 ID'),{uncertain:true});
+      if (!active) { this.noteCardTurn(turn.id); startSettled(); }
       if (!active) {
         if (TERMINAL.has(turn.status)) {
           if (this.runtime.turnId !== turn.id) this.notification({method:'turn/started',params:{threadId:this.threadId,turn}});
@@ -727,6 +916,7 @@ class CodexNativeSession extends EventEmitter {
       }
       return this.acceptSubmission(submission,turn.id,text);
     } catch (error) {
+      startSettled();
       this.apply({type:'submission',epoch,submission:{...submission,status:error.uncertain ? 'unknown' : 'rejected',
         error:error.message}});
       throw error;
@@ -795,7 +985,23 @@ class CodexNativeSession extends EventEmitter {
     this.apply({type:'submission',submission:{...r.submission,status:'reviewed',reviewedAt:Date.now(),reviewSource:source}});
     return {ok:true,resent:false};
   }
+  // 负责人 #1825 ①：这一轮是不是 Hub（卡片）经 app-server 发起的。
+  cardOwnsTurn(turnId) {
+    if (!turnId) return false;
+    if (this.cardTurns.has(turnId)) return true;
+    if (this.cardTurnStarting > 0) { this.noteCardTurn(turnId); return true; }
+    return false;
+  }
+  noteCardTurn(turnId) {
+    if (!turnId) return;
+    this.cardTurns.add(turnId);
+    while (this.cardTurns.size > 64) this.cardTurns.delete(this.cardTurns.values().next().value);
+  }
   async reply(requestId, result, epoch) {
+    if(this.terminalAttached){
+      const pending=this.runtime.requests.find(r=>r.id === requestId);
+      if(!pending || !this.cardOwnsTurn(pending.params?.turnId))throw new Error('终端里有待确认，请在终端处理');
+    }
     if (epoch !== this.runtime.epoch) throw new Error('审批来自旧连接，请刷新');
     const request = this.runtime.requests.find(r=>r.id === requestId);
     if (!request || this.requestReplies.has(requestId)) throw new Error('该请求已处理或已经失效');
@@ -950,8 +1156,9 @@ class CodexNativeSession extends EventEmitter {
         this.checkSendable(intent);
         if (!TERMINAL.has(this.runtime.state) && this.runtime.state !== 'idle') throw new Error('Codex 已开始新轮次，未发送排队命令');
       }
-      if (this.runtime.lazyStart && !['mcpServerStatus/list','thread/goal/get'].includes(method)) {
-        startJournal.write(this.options, this.threadId, true, {command:method});
+      if (!['mcpServerStatus/list','thread/goal/get'].includes(method)) {
+        this.freshThreadId = null;
+        if (this.runtime.lazyStart) startJournal.write(this.options, this.threadId, true, {command:method});
       }
       intent.sent = true;
     }});
@@ -961,6 +1168,7 @@ class CodexNativeSession extends EventEmitter {
         const result = await request('mcpServerStatus/list',{threadId:this.threadId,...(cursor ? {cursor} : {}),limit:100});
         all.push(...(result.data || [])); cursor = result.nextCursor;
       } while (cursor);
+      this.noteMcpAuth(all);
       printResult(require('./human-readable').humanCommandOutput({profile:this.options.mcpProfile,servers:all}));
     } else if (command === '/status' || command === '/help') {
       printResult(command === '/status' ? require('./human-readable').humanCommandOutput(this.runtime)
@@ -994,6 +1202,9 @@ class CodexNativeSession extends EventEmitter {
     } else if (command === '/model' && value) {
       await this._configure({model:value},intent);
       printResult('模型已切换：'+value);
+    } else if(command==='/effort'){
+      if(value){await this._configure({effort:value},intent);printResult('思考档已选择：'+value+'（下一轮生效）');}
+      else printResult('当前思考档：'+(this.options.turnParams.effort || '默认')+'。使用 /effort <档位> 选择，下一轮生效。');
     } else if (command === '/review') {
       await this.idle(0,intent.signal);
       await request('review/start',{threadId:this.threadId,target:value ? {type:'custom',instructions:value} : {type:'uncommittedChanges'},delivery:'inline'});
@@ -1131,31 +1342,60 @@ class CodexNativeSession extends EventEmitter {
     release(this.entry);
     this.entry = null;
   }
-  kill() {
-    if (this.closed) return;
+  kill(options = {}) {
+    const force = Boolean(options && options.force);
+    if (this.closed) {
+      if (force) this._forceClose?.();
+      return;
+    }
     this.closed = true;
     this.sendController.abort(new Error('Codex 会话正在关闭，已取消排队消息，未发送'));
     const c = this.entry && this.entry.client;
+    let finished = false;
+    let forced = false;
     const finish = () => {
+      if (finished) return;
+      finished = true;
+      this._forceClose = null;
       if (!isUnstartedRuntime(this.runtime)) this.apply({type:'disconnect',reason:'会话已关闭'});
       this.detach();
       this.backstage.close();
       this.emit('exit',{exitCode:0});
     };
+    const forceShutdown = () => {
+      if (finished || forced) return;
+      forced = true;
+      const client = this.entry && this.entry.client;
+      if (!client) { finish(); return; }
+      const waitForWriter = client.closed || this.entry?.refs === 1;
+      if (this.entry?.refs === 1 || client.closed) client.close({ force: true });
+      (waitForWriter ? client.waitForExit() : Promise.resolve()).then(finish).catch(error => {
+        if (finished) return;
+        this._forceClose = null;
+        this.closed = false; this.sendController = new AbortController(); this.emit('action-error', error.message);
+      });
+    };
+    this._forceClose = forceShutdown;
+    if (force) { forceShutdown(); return; }
     if (c && !c.closed && this.threadId) {
       (async()=>{
         if (['running','waiting'].includes(this.runtime.state)) {
           await this.requestNative(c,'turn/interrupt',{threadId:this.threadId,turnId:this.runtime.turnId},5000);
+          if (forced || finished) return;
           await this.idle(5000);
+          if (forced || finished) return;
         }
         await this.requestNative(c,'thread/unsubscribe',{threadId:this.threadId},3000);
+        if (forced || finished) return;
         if (this.entry?.refs === 1) {
           c.close();
           await c.waitForExit();
         }
+        if (forced || finished) return;
         this.unsubscribed=true;
         finish();
       })().catch(async error=>{
+        if (forced || finished) return;
         this.emit('diagnostic','关闭 Codex 会话：'+error.message);
         if (c.closed || this.entry?.refs === 1) {
           try {
@@ -1165,6 +1405,8 @@ class CodexNativeSession extends EventEmitter {
             return;
           } catch (cleanup) { error = cleanup; }
         }
+        if (forced || finished) return;
+        this._forceClose = null;
         this.closed=false; this.sendController=new AbortController(); this.emit('action-error',error.message);
       });
     } else if (c) {
@@ -1173,9 +1415,11 @@ class CodexNativeSession extends EventEmitter {
       const waitForWriter = c.closed || this.entry?.refs === 1;
       if (this.entry?.refs === 1) c.close();
       (waitForWriter ? c.waitForExit() : Promise.resolve()).then(finish).catch(error=>{
+        if (forced || finished) return;
+        this._forceClose = null;
         this.closed=false; this.sendController=new AbortController(); this.emit('action-error',error.message);
       });
     } else finish();
   }
 }
-module.exports = { CodexNativeSession, textInput, scopeKey, pool };
+module.exports = { pastedImages, CodexNativeSession, textInput, scopeKey, pool };

@@ -26,8 +26,8 @@ function nextBeijing(now, hour, minute = 0) {
 }
 
 class AssistantMemos {
-  constructor({ store, reminders = null, now = () => Date.now(), isOwner = () => true, onChange = () => {}, onDigest = () => {}, digestHour = 21 }) {
-    this.store = store; this.reminders = reminders; this.now = now; this.isOwner = isOwner; this.onChange = onChange; this.onDigest = onDigest; this.digestHour = digestHour; this.timer = null;
+  constructor({ store, reminders = null, now = () => Date.now(), isOwner = () => true, onChange = () => {}, onDigest = () => {}, digestHour = 21, digestEnabled = require('../distribution').personalModules }) {
+    this.store = store; this.reminders = reminders; this.now = now; this.isOwner = isOwner; this.onChange = onChange; this.onDigest = onDigest; this.digestHour = digestHour; this.digestEnabled = !!digestEnabled; this.timer = null;
   }
   all() { return (this.store.get('memos') || []).slice(); }
   save(rows, changed) {
@@ -123,7 +123,7 @@ class AssistantMemos {
   // 每晚 21:00 推一次；Hub 当时没开，当晚 24 点前启动会补推，过了就不补。
   fireDigest() {
     // 2026-11-11 起单独一个开关、默认关（见 workbench.js 的 memoDigest）；关着时不推，也不记「今晚推过」。
-    if (!this.isOwner() || this.store.get('workbench.config')?.memoDigest !== true) return null;
+    if (!this.digestEnabled || !this.isOwner() || this.store.get('workbench.config')?.memoDigest !== true) return null;
     const now = this.now(), today = bjDay(now), slot = today * DAY - BJ + this.digestHour * 3600000;
     if (now < slot || this.store.get('memoDigestDay') === today) return null;
     this.store.set('memoDigestDay', today);
@@ -132,7 +132,7 @@ class AssistantMemos {
     return text;
   }
   schedule() {
-    clearTimeout(this.timer); if (this.stopped) return;
+    clearTimeout(this.timer); if (this.stopped || !this.digestEnabled) return;
     try { this.fireDigest(); } catch (e) { console.warn('[assistant] memo digest', e.message); }
     const wait = Math.max(1000, Math.min(nextBeijing(this.now(), this.digestHour) - this.now() + 1000, 30 * 60000));
     this.timer = setTimeout(() => this.schedule(), wait); this.timer.unref?.();

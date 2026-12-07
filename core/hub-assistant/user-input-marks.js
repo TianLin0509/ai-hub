@@ -6,10 +6,13 @@ const { isHumanInput } = require('./session-control');
 const last = new Map();
 const typing = new Map();
 const listeners = new Set();
+// 在桌判定（2026-12-06 消息降噪 E1 第 8 条）：任意会话里最近一次亲手输入、以及窗口焦点 / 点开概览 / 打开助理页这类「人在电脑前」的时刻。
+let anyAt = 0, presentAt = 0;
 function notify(sessionId, at, kind) { for (const fn of listeners) { try { fn(sessionId, at, kind); } catch {} } }
 function mark(sessionId, at = Date.now(), kind = 'input') {
   if (!sessionId) return;
   last.set(sessionId, at); if (last.size > 500) last.delete(last.keys().next().value);
+  if (at > anyAt) anyAt = at;
   if (kind === 'input') { typing.set(sessionId, at); if (typing.size > 500) typing.delete(typing.keys().next().value); }
   notify(sessionId, at, kind);
 }
@@ -21,5 +24,8 @@ function markTerminal(sessionId, data) {
   else if (data === '\x1b') notify(sessionId, Date.now(), 'esc');
 }
 function lastAt(sessionId) { return last.get(sessionId) || 0; }
+function lastAnyAt() { return anyAt; }
+function markPresence(at = Date.now()) { if (at > presentAt) presentAt = at; }
+function presenceAt() { return presentAt; }
 function lastTypingAt(sessionId) { return typing.get(sessionId) || 0; }
-module.exports = { mark, markTerminal, lastAt, lastTypingAt, onMark };
+module.exports = { mark, markTerminal, lastAt, lastTypingAt, onMark, lastAnyAt, markPresence, presenceAt };

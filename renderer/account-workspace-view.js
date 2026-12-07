@@ -182,7 +182,9 @@ function riskHtml(kind, c, esc, edit, now = Date.now()) {
   if (active) {
     const left = active.until == null ? '一直到手动解除' : `到 ${fullTime(active.until)}（还剩 ${Math.ceil((active.until - now) / 86400000)} 天）`;
     const asDefault = c.isDefault ? ' · 它还是后续新建会话的账号，建议改用其他账号' : '';
-    return `<p class="ac-risk is-active" role="status"><strong>⚠ 风控观察中</strong>${esc(` · ${fullTime(active.flaggedAt)} 发生 · ${left}${active.note ? ' · ' + active.note : ''} · 不推荐使用，自动换号会跳过${asDefault}`)}<button class="ac-text-btn" data-ac="risk-edit" ${attrs}>修改</button><button class="ac-text-btn" data-ac="risk-clear" ${attrs}>解除标记</button></p>`;
+    // 2026-12-01：写具体状态（会员到期等），用不了的号写清手动切换也会拦下。
+    const name = accountRisk.statusName(active), blocked = ['expired', 'banned', 'relogin'].includes(active.status);
+    return `<p class="ac-risk is-active" role="status"><strong>⚠ ${esc(name)}</strong>${esc(` · ${fullTime(active.flaggedAt)} 发生 · ${left}${active.note ? ' · ' + active.note : ''} · ${blocked ? '不推荐、不自动选，手动切换也会拦下' : '不推荐使用，自动换号会跳过'}${asDefault}`)}<button class="ac-text-btn" data-ac="risk-edit" ${attrs}>修改</button><button class="ac-text-btn" data-ac="risk-clear" ${attrs}>解除标记</button></p>`;
   }
   const last = accountRisk.entry(kind, id)?.last;
   return last ? `<p class="ac-risk">${esc(`上次风控：${fullTime(last.flaggedAt)}${last.note ? ' · ' + last.note : ''} · ${fullTime(last.endedAt)} 结束`)}</p>` : '';

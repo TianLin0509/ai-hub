@@ -191,7 +191,7 @@ function createFileManagerFeatures(o) {
     const focusedPath = d.activeElement?.closest('[data-fm-node]')?.dataset.path;
     const focusedToggle = d.activeElement?.closest('[data-fm-group-toggle]')?.dataset.fmGroupToggle;
     try {
-      const dirs = [root, ...state.expanded];
+      const dirs = [...new Set([root, ...state.expanded])];
       let changed = false;
       // Refresh only directories actually displayed; preserve expansion and scroll.
       for (const directory of dirs) {
@@ -419,13 +419,15 @@ function createFileManagerFeatures(o) {
       if (event.target.matches('input,select,textarea')) return;
       const ctrl = event.ctrlKey || event.metaKey;
       if (ctrl && event.key.toLowerCase() === 'a') { event.preventDefault(); event.stopPropagation(); el.tree.querySelectorAll('[data-fm-node]').forEach(n => selected.add(n.dataset.path)); multi = true; o.renderTree(); }
-      if (ctrl && event.key.toLowerCase() === 'c' && selected.size) { event.preventDefault(); event.stopPropagation(); void action('copy-files', [...selected], state.root).catch(report); }
+      const copyPaths = focusedPaths();
+      if (ctrl && event.key.toLowerCase() === 'c' && copyPaths.length) { event.preventDefault(); event.stopPropagation(); void action('copy-files', copyPaths, state.root).catch(report); }
       // Ctrl+Enter：选中行（或焦点行）加入当前对话草稿，不发送。
       if (ctrl && event.key === 'Enter') {
         const paths = focusedPaths();
         if (paths.length) { event.preventDefault(); event.stopPropagation(); void addToConversation(paths).catch(report); }
       }
-      if (event.key === 'F2' && selected.size === 1) { event.preventDefault(); void action('rename', [...selected], state.root).catch(report); }
+      const renamePaths = focusedPaths();
+      if (event.key === 'F2' && renamePaths.length === 1) { event.preventDefault(); void action('rename', renamePaths, state.root).catch(report); }
     });
     const resize = element('div', 'fm-resize-handle'); resize.setAttribute('role', 'separator'); resize.setAttribute('aria-label', '调整文件面板宽度'); el.panel.prepend(resize);
     resize.addEventListener('pointerdown', event => {
@@ -446,7 +448,10 @@ function createFileManagerFeatures(o) {
     goBack: () => rootMenu.back(),
     goUp: () => rootMenu.up(),
     navState: () => ({ back: rootMenu.canBack(), up: rootMenu.canUp() }),
+    resetHistory: root => rootMenu?.resetHistory?.(root),
     init, close, rootChanging, refresh, decorateRow, sortEntries, matchesType, afterRender, renderResults, searchChanged, handleClick,
+    // 程序定位（点卡片里的文件夹链接等）也要落到选中集合里：行的「选中」样式以这里为准，只改 state.selectedPath 会被 decorateRow 抹掉。
+    select: paths => { selected.clear(); for (const p of paths || []) if (p) selected.add(p); anchor = (paths || [])[0] || anchor; multi = false; },
     sortLabel: () => viewOptions.sortLabel(),
     toggleSortDirection: () => viewOptions.set({ descending: !view.descending }),
     mode: () => view.mode,

@@ -2,6 +2,7 @@
 
 // 多个 Hub 窗口共用一个数据目录，但各自的会话只在自己内存里。「释放内存」面板要看全
 // 所有窗口的会话，所以每个 Hub 定时把自己的会话清单写成一个小文件；别的窗口要休眠
+// 不属于自己的会话时，往目标 Hub 的收件箱放一个请求文件，由目标 Hub 用自己的闸门执行。
 //
 //   <dataDir>/diagnostics/session-manifest-<pid>.json   会话清单（每 10 秒刷新）
 //   <dataDir>/diagnostics/memory-release-inbox/<pid>/    发给某个 Hub 的休眠请求

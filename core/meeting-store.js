@@ -1,5 +1,6 @@
 // core/meeting-store.js
 const fs = require('fs');
+const { writeFileDurableSync, writeFileDurable } = require('./durable-write');
 const path = require('path');
 const { getHubDataDir } = require('./data-dir');
 // 2026-05-07 多方审查 fix：见 session-store 同款注释——markDirty 检查 removed 集合
@@ -88,7 +89,7 @@ function saveMeetingFile(id, data) {
   const payload = _buildMeetingPayload(id, data);
   const tmp = _tempPath(id);
   try {
-    fs.writeFileSync(tmp, JSON.stringify(payload));
+    writeFileDurableSync(tmp, JSON.stringify(payload));
     fs.renameSync(tmp, meetingFilePath(id));
   } finally {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
@@ -100,7 +101,7 @@ async function saveMeetingFileAsync(id, data) {
   const payload = _buildMeetingPayload(id, data);
   const tmp = _tempPath(id);
   try {
-    await fs.promises.writeFile(tmp, JSON.stringify(payload));
+    await writeFileDurable(tmp, JSON.stringify(payload));
     await fs.promises.rename(tmp, meetingFilePath(id));
   } finally {
     try { await fs.promises.unlink(tmp); } catch {}
@@ -113,6 +114,10 @@ async function loadMeetingFileAsync(id) {
   } catch {
     return null;
   }
+}
+
+function meetingFileExists(id) {
+  try { return fs.existsSync(meetingFilePath(id)); } catch { return true; }
 }
 
 function loadMeetingFile(id) {
@@ -189,8 +194,9 @@ function _enqueueWrite(id, snap) {
   const previous = _writeChains.get(id) || Promise.resolve();
   const task = previous.then(async () => {
     if (_isMeetingRemoved(id)) return;
-    const disk = await loadMeetingFileAsync(id) || {};
-    await saveMeetingFileAsync(id, { ...disk, ...snap });
+    const diskRaw = await loadMeetingFileAsync(id);
+    if (refuseUnreadable(id, diskRaw, snap)) return;
+    await saveMeetingFileAsync(id, mergeForWrite(id, diskRaw || {}, snap));
     if (_dirty.get(id) === snap) _dirty.delete(id);
   });
   const tracked = task
@@ -202,11 +208,42 @@ function _enqueueWrite(id, snap) {
   return tracked;
 }
 
+// 2026-12-03 数据丢失修复：Hub 重启后群聊的对话记录按需加载，没加载前内存里是空数组。
+// 快照明确标着「记录未加载」（_timelineLoaded === false，重启恢复后还没读盘的群聊）时不写 _timeline / _cursors / _nextIdx，
+// 磁盘上的保持不动；不带标记的调用保持原行为（缩短记录另由 mergeForWrite 守卫拦下）。
+const TIMELINE_KEYS = ['_timeline', '_cursors', '_nextIdx'];
+function withoutUnloadedTimeline(data) {
+  if (!data || data._timelineLoaded !== false) return data || {};
+  if (!TIMELINE_KEYS.some(key => key in data)) return data;
+  const out = { ...data };
+  for (const key of TIMELINE_KEYS) delete out[key];
+  return out;
+}
+// 最后一道守卫：要写的记录比磁盘上的短（Hub 里没有合法缩短记录的功能），一律保留磁盘上的并记日志。
+function mergeForWrite(id, disk, snap) {
+  const merged = { ...(disk || {}), ...(snap || {}) };
+  const before = Array.isArray(disk && disk._timeline) ? disk._timeline.length : 0;
+  const after = Array.isArray(snap && snap._timeline) ? snap._timeline.length : null;
+  if (after !== null && after < before) {
+    console.warn(`[meeting-store] refused to shrink timeline of ${id}: ${before} -> ${after} (loaded=${snap && snap._timelineLoaded === true})`);
+    for (const key of TIMELINE_KEYS) if (key in disk) merged[key] = disk[key];
+  }
+  delete merged._timelineLoaded;
+  return merged;
+}
+
+// 文件在但读不出（损坏 / 版本不认）而内存记录又没加载：写下去就会用空记录盖掉它，宁可这次不写（2026-12-03 审查）。
+function refuseUnreadable(id, diskRaw, snap) {
+  if (diskRaw || (snap && snap._timelineLoaded === true) || !meetingFileExists(id)) return false;
+  console.warn(`[meeting-store] ${id}.json 读不出且记录未加载，跳过本次写盘以保留原文件`);
+  return true;
+}
+
 function markDirty(id, data) {
   if (!id) return;
   if (_isMeetingRemoved(id)) return;  // 防复活
   const prev = _dirty.get(id) || {};
-  _dirty.set(id, { ...prev, ...(data || {}) });
+  _dirty.set(id, { ...prev, ...withoutUnloadedTimeline(data) });
   if (_timers.has(id)) clearTimeout(_timers.get(id));
   const t = setTimeout(() => {
     if (_isMeetingRemoved(id)) {
@@ -228,8 +265,9 @@ async function flushAll() {
   for (const [id, snap] of _dirty) {
     if (_isMeetingRemoved(id)) continue;
     try {
-      const disk = loadMeetingFile(id) || {};
-      saveMeetingFile(id, { ...disk, ...snap });
+      const diskRaw = loadMeetingFile(id);
+      if (refuseUnreadable(id, diskRaw, snap)) continue;
+      saveMeetingFile(id, mergeForWrite(id, diskRaw || {}, snap));
     } catch (e) { console.warn(`[meeting-store] flushAll ${id} failed:`, e.message); }
   }
   _dirty.clear();
@@ -250,6 +288,8 @@ module.exports = {
   listMeetingFilesWithData,
   deleteMeetingFile,
   markDirty,
+  meetingFileExists,
+  _mergeForWrite: mergeForWrite,
   cancelDirty,
   flushAll,
   SCHEMA_VERSION,

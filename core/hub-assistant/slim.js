@@ -110,22 +110,23 @@ function section(packet, ref, page = 1) {
 // 没有时到原生记录末尾找这个会话写过的进展卡（与进展卡服务同一套识别规则）。
 function cardSections(text) {
   const pick = re => { const m = re.exec(text); return m ? m[1].trim() : ''; };
-  const forYou = pick(/^##\s*给用户看[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m);
-  const status = pick(/^##\s*(?:当前状态|当前步骤|状态)[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m);
+  const forYou = pick(/^##\s*(?:给用户看|给用户看)[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m);
+  const status = pick(/^##\s*(?:当前位置|当前状态|当前步骤|状态)[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m);
   return { forYou, status };
 }
-function findCardPath(session, { cardPathFor = null, tailBytes = 2 * 1024 * 1024 } = {}) {
+function findCardPath(session, { cardPathFor = null, tailBytes = 2 * 1024 * 1024, getConfig } = {}) {
   const known = cardPathFor?.(session.id);
   if (known && fs.existsSync(known)) return known;
-  const transcript = session.transcriptPath;
+  const { writtenCardPaths, cardsInOwnDirectory, resolveSessionTranscriptPath } = require('../../main/progress-card-service');
+  const transcript = session.transcriptPath || resolveSessionTranscriptPath(session, { getConfig });
   if (!transcript || !fs.existsSync(transcript)) return null;
   const size = fs.statSync(transcript).size, fd = fs.openSync(transcript, 'r');
   try {
     const length = Math.min(size, tailBytes), buf = Buffer.alloc(length);
     fs.readSync(fd, buf, 0, length, size - length);
-    const { writtenCardPaths, cardsInOwnDirectory } = require('../../main/progress-card-service');
     const text = buf.toString('utf8');
-    const found = [...writtenCardPaths(text, session.cwd || ''), ...cardsInOwnDirectory(text, session.cwd || '')].filter(p => fs.existsSync(p));
+    const written = writtenCardPaths(text, session.cwd || '').filter(p => fs.existsSync(p));
+    const found = written.length ? written : cardsInOwnDirectory(text, session.cwd || '').filter(p => fs.existsSync(p));
     return found.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] || null;
   } finally { fs.closeSync(fd); }
 }
@@ -134,8 +135,12 @@ function readProgress(session, opts = {}) {
   const file = findCardPath(session, opts);
   if (!file) {
     // 2026-11-18：前台不再读整段答复原文；没有进展卡时给最后一次回复的开头几行（≤1 KB），再细就转问负责人。
+    // 过滤 [[hub:no-update]] 与压缩暗号，不把内部静默标记当作最后一条回复展示。
+    const { isNoUpdateReply } = require('../team-silent-reply');
     let reply = null; try { reply = opts.lastReply?.(session.id) || null; } catch {}
-    const head = reply ? String(reply.text || '').split(/\r?\n/).filter(l => l.trim()).slice(0, 6).join('\n') : '';
+    if (reply && isNoUpdateReply(reply.text)) reply = null;
+    const rawLines = reply ? String(reply.text || '').split(/\r?\n/).filter(l => l.trim() && !/^\s*`?\[\[hub:compact(?:-continue)?\]\]`?\s*$/.test(l)) : [];
+    const head = rawLines.slice(0, 6).join('\n');
     return { ok: false, sessionId: session.id, title: session.title || '',
       ...(head ? { lastReply: { at: beijing(reply.at), head: clip(head, 1024) } } : {}),
       note: head ? '这个会话没有进展卡，上面是它最后一次回复的开头；更细的转问它本人。' : '这个会话没有进展卡，也没有回复记录；要细节就转问它本人。' };
@@ -144,7 +149,7 @@ function readProgress(session, opts = {}) {
   const { forYou, status } = cardSections(text);
   const half = Math.floor((PROGRESS_CAP - 600) / 2);
   return { ok: true, sessionId: session.id, title: session.title || '', cardPath: file, updatedAt: beijing(fs.statSync(file).mtimeMs),
-    forYou: clip(forYou || '（卡里没有「给用户看」这一段）', half), status: clip(status || '（卡里没有「当前状态」这一段）', half),
+    forYou: clip(forYou || '（卡里没有「给用户看」这一段）', half), status: clip(status || '（卡里没有「当前位置」这一段）', half),
     note: '以上是卡片原文；转述时照引用，自己的判断单独标出。' };
 }
 

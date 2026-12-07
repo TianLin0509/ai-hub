@@ -34,7 +34,9 @@ function exitOf(exits, c) {
 }
 // 一个账号此刻要不要人处理：授权、登录环境、出口检查三处的问题，取最要紧的一个。
 function statusOf(c, vps, exits) {
-  if (accountRisk.riskShown('claude', idOf(c))) return { tone: 'bad', text: '风控观察中' };
+  const flag = accountRisk.riskShown('claude', idOf(c));
+  // 会员到期、风控封禁的号用不了也不用处理：灰点、灰字，不计入「待处理」。
+  if (flag) return { tone: accountRisk.retired('claude', idOf(c)) ? 'off' : 'bad', text: accountRisk.statusName(flag) };
   if (c.state === 'expired') return { tone: 'warn', text: '需要重新授权' };
   if (!AUTHED.has(c.state)) return { tone: 'warn', text: '未授权' };
   const env = envRow(vps, c);
@@ -60,13 +62,15 @@ function listHtml(rows, o, esc) {
     const s = statusOf(c, vps, exits), env = envRow(vps, c), r = routeOf(vps, env?.runIp), qv = quota[idOf(c)];
     return { c, s, env, r, qv, hay: [c.label, c.account, env?.runIp, routeName(r)].join(' ').toLocaleLowerCase() };
   });
+  const sunk = new Set(items.filter(i => accountRisk.retired('claude', idOf(i.c))));
+  items.sort((a, b) => sunk.has(a) - sunk.has(b));
   const pending = items.filter(i => ['warn', 'bad'].includes(i.s.tone)).length;
   const shown = items.filter(i => (!q || i.hay.includes(q)) && (!filter || ['warn', 'bad'].includes(i.s.tone)));
   const item = i => {
     const id = idOf(i.c), remain = pct(i.qv?.remain5h);
-    const sub = (['warn', 'bad'].includes(i.s.tone) ? `<em class="acb-warn">${esc(i.s.text)}</em> · ` : '') + esc(i.env?.runIp ? routeName(i.r) + ' · ' + i.env.runIp : (i.c.account || '账号未确认'));
-    const shared = infraOn() && (readyDevices(o.shareState?.('claude:' + id)?.data).length || accountRisk.sharedTo('claude', id)?.length);
-    return `<button class="acb-item" data-ac="acb-select" data-profile="${esc(id)}" aria-selected="${selected === id && !wizard}"><span class="acb-dot ${i.s.tone}" aria-hidden="true"></span><span class="acb-name">${esc(i.c.label || id)}${shared ? `<span class="ac-share-mark" title="已共享">${SHARE_MARK}<small>已共享</small></span>` : ''}${i.c.isDefault ? '<span class="acb-use">用量中</span>' : ''}</span><span class="acb-mini" title="${esc(remain === null ? '5 小时额度：暂无数据' : '5 小时剩余 ' + remain + '%')}"><i style="width:${remain === null ? 0 : Math.max(remain, 2)}%"></i></span><span class="acb-sub">${sub}</span></button>`;
+    const sub = (['warn', 'bad'].includes(i.s.tone) ? `<em class="acb-warn">${esc(i.s.text)}</em> · ` : i.s.tone === 'off' ? `<em class="acb-off">${esc(i.s.text)}</em> · ` : '') + esc(i.env?.runIp ? routeName(i.r) + ' · ' + i.env.runIp : (i.c.account || '账号未确认'));
+    const shared = infraOn() && (readyDevices(o.shareState?.('claude:' + id)?.data).length || accountRisk.sharedTo('claude', id)?.length || accountRisk.shareHold('claude', id));
+    return `<button class="acb-item${i.s.tone === 'off' ? ' is-retired' : ''}" data-ac="acb-select" data-profile="${esc(id)}" aria-selected="${selected === id && !wizard}"><span class="acb-dot ${i.s.tone}" aria-hidden="true"></span><span class="acb-name">${esc(i.c.label || id)}${shared ? `<span class="ac-share-mark" title="已共享">${SHARE_MARK}<small>已共享</small></span>` : ''}${i.c.isDefault ? '<span class="acb-use">用量中</span>' : ''}</span><span class="acb-mini" title="${esc(remain === null ? '5 小时额度：暂无数据' : '5 小时剩余 ' + remain + '%')}"><i style="width:${remain === null ? 0 : Math.max(remain, 2)}%"></i></span><span class="acb-sub">${sub}</span></button>`;
   };
   const draft = wizard && !wizard.profileId ? `<button class="acb-item" data-ac="acb-wizard" aria-selected="true"><span class="acb-dot draft" aria-hidden="true"></span><span class="acb-name">${esc(wizard.value || '新账号')}</span><span></span><span class="acb-sub">新建中 · ${infraOn() ? `第 ${wizard.step} / 4 步` : `第 ${wizard.step === 1 ? 1 : 2} / 2 步`}</span></button>` : '';
   const vpsOk = vps && vps.enabled !== false;

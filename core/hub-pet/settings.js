@@ -12,8 +12,8 @@ const BOX_ROLES_MAX = 24;
 
 // 桌面回执去哪（2026-11-11 用户反馈右下角回执太烦）：pet＝桌宠开着时由桌宠说、没开时弹右下角小卡（默认，不漏）；
 const NOTIFY_MODES = Object.freeze(['pet', 'popup', 'off']);
-const URGENT_KINDS = new Set(['reminder', 'hub-reminder', 'commitment-due', 'disk']);
-const isUrgentNotice = n => !!n && (n.tone === 'bad' || URGENT_KINDS.has(String(n.kind || '')) || URGENT_KINDS.has(String(n.noticeKind || '')));
+const URGENT_KINDS = new Set(['reminder', 'hub-reminder']);
+const isUrgentNotice = n => !!n && (URGENT_KINDS.has(String(n.kind || '')) || URGENT_KINDS.has(String(n.noticeKind || '')));
 
 const OPT_IN_V = 1;
 function defaults() {

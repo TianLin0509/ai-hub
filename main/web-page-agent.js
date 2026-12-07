@@ -91,7 +91,8 @@ function createWebRoundtable({ dataDir, web, onChanged = () => {}, now = Date.no
         jobs: r.jobs.map(j => ({ id: j.id, member: j.member, status: j.status, statusText: LABELS[j.status] || j.status, text: j.text || '', error: j.error || '', prompt: j.prompt, mode: j.mode || '', url: j.url || '', updatedAt: j.updatedAt })) })) };
   }
   function candidates() {
-    return web.state().items.filter(i => SUPPORTED.includes(i.site)).map(i => ({ id: i.id, site: i.site, siteName: i.siteName, logo: i.logo, identity: i.identity, identityLabel: i.identityLabel, title: i.displayTitle, status: i.status }));
+    // 停靠在真浏览器里的网页读不到内容（main/web-sessions.js 的 dock），不能当圆桌成员。
+    return web.state().items.filter(i => SUPPORTED.includes(i.site) && i.engine !== 'dock').map(i => ({ id: i.id, site: i.site, siteName: i.siteName, logo: i.logo, identity: i.identity, identityLabel: i.identityLabel, title: i.displayTitle, status: i.status }));
   }
   function state() {
     return { ok: true, tables: tables.map(publicTable), candidates: candidates(), supported: SUPPORTED, kinds: KIND_NAMES, styles: STYLE_NAMES };
@@ -106,6 +107,7 @@ function createWebRoundtable({ dataDir, web, onChanged = () => {}, now = Date.no
       const item = items.find(i => i.id === id);
       if (!item) throw new Error('有成员对应的网页会话已关闭，请重新选择。');
       if (!SUPPORTED.includes(item.site)) throw new Error(`${item.siteName} 暂不支持自动提问。`);
+      if (item.engine === 'dock') throw new Error(`这个 ${item.siteName} 网页在真浏览器里打开，暂时不能当圆桌成员。`);
     }
     const lead = ids.includes(captain) ? captain : ids.find(id => items.find(i => i.id === id)?.site === 'deepseek') || ids[0];
     const t = now();
@@ -121,7 +123,7 @@ function createWebRoundtable({ dataDir, web, onChanged = () => {}, now = Date.no
       const ids = [...new Set((members || []).map(String))];
       if (ids.length < 2 || ids.length > MAX_MEMBERS) throw new Error(`请保留 2–${MAX_MEMBERS} 位成员。`);
       const items = web.state().items;
-      if (ids.some(id => !items.find(i => i.id === id && SUPPORTED.includes(i.site)))) throw new Error('有成员对应的网页会话不可用，请重新选择。');
+      if (ids.some(id => !items.find(i => i.id === id && SUPPORTED.includes(i.site) && i.engine !== 'dock'))) throw new Error('有成员对应的网页会话不可用，请重新选择。');
       table.members = ids;
       if (!ids.includes(table.captain)) table.captain = ids.find(id => items.find(i => i.id === id)?.site === 'deepseek') || ids[0];
     }
@@ -299,9 +301,9 @@ function createWebRoundtable({ dataDir, web, onChanged = () => {}, now = Date.no
     || tables.some(t => t.rounds.some(r => r.jobs.some(j => j.member === id && ACTIVE.has(j.status))));
   function agentSession(provider) {
     const st = web.state();
-    const mine = st.items.filter(i => i.site === provider && i.identity === 'main' && i.customTitle === AGENT_TITLE && i.id !== st.shownId && !memberBusy(i.id));
+    const mine = st.items.filter(i => i.site === provider && i.identity === 'main' && i.customTitle === AGENT_TITLE && i.engine !== 'dock' && i.id !== st.shownId && !memberBusy(i.id));
     if (mine.length) return mine[0].id;
-    const created = web.create({ site: provider, identity: 'main' });
+    const created = web.create({ site: provider, identity: 'main', engine: 'embed' });
     web.rename(created.id, AGENT_TITLE);
     return created.id;
   }

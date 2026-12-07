@@ -156,20 +156,22 @@ function createClaudeCredentialBroker({ request, stateDir, now = Date.now, onUsa
       // must not repeatedly consume the same possibly superseded grant.
       atomicJson(marker, { tokenHash, startedAt: now(), failures });
       let response;
+      const sentAt = Date.now();
+      const took = () => ({ ms: Date.now() - sentAt });
       try {
         response = await call(profile, 'https://platform.claude.com/v1/oauth/token', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: oauth.refreshToken, client_id: OAUTH_CLIENT_ID }),
         });
       } catch (error) {
-        logRefresh(profile, reason, { status: error.notSent ? 'not-sent' : 'network' });
+        logRefresh(profile, reason, { status: error.notSent ? 'not-sent' : 'network', ...took() });
         // The grant provably never left this machine (proxy/DNS/offline), so it
         // is still unused: wait a fixed minute instead of demanding a fresh login.
         // Not exponential, so a recovered network is usable again right away.
         if (error.notSent) atomicJson(marker, { retryAfterAt: now() + 60_000, failures });
         throw error;
       }
-      logRefresh(profile, reason, { status: response.status, ...(response.retryAfterMs ? { retryAfterMs: response.retryAfterMs } : {}) });
+      logRefresh(profile, reason, { status: response.status, ...took(), ...(response.retryAfterMs ? { retryAfterMs: response.retryAfterMs } : {}) });
       if (response.status !== 200) {
         if (response.status === 429) {
           // Exponential: a fixed 60 s retry keeps knocking during a long limit window.
@@ -205,13 +207,21 @@ function createClaudeCredentialBroker({ request, stateDir, now = Date.now, onUsa
     }
     return result;
   }
-  function getCredentials(profile, leadMs, reason) {
+  function startCredentials(profile, leadMs, reason) {
     const key = path.resolve(profile.home).toLowerCase();
     if (!pending.has(key)) {
       const task = fresh(profile, leadMs, reason).finally(() => { if (pending.get(key) === task) pending.delete(key); });
       pending.set(key, task);
     }
     return pending.get(key);
+  }
+  // 在途的那次可能用的是更小的提前量（如 2 分钟），后来者要 15 分钟：等它完再按自己的提前量复核一次（2026-12-01 复审 #2）。
+  function getCredentials(profile, leadMs = REFRESH_LEAD_MS, reason) {
+    const key = path.resolve(profile.home).toLowerCase();
+    const inFlight = pending.get(key);
+    if (!inFlight) return startCredentials(profile, leadMs, reason);
+    return inFlight.then(credentials => Number(credentials?.claudeAiOauth?.expiresAt) > now() + leadMs
+      ? credentials : startCredentials(profile, leadMs, reason));
   }
   // Compatibility entry: background renewal is retired, even for old callers.
   async function prefresh() { return null; }
@@ -276,4 +286,24 @@ function createClaudeCredentialBroker({ request, stateDir, now = Date.now, onUsa
   };
 }
 
-module.exports = { accessOnly, atomicJson, readJson, globalConfigPath, withDirectoryLocks, withCredentialLocks, createClaudeCredentialBroker, fail };
+// 只读查询（2026-11-30 W3）：这个号的刷新凭据是否已被平台拒绝（刷新记录里的 rejectedHash 等于当前凭据）。
+// 用于 hub accounts 与自动选号提前标出「登录已过期」，不发网络请求、不加锁、不写文件；读不到或出错一律返回 ''。
+function reloginRequiredReason({ home, stateDir } = {}) {
+  try {
+    if (!home) return '';
+    // 只认「有登录项、令牌已清空」；从没登录过（没有凭据文件）不算，交给各处的「尚未登录」提示。
+    const oauth = readJson(path.join(home, '.credentials.json'), true)?.claudeAiOauth;
+    if (oauth && typeof oauth === 'object' && !oauth.accessToken && !oauth.refreshToken) {
+      return 'Claude 登录已过期（已退出登录），请到账号页点「授权」重新登录';
+    }
+    if (!stateDir) return '';
+    const marker = readJson(path.join(stateDir, fingerprint(home) + '.refresh.json'), true);
+    if (!marker?.rejectedHash) return '';
+    const token = oauth?.refreshToken;
+    if (!token || fingerprint(token) !== marker.rejectedHash) return '';
+    const day = Number(marker.rejectedAt) > 0 ? new Date(Number(marker.rejectedAt)).toLocaleDateString('zh-CN') + ' ' : '';
+    return `Claude 登录已过期（${day}刷新被平台拒绝），请到账号页点「授权」重新登录`;
+  } catch { return ''; }
+}
+
+module.exports = { reloginRequiredReason, accessOnly, atomicJson, readJson, globalConfigPath, withDirectoryLocks, withCredentialLocks, createClaudeCredentialBroker, fail };

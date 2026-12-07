@@ -16,7 +16,10 @@ function createSpecificPromptObserver(sessionManager, transcriptTap) {
   const onHook=event=>{
     if(event?.signalSource==='claude-user-prompt-submit')receipts.observe({...event,text:event.prompt});
   };
-  const onTranscript=event=>receipts.observe(event);
+  const onTranscript=event=>{
+    if(typeof event?.rawText==='string'&&event.rawText&&event.rawText!==event.text&&receipts.observe({...event,text:event.rawText}))return;
+    receipts.observe(event);
+  };
   return (sid,id,prompt,onConfirmed)=>{
     receipts.prune(s=>!!sessionManager.getSession(s));
     if(!pending.size){

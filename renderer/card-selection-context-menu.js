@@ -44,8 +44,8 @@ function createCardSelectionContextMenuController({
     menuEl.style.top = `${y}px`;
     requestAnimationFrameFn(() => {
       const rect = menuEl.getBoundingClientRect();
-      if (rect.right > window.innerWidth) menuEl.style.left = `${x - rect.width}px`;
-      if (rect.bottom > window.innerHeight) menuEl.style.top = `${y - rect.height}px`;
+      if (rect.right > window.innerWidth) menuEl.style.left = `${Math.max(8, x - rect.width)}px`;
+      if (rect.bottom > window.innerHeight) menuEl.style.top = `${Math.max(8, y - rect.height)}px`;
     });
     return true;
   }
@@ -94,8 +94,12 @@ function createCardSelectionContextMenuController({
       if (menuEl.style.display === 'block' && !menuEl.contains(event.target)) close();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && menuEl.style.display === 'block') close();
-    });
+      if (event.key === 'Escape' && menuEl.style.display === 'block') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }
+    }, true);
     document.addEventListener('scroll', () => {
       if (menuEl.style.display === 'block') close();
     }, true);

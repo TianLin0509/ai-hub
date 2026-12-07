@@ -2,7 +2,8 @@
 const { dayOf, slotAt, DAY } = require('./workbench');
 // 只有下一次准备/推送的定时器；不轮询会话状态。日稿与发送编号持久化。
 class DailySecretary {
-  constructor({ assistant, now = Date.now, timer = setTimeout, clear = clearTimeout }) { this.a = assistant; this.now = now; this.timer = timer; this.clear = clear; this.running = false; this.stopped = false; }
+  constructor({ assistant, now = Date.now, timer = setTimeout, clear = clearTimeout, enabled = require('../distribution').personalModules }) { this.a = assistant; this.now = now; this.timer = timer; this.clear = clear; this.featureEnabled = !!enabled; this.running = false; this.stopped = false; }
+  isEnabled() { return this.featureEnabled && this.a.workbench.personalTimers !== false && !!this.a.workbench.config().enabled; }
   jobs() { return this.a.store.get('secretary.jobs') || {}; }
   put(j) { const jobs = this.jobs(); jobs[j.key] = j; const keys = Object.keys(jobs).sort(); for (const k of keys.slice(0, Math.max(0, keys.length - 42))) delete jobs[k]; this.a.store.set('secretary.jobs', jobs); }
   slots(now) {
@@ -10,11 +11,11 @@ class DailySecretary {
     return [{ kind: 'plan', dueAt: slotAt(day, c.morning), lead: 20 * 60000 }, { kind: 'summary', dueAt: slotAt(day, c.evening), lead: 15 * 60000 }, ...(c.lesson ? [{ kind: 'lesson', dueAt: slotAt(day, c.morning), lead: 70 * 60000 }] : [])].map(s => ({ ...s, day, key: day + ':' + s.kind }));
   }
   schedule() {
-    this.clear(this.handle); if (this.stopped || this.a.deps.noReminderTimer || !this.a.workbench.config().enabled) return;
+    this.clear(this.handle); if (this.stopped || this.a.deps.noReminderTimer || !this.isEnabled()) return;
     this.handle = this.timer(() => { void this.tick().catch(e => console.warn('[assistant] secretary', e.message)).finally(() => this.scheduleNext()); }, 1000); this.handle?.unref?.();
   }
   scheduleNext() {
-    this.clear(this.handle); if (this.stopped || !this.a.workbench.config().enabled) return;
+    this.clear(this.handle); if (this.stopped || !this.isEnabled()) return;
     const now = this.now(), jobs = this.jobs(), future = [];
     for (const s of this.slots(now)) { const j = jobs[s.key]; if (!j && s.dueAt - s.lead > now) future.push(s.dueAt - s.lead); if (s.dueAt > now) future.push(s.dueAt); if (j && !j.readyAt && !j.failedAt && now < s.dueAt + 30 * 60000) future.push(now + 60000); }
     const next = Math.min(...future, slotAt(dayOf(now + DAY), '00:01'));
@@ -43,7 +44,7 @@ class DailySecretary {
     this.a.watches.addNotice({ id: 'secretary:' + s.key + (late ? ':ready' : ':due'), title, kind: 'daily-' + s.kind, label: title, text: (late ? '迟到补齐：\n' : '') + text });
   }
   async tick() {
-    if (this.running || this.stopped || !this.a.workbench.config().enabled || !this.a.ownsTimers()) return;
+    if (this.running || this.stopped || !this.isEnabled() || !this.a.ownsTimers()) return;
     this.running = true;
     try {
       const now = this.now(); let dispatched = false;

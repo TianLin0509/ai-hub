@@ -38,24 +38,26 @@ class FeedStore {
   // 取出某个队列上次落盘的内容（数组）。
   load(name) { const v = this.read()[name]; return Array.isArray(v) ? v.map(x => ({ ...x })) : []; }
   // now=true：立即同步写（送出成功、发送前标在途时用），把「已送出却没来得及写盘」的窗口压到几毫秒。
+  // 立即写时返回是否写成（2026-12-05 降噪 B R1：直通入队要确认真正落盘才算送达）；延迟写返回 undefined。
   save(name, items, { now = false } = {}) {
     const list = (Array.isArray(items) ? items : []).slice(-MAX_PER_QUEUE).map(x => JSON.parse(JSON.stringify(x)));
     const data = this.read();
     if (!list.length && !data[name]) return;
     if (list.length) data[name] = list; else delete data[name];
     this.dirty = true;
-    if (now || !this.debounceMs) { clearTimeout(this.timer); this.timer = null; this.flush(); return; }
+    if (now || !this.debounceMs) { clearTimeout(this.timer); this.timer = null; return this.flush(); }
     if (this.timer) return;
     this.timer = setTimeout(() => { this.timer = null; this.flush(); }, this.debounceMs);
     this.timer.unref?.();
   }
   flush() {
-    if (!this.dirty) return;
+    if (!this.dirty) return true;
     this.dirty = false;
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
       writeFileAtomic(fs, this.file, JSON.stringify({ version: 1, savedAt: this.now(), queues: this.data || {} }));
-    } catch (error) { this.dirty = true; console.warn('[feed-store] 排队落盘失败：', error.message); }
+      return true;
+    } catch (error) { this.dirty = true; console.warn('[feed-store] 排队落盘失败：', error.message); return false; }
   }
   close() { clearTimeout(this.timer); this.timer = null; this.flush(); }
 }

@@ -46,7 +46,20 @@ body.sidebar-web-mode .web-session-list { display: block; }
 .ws-tools svg { width: 16px; height: 16px; }
 .ws-status { flex: none; padding: 4px 12px; font-size: 12px; color: var(--fg-muted); border-bottom: 1px solid var(--border-subtle); }
 .ws-status.bad { color: #d64545; }
-.ws-slot { flex: 1 1 auto; min-height: 0; background: var(--surface-canvas, #fff); }
+.ws-slot { position: relative; flex: 1 1 auto; min-height: 0; background: var(--surface-canvas, #fff); }
+/* 停靠在真浏览器里的网页（2026-11-27 试验台）：说明卡在网页区中间，正常停靠时被浏览器窗口盖住 */
+.ws-dock-note { position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%); box-sizing: border-box; width: min(440px, calc(100% - 48px)); padding: 20px 24px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--surface-card); color: var(--fg-default); font-size: 13px; line-height: 1.7; text-align: center; }
+.ws-dock-note[hidden] { display: none; }
+.ws-dock-note strong { display: block; margin-bottom: 4px; font-size: 15px; }
+.ws-dock-note p { margin: 0; color: var(--fg-muted); }
+.ws-dock-note div { display: flex; justify-content: center; gap: 8px; margin-top: 14px; }
+.ws-dock-note button { padding: 6px 16px; border: 1px solid var(--border-mid); border-radius: 6px; background: var(--surface-card); color: var(--fg-default); font: 13px var(--font-sans); cursor: pointer; }
+.ws-dock-note button:first-child { border-color: var(--brand); background: var(--brand); color: var(--brand-ink, #fff); }
+.ws-dock-note.late { animation: ws-dock-late .2s ease 1.5s both; }
+@keyframes ws-dock-late { from { opacity: 0; visibility: hidden; } to { opacity: 1; visibility: visible; } }
+.ws-engine { font-weight: 400; }
+.ws-engine.dock { color: var(--brand-text); }
+.ws-engine-tag { flex: none; padding: 1px 6px; border-radius: 4px; background: var(--brand-tint); color: var(--brand-text); font-size: 11px; font-style: normal; }
 
 /* 启动中心「AI 网页」 */
 #launch-center-web-host { display: flex; flex-direction: column; gap: 14px; }
@@ -84,7 +97,7 @@ body.web-roundtable-open #terminal-panel { visibility: hidden; }
 .wrt-btn, .wrt-primary, .wrt-chip, .wrt-card footer button { padding: 5px 12px; border: 1px solid var(--border-mid); border-radius: 6px; background: var(--surface-card); color: var(--fg-default); font: 13px var(--font-sans); cursor: pointer; white-space: nowrap; }
 .wrt-btn:hover, .wrt-chip:hover, .wrt-card footer button:hover { border-color: var(--brand); color: var(--brand-text); }
 .wrt-btn.small { padding: 2px 8px; font-size: 12px; }
-.wrt-primary { border-color: var(--brand); background: var(--brand); color: #fff; font-weight: 600; }
+.wrt-primary { border-color: var(--brand); background: var(--brand); color: var(--brand-ink, #fff); font-weight: 600; }
 .wrt-primary:hover { filter: brightness(1.06); }
 button:disabled.wrt-btn, button:disabled.wrt-primary { opacity: .45; cursor: not-allowed; filter: none; }
 .wrt-icon { width: 30px; height: 30px; border: 0; border-radius: 6px; background: transparent; color: var(--fg-muted); font-size: 20px; line-height: 1; cursor: pointer; }
