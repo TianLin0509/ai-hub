@@ -43,12 +43,50 @@ function clipboardFilePathsFromPasteEvent(e, webUtils) {
   return paths;
 }
 
-// xterm 的 Ctrl+V 走不到 paste 事件（xterm 在 helper textarea 上 stopPropagation），
+// 平台在模块加载时就定了：渲染进程开了 nodeIntegration，process.platform 可用。
+const PLATFORM = typeof process !== 'undefined' && process.platform ? process.platform : '';
+
+// xterm 的 Ctrl+V / ⌘V 走不到 paste 事件（xterm 在 helper textarea 上 stopPropagation），
 // 只能直接读剪贴板。FileNameW 是 Chromium 注册的 UTF-16 格式，read() 会按 latin1
 // 解出乱码，必须 readBuffer + utf16le 再去掉结尾的 NUL。
 // 已知限制：FileNameW 只带**第一个**文件；多选文件的完整列表只有 CF_HDROP 有，
 // 而 Electron 的 clipboard API 读不到它。输入框那条路径（clipboardData.files）不受限。
+//
+// macOS：Finder 复制的文件在剪贴板里是 NSFilenamesPboardType（plist，含全部选中文件）
+// 与 public.file-url（只有第一个）。实测 Electron 41：availableFormats 只有 text/uri-list，
+// readText / readImage 都为空；paste 事件的 clipboardData.files 也**只带第一个文件**，
+// 所以多选时以这里读到的完整列表为准。
+function decodePlistString(value) {
+  return String(value).replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (_, dec, hex, name) =>
+    dec ? String.fromCodePoint(Number(dec)) : hex ? String.fromCodePoint(parseInt(hex, 16))
+      : ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name.toLowerCase()]);
+}
+
+function clipboardFilePathsFromMacPasteboard(clipboard, platform = PLATFORM) {
+  if (platform !== 'darwin' || !clipboard || typeof clipboard.read !== 'function') return [];
+  try {
+    const plist = String(clipboard.read('NSFilenamesPboardType') || '');
+    const paths = [...plist.matchAll(/<string>([\s\S]*?)<\/string>/g)]
+      .map(m => decodePlistString(m[1])).filter(p => p.startsWith('/'));
+    if (paths.length) return paths;
+    const url = String(clipboard.read('public.file-url') || '');
+    if (url.startsWith('file://')) return [require('url').fileURLToPath(url)];
+  } catch { /* 剪贴板里没有文件 */ }
+  return [];
+}
+
+// 终端里粘贴多个路径：按 shell 习惯用空格分隔，含空格等特殊字符的路径加单引号。
+// 不能用换行——那会让 shell 把每条路径当一条命令执行。Windows 上仍交给调用方
+// 沿用原来的 FileNameW 单路径行为（cmd/PowerShell 的引号规则不同）。
+function formatTerminalFilePaths(paths) {
+  return (Array.isArray(paths) ? paths : [])
+    .map(p => /^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`)
+    .join(' ');
+}
+
 function clipboardFilePathFromNative(clipboard) {
+  const macPaths = clipboardFilePathsFromMacPasteboard(clipboard);
+  if (macPaths.length) return formatTerminalFilePaths(macPaths);
   if (!clipboard || typeof clipboard.readBuffer !== 'function') return '';
   try {
     const buffer = clipboard.readBuffer('FileNameW');
@@ -60,7 +98,7 @@ function clipboardFilePathFromNative(clipboard) {
 }
 
 function formatPastedFilePaths(paths) {
-  // 多个文件用换行分隔：路径里可以有空格，空格分隔会让 CLI 把一条路径拆成两条。
+  // 输入框里多个文件用换行分隔：路径里可以有空格，空格分隔会让 CLI 把一条路径拆成两条。
   return (Array.isArray(paths) ? paths : []).join('\n');
 }
 
@@ -168,7 +206,10 @@ function createTerminalInputController({ document, window, ipcRenderer, clipboar
     inputEl.addEventListener('paste', async (e) => {
       // 文件优先于文本和图片：复制一个文件时 text/plain 本来就是空的，而图片文件
       // 若先被图片分支接走，会被另存成一张新截图、丢掉用户真正想引用的那条路径。
-      const filePaths = clipboardFilePathsFromPasteEvent(e, webUtils);
+      // macOS 多选时 paste 事件只带第一个文件，优先用 pasteboard 里的完整列表。
+      const pasteEventPaths = clipboardFilePathsFromPasteEvent(e, webUtils);
+      const macPastePaths = clipboardFilePathsFromMacPasteboard(clipboard);
+      const filePaths = macPastePaths.length ? macPastePaths : pasteEventPaths;
       if (filePaths.length) {
         e.preventDefault();
         insertContenteditableText(inputEl, formatPastedFilePaths(filePaths));
@@ -388,6 +429,8 @@ module.exports = {
   isCodexOwnedTranscript,
   navigateCodexTranscript,
   clipboardFilePathFromNative,
+  clipboardFilePathsFromMacPasteboard,
+  formatTerminalFilePaths,
   clipboardFilePathsFromPasteEvent,
   createTerminalInputController,
   formatPastedFilePaths,

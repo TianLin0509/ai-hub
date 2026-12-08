@@ -128,6 +128,16 @@ function registerPathIpc(ipcMain, deps = {}) {
     const fakeClipboard = require('../../core/e2e-desktop-sandbox').activeFakeClipboard();
     if (fakeClipboard) { fakeClipboard.writeFiles([filePath]); return { success: true }; }
 
+    if (process.platform === 'darwin') {
+      // Finder 语义的「拷贝文件」：路径作为 argv 传入，不拼进 AppleScript 源码。
+      return new Promise((resolve) => {
+        const child = spawn('/usr/bin/osascript', require('../../core/platform-shell').macCopyFilesArgs([filePath]));
+        let stderr = '';
+        child.stderr.on('data', (d) => { stderr += d.toString(); });
+        child.on('close', (code) => resolve(code === 0 ? { success: true } : { error: stderr.trim() || `exit ${code}` }));
+        child.on('error', (e) => resolve({ error: String(e && e.message || e) }));
+      });
+    }
     if (process.platform !== 'win32') {
       return { error: 'platform not supported' };
     }

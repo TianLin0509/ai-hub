@@ -4,6 +4,7 @@
 // - 公司 VPN（OpenVPN 的 TAP-Windows 网卡、Array SSL VPN 网卡等）：回执里最可靠的判据是「VPN 虚拟网卡 Up 且拿到
 //   非 169.254 的 IPv4」。VPN 客户端进程常驻、不代表已连上，不看进程。
 const childProcess = require('child_process');
+const { parseScutilProxy } = require('./platform-shell');
 
 const INTERNET_SETTINGS = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const CACHE_MS = 60 * 1000;
@@ -32,7 +33,12 @@ function parseSystemProxy(regText) {
 }
 
 // 启动时同步读一次系统代理（发行版没填代理时沿用，见 core/system-proxy-fallback.js）；只在启动路径用一次，约 0.1 秒。
+// macOS：系统代理不在注册表，走 `scutil --proxy`（只认开着的 HTTP(S) 代理），复用 platform-shell 的解析。
 function readSystemProxySync(execFileSync = childProcess.execFileSync) {
+  if (process.platform === 'darwin') {
+    try { return parseScutilProxy(execFileSync('/usr/sbin/scutil', ['--proxy'], { timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })); }
+    catch { return ''; }
+  }
   if (process.platform !== 'win32') return '';
   try { return parseSystemProxy(execFileSync('reg.exe', ['query', INTERNET_SETTINGS], { windowsHide: true, timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })); }
   catch { return ''; }
@@ -71,6 +77,12 @@ function createWindowsNetworkContext(options = {}) {
   let tunnelCache = null;
 
   async function systemProxy() {
+    if (platform === 'darwin') {
+      if (proxyCache && now() - proxyCache.at < CACHE_MS) return proxyCache.value;
+      const value = parseScutilProxy(await run(execFileImpl, '/usr/sbin/scutil', ['--proxy']));
+      proxyCache = { at: now(), value };
+      return value;
+    }
     if (platform !== 'win32') return '';
     if (proxyCache && now() - proxyCache.at < CACHE_MS) return proxyCache.value;
     const value = parseSystemProxy(await run(execFileImpl, 'reg.exe', ['query', INTERNET_SETTINGS]));

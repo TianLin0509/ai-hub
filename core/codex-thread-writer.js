@@ -70,14 +70,23 @@ async function findCodexThreadWriters(sids, options = {}) {
   const wanted = [...new Set(toArray(sids).map(normalizeSid).filter(Boolean))];
   const occupied = new Map();
   if (!wanted.length) return occupied;
-  if (process.platform !== 'win32') return occupied;
 
   const execFile = options.execFile || execFileAsync;
   const logger = options.logger || console;
   const exclude = new Set(toArray(options.excludePids).map(Number).filter((pid) => Number.isFinite(pid) && pid > 0));
 
   let processes;
-  try {
+  if ((options.platform || process.platform) !== 'win32') {
+    // macOS：同样只看原生 codex 进程（npm 的 node 包装层不持锁）。
+    try {
+      processes = (await require('./posix-process-list').listPosixProcesses())
+        .filter(row => row.name === 'codex')
+        .map(row => ({ pid: row.pid, cmd: row.cmd }));
+    } catch (error) {
+      logger.warn('[codex-thread-writer] 进程枚举失败，按未占用处理：', error && error.message);
+      return occupied;
+    }
+  } else try {
     const result = await execFile(options.powershellPath || 'powershell.exe', [
       '-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShellCommand(PS_SCRIPT),
     ], {

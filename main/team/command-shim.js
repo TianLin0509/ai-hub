@@ -35,9 +35,10 @@ function ps1Body({ nodeExecutable, runAsNode, script }) {
   ].join('\r\n') + '\r\n';
 }
 
-function writeIfChanged(file, body) {
+function writeIfChanged(file, body, platform = process.platform) {
   if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === body) return false;
-  fs.writeFileSync(file, body, { mode: 0o700 });
+  // POSIX shim 用 0755（可读可执行），Windows .cmd/.ps1 的 mode 无实际作用。
+  fs.writeFileSync(file, body, { mode: platform === 'win32' ? 0o700 : 0o755 });
   return true;
 }
 
@@ -45,11 +46,11 @@ function writeIfChanged(file, body) {
 function writeTeamCommand(file, options) {
   const platform = options?.platform || process.platform;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  writeIfChanged(file, commandBody(options, platform));
+  writeIfChanged(file, commandBody(options, platform), platform);
   if (platform === 'win32' && /\.cmd$/i.test(file)) {
     const base = file.replace(/\.cmd$/i, '');
-    writeIfChanged(base + '.sh', shBody(options));
-    writeIfChanged(base + '.ps1', ps1Body(options));
+    writeIfChanged(base + '.sh', shBody(options), platform);
+    writeIfChanged(base + '.ps1', ps1Body(options), platform);
   }
   return file;
 }
@@ -60,8 +61,8 @@ function writeTeamCommand(file, options) {
 function writeCommandBin(binDir, name, options) {
   const platform = options?.platform || process.platform;
   fs.mkdirSync(binDir, { recursive: true });
-  writeIfChanged(path.join(binDir, name), shBody(options));
-  if (platform === 'win32') writeIfChanged(path.join(binDir, name + '.cmd'), commandBody(options, platform));
+  writeIfChanged(path.join(binDir, name), shBody(options), platform);
+  if (platform === 'win32') writeIfChanged(path.join(binDir, name + '.cmd'), commandBody(options, platform), platform);
   return binDir;
 }
 

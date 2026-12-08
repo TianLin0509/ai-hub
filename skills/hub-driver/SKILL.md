@@ -10,7 +10,7 @@ description: AI Hub 里多会话协作的入口（v3 三三制多级协作）。
 ## 命令入口
 - `hub`：Hub 启动的会话里已在 `PATH` 中，也可用环境变量 `CLAUDE_HUB_CLI` 指向的路径调用。建会话、跨会话发话、读进展、关自己名下的成员、查模型与额度、发全局公告、`hub tree` 管树；`hub help` 看全部。
 - `hub-team`：与 `CLAUDE_HUB_CLI` 同目录，等同 `hub team …`（status / accounts / propose / send / cancel / read / allow / pass / restart / replace / dismiss）。它不在 `PATH` 里，直接敲时写 `hub team …` 最稳；下文的 `hub-team X` 都可换成 `hub team X`。
-- 多行内容一律写文件，用 `--message-file` / `--task-file` / `--goal-file`。PowerShell 里命令前加 `&`。
+- 多行内容一律写文件，用 `--message-file` / `--task-file` / `--goal-file`。PowerShell 里命令前加 `&`；macOS/Linux 的启动器是 `hub.sh` / `hub-team.sh`（zsh/bash 直接运行，等同 `hub` / `hub team`）。
 - 缺能力不绕路：先查 `hub help`；确实没有就向用户说明「Hub 缺 X 能力」，不用后台裸命令行或直接调 CLI 另起不受 Hub 管理的会话。
 
 ## 1. 树

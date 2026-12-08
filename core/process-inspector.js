@@ -129,6 +129,7 @@ function collectTree(rootPid, childrenMap) {
 
 function createProcessInspector(options = {}) {
   const execFile = options.execFile || execFileAsync;
+  const platform = options.platform || process.platform;
   const now = options.now || Date.now;
   const logger = options.logger || console;
   const ttlMs = Math.max(2_000, Number(options.ttlMs) || DEFAULT_TTL_MS);
@@ -143,7 +144,11 @@ function createProcessInspector(options = {}) {
   let previousCpu = new Map();
   let previousSampledAt = 0;
 
-  async function runOnce() {
+  async function readRows() {
+    // macOS：ps 两次合并，行形与下面的 PowerShell 输出一致（core/posix-process-list.js）。
+    if (platform !== 'win32') {
+      return require('./posix-process-list').listPosixProcesses({ timeoutMs });
+    }
     const encoded = encodePowerShellCommand(PS_SCRIPT);
     const result = await execFile(powershellPath, [
       '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded,
@@ -158,7 +163,11 @@ function createProcessInspector(options = {}) {
     if (!stdout) throw new Error('process enumeration returned empty output');
 
     const parsed = JSON.parse(stdout);
-    const processes = toArray(parsed && parsed.processes)
+    return parsed && parsed.processes;
+  }
+
+  async function runOnce() {
+    const processes = toArray(await readRows())
       .map(normalizeRow)
       .filter(Boolean);
     if (processes.length === 0) throw new Error('process enumeration returned no rows');

@@ -66,6 +66,11 @@ function createAppUpdateController({ app, config, dataDir, currentVersion, sendT
   watchDurationMs = Number(env.AI_HUB_UPDATE_WATCH_MS) || WATCH_DURATION_MS, watchIntervalMs = WATCH_INTERVAL_MS,
   // 免安装版（zip）：测试可指定；默认按安装目录里有没有卸载程序判断。
   isPortable = null }) {
+  // macOS（darwin）适配：一键更新的发布源只分发 Windows NSIS 安装包（.exe），
+  // 下载、暂存、替换（stageInstaller / installerArgs）在 Mac 上都不适用。
+  // 这里直接禁用后台自动检查与下载，手动「检查更新」明确提示改用 macOS 版安装包，避免把 Windows .exe 暂存后尝试替换。
+  const darwinUpdateUnsupported = process.platform === 'darwin';
+  const DARWIN_UPDATE_HINT = 'macOS 版不从本通道下载 Windows 安装包（.exe）；请下载 macOS 版安装包（zip/dmg）手动更新。';
   let sources = resolveSources(config, env);
   // 发行标记写了 signingKey（队员版，2026-11-28）：清单必须带对得上的 Ed25519 签名，否则当作这个源无效、不更新；没写的版本照旧。
   let signingKey = config && typeof config.signingKey === 'string' ? config.signingKey : null;
@@ -169,6 +174,10 @@ function createAppUpdateController({ app, config, dataDir, currentVersion, sendT
   };
 
   async function check({ silent = false } = {}) {
+    if (darwinUpdateUnsupported) {
+      return emit({ phase: silent ? 'idle' : 'error', checks: [], checkedAt: new Date().toISOString(),
+        error: silent ? null : DARWIN_UPDATE_HINT, latest: null, plan: null, browserFallback: null });
+    }
     if (checking) return checking;
     if (['downloading', 'ready', 'applying'].includes(state.phase)) return state;
     // 正在盯浏览器下载：后台检查不打扰（不改阶段、不清掉失败记录），用户主动检查照常。
@@ -271,6 +280,7 @@ function createAppUpdateController({ app, config, dataDir, currentVersion, sendT
   }
 
   async function download() {
+    if (darwinUpdateUnsupported) return emit({ phase: 'error', attempts: [], progress: null, error: DARWIN_UPDATE_HINT });
     if (!manifest || !plan || plan.kind === 'none') throw new Error('还没有可下载的新版本，请先检查更新');
     if (state.phase === 'downloading') return state;
     if (['ready', 'applying'].includes(state.phase)) return state;
@@ -485,6 +495,7 @@ function createAppUpdateController({ app, config, dataDir, currentVersion, sendT
   //   改由安装等待脚本只等「当前这个 Hub」的进程号退出，再核一次大小和整包 sha256，然后静默启动 Setup；退出被取消时脚本看到放弃标记就结束，Setup 绝不启动。
   // 阶段不对时同步抛错（调用方据此报错）；之后的失败都变成界面状态，返回的 Promise 不会 reject。
   function apply() {
+    if (darwinUpdateUnsupported) throw new Error(DARWIN_UPDATE_HINT);
     if (state.phase !== 'ready' || !staged) throw new Error('更新还没有下载好');
     const target = staged;
     emit({ phase: 'applying', applyCancelled: null, error: null });
@@ -621,6 +632,7 @@ function createAppUpdateController({ app, config, dataDir, currentVersion, sendT
   }
 
   function startBackgroundChecks() {
+    if (darwinUpdateUnsupported) return;   // macOS：不自动检查/下载 Windows 更新包
     scanTimer = setTimeout(() => { scanTimer = null; void startupScan().catch(error => logger.warn?.('[app-update] 启动时找已下好的更新包出错：', error.message)); },
       Number(env.AI_HUB_UPDATE_STARTUP_SCAN_DELAY_MS || STARTUP_SCAN_DELAY_MS));
     scanTimer.unref?.();

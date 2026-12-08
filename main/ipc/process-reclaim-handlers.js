@@ -101,6 +101,69 @@ if ($WhatIfOnly) {
 `;
 }
 
+// macOS 版预演脚本（zsh）。与 PowerShell 版同一套约定：默认只预演，
+// 每个进程先核对启动时间（ps lstart，秒级精度），对不上就跳过。
+function quoteSh(value) {
+  return `'${String(value == null ? '' : value).replace(/'/g, `'\\''`)}'`;
+}
+
+function buildPosixReclaimScript(items, meta = {}) {
+  const rows = [];
+  let totalProcesses = 0;
+  let totalBytes = 0;
+  for (const item of items) {
+    totalBytes += Number(item.wsBytes) || 0;
+    const label = `${item.label || '残留'}${item.detail ? ` ${item.detail}` : ''}`;
+    for (const member of (item.members || [])) {
+      totalProcesses += 1;
+      rows.push(`check ${Number(member.pid)} ${Math.floor((Number(member.startedAt) || 0) / 1000)} ${quoteSh(member.name)} ${quoteSh(label)}`);
+    }
+  }
+  const generatedAt = new Date(Number(meta.generatedAt) || Date.now()).toISOString();
+  const megabytes = (totalBytes / 1048576).toFixed(0);
+  return `#!/bin/zsh
+# AI Hub · 全机残留回收（预演脚本，macOS）
+# 生成时间 ${generatedAt}
+# 共 ${items.length} 项 / ${totalProcesses} 个进程 / 约 ${megabytes} MB
+#
+# 这份脚本由 Hub 生成但不由 Hub 执行。请先通读再决定是否运行：zsh <本文件>
+# 每个进程都会先核对启动时间：对不上就跳过（PID 可能已被复用）。
+#
+# 默认是预演：只打印"会关掉哪些"，什么都不动。
+# 通读确认无误后，把下面这行改成 0，再跑一次才真的执行。
+WHAT_IF_ONLY=1
+
+killed=0; skipped=0
+check() {
+  local pid=$1 started=$2 name=$3 label=$4
+  local lstart
+  lstart=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null)
+  if [[ -z "$lstart" ]]; then echo "跳过 $pid ($name) - 已经不在了"; (( skipped++ )); return; fi
+  local actual
+  actual=$(LC_ALL=C date -j -f '%a %b %e %T %Y' "$(echo $lstart | xargs)" +%s 2>/dev/null || echo 0)
+  if (( started > 0 && actual > 0 )) && (( actual - started > 2 || started - actual > 2 )); then
+    echo "跳过 $pid ($name) - 启动时间对不上，PID 已被复用"; (( skipped++ )); return
+  fi
+  if (( WHAT_IF_ONLY )); then
+    echo "[预演] 会关闭 $pid ($name) - $label"
+  elif kill -TERM "$pid" 2>/dev/null; then
+    echo "已关闭 $pid ($name)"; (( killed++ ))
+  else
+    echo "失败 $pid ($name)"; (( skipped++ ))
+  fi
+}
+
+${rows.join('\n')}
+
+echo
+if (( WHAT_IF_ONLY )); then
+  echo "以上是预演，什么都没动。确认无误后把 WHAT_IF_ONLY 改成 0 再跑一次。"
+else
+  echo "完成：关闭 $killed 个，跳过 $skipped 个"
+fi
+`;
+}
+
 function collectItems(report, rootPids) {
   const wanted = new Set((rootPids || []).map(Number).filter(Boolean));
   const all = [
@@ -118,6 +181,8 @@ function registerProcessReclaimIpc(ipcMain, deps = {}) {
   const getSessionManager = typeof deps.getSessionManager === 'function' ? deps.getSessionManager : () => null;
   const getDataDir = typeof deps.getDataDir === 'function' ? deps.getDataDir : () => undefined;
   const processRef = deps.processRef || process;
+  const isWin = (deps.platform || process.platform) === 'win32';
+  const buildScript = isWin ? buildReclaimScript : buildPosixReclaimScript;
   const now = deps.now || Date.now;
   const delay = deps.delay || (ms => new Promise(resolve => setTimeout(resolve, ms)));
 
@@ -180,7 +245,7 @@ function registerProcessReclaimIpc(ipcMain, deps = {}) {
       if (items.length === 0) return { ok: false, error: 'no-items' };
       return {
         ok: true,
-        script: buildReclaimScript(items, { generatedAt: now() }),
+        script: buildScript(items, { generatedAt: now() }),
         itemCount: items.length,
         processCount: items.reduce((sum, item) => sum + (item.processCount || 0), 0),
         wsBytes: items.reduce((sum, item) => sum + (item.wsBytes || 0), 0),
@@ -197,12 +262,12 @@ function registerProcessReclaimIpc(ipcMain, deps = {}) {
       const items = collectItems(report, options && options.rootPids);
       if (items.length === 0) return { ok: false, error: 'no-items' };
 
-      const script = buildReclaimScript(items, { generatedAt: now() });
+      const script = buildScript(items, { generatedAt: now() });
       const outDir = path.join(report.dataDir || getDataDir() || process.cwd(), 'reclaim');
       fs.mkdirSync(outDir, { recursive: true });
       const stamp = new Date(now()).toISOString().replace(/[-:T]/g, '').slice(0, 14);
-      const filePath = path.join(outDir, `reclaim-preview-${stamp}.ps1`);
-      fs.writeFileSync(filePath, UTF8_BOM + script, 'utf8');
+      const filePath = path.join(outDir, `reclaim-preview-${stamp}.${isWin ? 'ps1' : 'sh'}`);
+      fs.writeFileSync(filePath, isWin ? UTF8_BOM + script : script, 'utf8');
 
       return {
         ok: true,
@@ -224,6 +289,7 @@ module.exports = {
   BASELINE_GAP_MS,
   UTF8_BOM,
   buildReclaimScript,
+  buildPosixReclaimScript,
   collectItems,
   registerProcessReclaimIpc,
 };

@@ -616,8 +616,31 @@ if (typeof document !== 'undefined') (function () {
   }
   // 启动时把上次/默认 scale 写到 body —— 之后任何 .active 卡渲染都自动继承
   _applyCardFocusScale(_cardFocusFontScale);
+  // 头像图加载失败时的兜底（CSP：script-src 'self' 会拦内联 onerror，v1.3.2 里两处内联写法
+  // 在打包版里根本不执行）。图片 error 不冒泡，用捕获阶段在 document 上统一处理。
+  document.addEventListener('error', function _gcAvatarFallback(e) {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG' || !img.dataset || img.dataset.avatarFb === undefined) return;
+    const fb = img.dataset.avatarFb;
+    if (img.dataset.avatarFbMode === 'replace') {
+      const span = document.createElement('span');
+      span.className = 'mr-gc-ob-avatar-fb';
+      for (const attr of ['data-gc-open-session', 'role', 'tabindex', 'title', 'aria-label']) {
+        const value = img.getAttribute(attr);
+        if (value != null) span.setAttribute(attr, value);
+      }
+      span.textContent = fb;
+      img.replaceWith(span);
+      return;
+    }
+    const parent = img.parentElement;
+    if (!parent) return;
+    parent.textContent = fb;
+    parent.style.cssText += ';display:flex;align-items:center;justify-content:center;font-size:30px;';
+  }, true);
   document.body.addEventListener('wheel', function _gcCardFocusWheelHandler(e) {
-    if (!e.ctrlKey) return;
+    // Mac 上按住 ⌘ 滚轮也调字号；Ctrl 仍保留（Windows / 网页缩放习惯）。
+    if (!e.ctrlKey && !e.metaKey) return;
     if (!document.body.classList.contains('mr-card-focus-on')) return;
     const inActive = e.target && e.target.closest && e.target.closest('.mr-ft.active');
     if (!inActive) return;
@@ -1667,7 +1690,7 @@ if (typeof document !== 'undefined') (function () {
     const avatarTitle = `打开 ${name || kind || `AI ${slotIdx + 1}`} 的 CLI 会话`;
     const avatarJumpAttrs = `data-gc-open-session="${escapeHtml(sid)}" role="button" tabindex="0" title="${escapeHtml(avatarTitle)}" aria-label="${escapeHtml(avatarTitle)}"`;
     const avatarHtml = avatarSrc
-      ? `<div class="mr-ft-avatar mr-session-jump" ${avatarJumpAttrs}><img src="${avatarSrc}" alt="${kind || 'slot' + (slotIdx + 1)}" onerror="this.parentNode.textContent='${avatarFb}'; this.parentNode.style.cssText+=';display:flex;align-items:center;justify-content:center;font-size:30px;'"></div>`
+      ? `<div class="mr-ft-avatar mr-session-jump" ${avatarJumpAttrs}><img src="${avatarSrc}" alt="${kind || 'slot' + (slotIdx + 1)}" data-avatar-fb="${escapeHtml(avatarFb)}" data-avatar-fb-mode="parent"></div>`
       : `<div class="mr-ft-avatar mr-session-jump" ${avatarJumpAttrs} style="display:flex;align-items:center;justify-content:center;font-size:30px;">${avatarFb}</div>`;
 
     // Stage 2 容错升级：角标（绝对定位卡片右上角）—— 区分手动提取 / 缺席态
@@ -2154,13 +2177,13 @@ if (typeof document !== 'undefined') (function () {
         ? _groupLogoSrc(slot.kind, _slotModelId(slot))
         : _avatarBySlot(idx);
       const fb = meeting && meeting.groupChat
-        ? escapeHtml((slot.displayLabel || slot.kind || `AI ${idx + 1}`).slice(0, 2))
+        ? String(slot.displayLabel || slot.kind || `AI ${idx + 1}`).slice(0, 2)
         : _avatarFallbackBySlot(idx);
       const title = `打开 ${slot.displayLabel || slot.label || slot.kind || `AI ${idx + 1}`} 的 CLI 会话`;
       const jumpAttrs = `data-gc-open-session="${escapeHtml(sid)}" role="button" tabindex="0" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"`;
       return src
-        ? `<img src="${src}" class="mr-gc-ob-avatar mr-session-jump${meeting && meeting.groupChat ? ' group' : ''}" ${jumpAttrs} alt="slot${idx+1}" onerror="this.outerHTML='<span class=\\'mr-gc-ob-avatar-fb\\'>${fb}</span>'" />`
-        : `<span class="mr-gc-ob-avatar-fb mr-session-jump" ${jumpAttrs}>${fb}</span>`;
+        ? `<img src="${src}" class="mr-gc-ob-avatar mr-session-jump${meeting && meeting.groupChat ? ' group' : ''}" ${jumpAttrs} alt="slot${idx+1}" data-avatar-fb="${escapeHtml(fb)}" data-avatar-fb-mode="replace" />`
+        : `<span class="mr-gc-ob-avatar-fb mr-session-jump" ${jumpAttrs}>${escapeHtml(fb)}</span>`;
     }).join('');
 
     // D1 Phase 4: 三步引导卡片 — 群聊去掉固定辩论/总结轮次暗示。
@@ -4304,7 +4327,7 @@ if (typeof document !== 'undefined') (function () {
     _applyDrawerScale(_drawerFontScale);
     if (_drawerEl) {
       _drawerEl.addEventListener('wheel', (e) => {
-        if (!e.ctrlKey) return;
+        if (!e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         e.stopPropagation();
         const dir = e.deltaY < 0 ? +1 : -1;
@@ -6602,7 +6625,7 @@ if (typeof document !== 'undefined') (function () {
       kind: k,
       label: _CLI_SUFFIX[k] || getKindLabel(k),
     }));
-    if (!meeting.groupChat) kinds.push({ kind: 'powershell', label: 'PowerShell' });
+    if (!meeting.groupChat) kinds.push({ kind: 'powershell', label: process.platform === 'win32' ? 'PowerShell' : '终端' });
 
     for (const { kind, label } of kinds) {
       const item = document.createElement('button');

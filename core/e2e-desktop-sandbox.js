@@ -13,7 +13,11 @@
 // visible window.
 const OFFSCREEN = { x: -24000, y: -24000 };
 
-function prepareBackgroundChromium(app) {
+function prepareBackgroundChromium(app, { platform = process.platform } = {}) {
+  // macOS：直接启动 Electron 二进制会成为前台 App（占菜单栏、进 Dock）。accessory 不进 Dock、不自动激活。
+  if (platform === 'darwin') {
+    void app.whenReady().then(() => { try { app.setActivationPolicy('accessory'); } catch {} });
+  }
   // An off-screen or covered window is otherwise treated as hidden: no frames,
   // no requestAnimationFrame, timers clamped to 1 Hz.
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
@@ -22,9 +26,18 @@ function prepareBackgroundChromium(app) {
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 }
 
-function keepWindowInBackground(win) {
+function keepWindowInBackground(win, { platform = process.platform } = {}) {
   if (!win || win.__hubBackgroundE2E) return win;
   win.__hubBackgroundE2E = true;
+  // macOS 不让窗口整个待在屏幕外：下面的 OFFSCREEN 会被拉回屏幕，测试窗口曾盖住用户全屏（2026-10-26）。
+  // 那里改为全透明、鼠标穿透、无阴影；页面照常渲染，CDP 输入与截图不受影响。
+  if (platform === 'darwin') {
+    try { win.setOpacity(0); } catch {}
+    try { win.setIgnoreMouseEvents(true); } catch {}
+    try { win.setHasShadow(false); } catch {}
+    win.setOpacity = () => {};
+    win.setIgnoreMouseEvents = () => {};
+  }
   const setBounds = win.setBounds.bind(win);
   const showInactive = win.showInactive.bind(win);
   const park = () => {

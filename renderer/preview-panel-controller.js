@@ -2,6 +2,8 @@
 
 const path = require('path');
 const { fileURLToPath, pathToFileURL } = require('url');
+const IS_DARWIN = typeof process !== 'undefined' && process.platform === 'darwin';
+const REVEAL_NAME = IS_DARWIN ? '访达' : '资源管理器';
 const { createPreviewFileWatchManager } = require('./preview-file-watch.js');
 const { createPreviewFindController } = require('./preview-find.js');
 const {
@@ -1676,7 +1678,7 @@ function createPreviewPanelController({
         flashButton(button, '失败', 'error');
         showPreviewNotice(`定位失败：${result.error}`, 'error');
       }
-      else flashButton(button, '已在资源管理器定位');
+      else flashButton(button, `已在${REVEAL_NAME}定位`);
     } catch (error) {
       console.warn('[preview] show in folder failed:', error);
       flashButton(button, '失败', 'error');
@@ -2098,7 +2100,7 @@ function createPreviewPanelController({
       if (!state || state.tabs.length === 0) return;
       const currentIndex = state.tabs.findIndex(tab => tab.id === tabElement.dataset.tabId);
       let targetIndex = null;
-      if (event.ctrlKey && event.key === 'Enter') {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
         event.preventDefault();
         pinPreviewTab(tabElement.dataset.tabId);
         focusPreviewTab(tabElement.dataset.tabId);
@@ -2128,7 +2130,7 @@ function createPreviewPanelController({
   addClickListener('preview-open-external', () => { void runAsyncAction(openPreviewExternal, '外部打开失败'); });
   addClickListener('preview-copy-content', () => { void runAsyncAction(copyPreviewContent, '复制全文失败'); });
   addClickListener('preview-copy-path', () => { void runAsyncAction(copyPreviewPath, '复制路径失败'); });
-  addClickListener('preview-show-in-folder', () => { void runAsyncAction(showPreviewInFolder, '资源管理器定位失败'); });
+  addClickListener('preview-show-in-folder', () => { void runAsyncAction(showPreviewInFolder, `${REVEAL_NAME}定位失败`); });
   addClickListener('preview-reload', () => { void runAsyncAction(reloadActivePreview, '重新加载失败'); });
   addClickListener('preview-open-path', () => openQuickOpen({ pinned: false }));
   addClickListener('preview-find-toggle', () => {

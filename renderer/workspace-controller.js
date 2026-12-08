@@ -31,7 +31,7 @@
     'deepseek-claude': 'DeepSeek · Claude Code',
     kimi: 'Kimi Code · K3',
     codeagent: 'CodeAgent',
-    powershell: 'PowerShell',
+    powershell: (typeof process === 'undefined' || process.platform === 'win32') ? 'PowerShell' : '终端',
   };
 
   const WORKSPACE_TIER_LABELS = {

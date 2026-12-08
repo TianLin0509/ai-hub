@@ -1,5 +1,16 @@
 # 安装、登录与排障
 
+## 路线 M：macOS 移植（Apple Silicon）
+
+macOS 12+ / Apple Silicon（arm64）。完整说明见 [MACOS.md](docs/MACOS.md)。
+
+1. 安装 Node.js 22+ LTS，装好后重开终端。
+2. clone 或解压到独立目录，不覆盖其他 Hub 安装。
+3. 执行 `./install.sh --launch`：`npm ci` 装依赖、补齐 Electron、修补 node-pty、跑 `doctor.js` 诊断，并生成 `~/Applications/AI Hub.app`。
+4. 之后用 `./start.command` 或「应用程序」里的 **AI Hub** 启动。
+5. 打包：`npm run dist:mac`，输出 `dist/mac-arm64/AIHub-1.3.2-mac-arm64.dmg` 与 `.zip`（adhoc 签名、未公证）。
+6. 缺少 AI CLI 时用 `scripts/install-provider.sh codex|claude|gemini` 补装，再到账号中心打开官方登录入口由你本人授权。
+
 ## 最快路线：便携发布版（免 Node / Git）
 
 普通用户和代装 Agent 优先使用 [AGENT-QUICKSTART.md](docs/AGENT-QUICKSTART.md) 的固定版本命令。`scripts/install-release.ps1` 自动下载 Windows x64 ZIP、SHA256 校验、按版本安装并启动，支持重复执行、JSON 回执及离线包。不要为了运行发布版先装整套开发环境。

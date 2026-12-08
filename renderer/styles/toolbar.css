@@ -97,6 +97,16 @@
 .app-container.native-titlebar .app-toolbar { -webkit-app-region: no-drag; }
 .app-container.native-titlebar .toolbar-window-controls { display: none; }
 
+/* macOS：窗口用 titleBarStyle:'hidden'，红绿灯由系统画在左上角，会压在 44px
+   工具栏上。左边留出 78px 给三颗灯（灯本身约 54px + 两边呼吸空间），右侧不需要
+   Windows 那 138px 的窗口按钮留位。显式开原生标题栏时红绿灯在真标题栏里，留白撤销。
+   Windows 没有 .platform-darwin，完全不受影响。 */
+html.platform-darwin .app-container:not(.native-titlebar) .app-toolbar { padding-left: 78px; }
+html.platform-darwin .toolbar-window-controls { display: none; }
+html.platform-darwin .app-container.native-titlebar .app-toolbar { padding-left: 10px; }
+/* macOS 中文字形在苹方下更细腻；只影响渲染，不改字号与布局。 */
+html.platform-darwin body { -webkit-font-smoothing: antialiased; }
+
 /* Windows 把一个隐藏标题栏的窗口最大化时，窗口会比工作区大出一圈不可见边框，
    顶部那几像素被切在屏幕外。补偿量在这里，默认 0：**先量再补**，量不出空隙
    就一分不补。凭「Windows 大概会多 8px」直接写死，是在赌一个跟 DPI、

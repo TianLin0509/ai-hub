@@ -15,10 +15,13 @@ function environment(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'community onboarding '));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const system = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
-  return { root, env: { PATH: [system, path.join(system, 'WindowsPowerShell', 'v1.0')].join(';'), USERPROFILE: root, APPDATA: path.join(root, 'roaming'), LOCALAPPDATA: path.join(root, 'local') } };
+  return { root, env: { PATH: [system, path.join(system, 'WindowsPowerShell', 'v1.0')].join(';'), HOME: root, USERPROFILE: root, APPDATA: path.join(root, 'roaming'), LOCALAPPDATA: path.join(root, 'local') } };
 }
 
-test('the packaged app is ready with only Windows PowerShell available', t => {
+// Windows install layouts and the real System32; the macOS equivalents live in unit-macos.test.js.
+const windowsOnly = { skip: process.platform !== 'win32' && 'Windows install layout' };
+
+test('the packaged app is ready with only Windows PowerShell available', windowsOnly, t => {
   const { root, env } = environment(t);
   const result = inspectSetup({ packaged: true, root, env, platform: 'win32', version: '18.0.0' });
   assert.equal(result.runtime, 'bundled');
@@ -29,7 +32,7 @@ test('the packaged app is ready with only Windows PowerShell available', t => {
   assert.ok(result.providers.every(p => !p.installed));
 });
 
-test('CLIs installed by the official installers are found before PATH is refreshed', t => {
+test('CLIs installed by the official installers are found before PATH is refreshed', windowsOnly, t => {
   const { root, env } = environment(t);
   const codex = path.join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
   const claude = path.join(root, '.local', 'bin', 'claude.exe');
@@ -65,7 +68,7 @@ test('public audit runs from a source ZIP without Git and rejects account files'
   assert.ok(failures.some(f => f.file === 'notes.md' && f.rule === 'machine user path'));
 });
 
-test('native-only installs: detection, account check and login all start the same executables', async t => {
+test('native-only installs: detection, account check and login all start the same executables', windowsOnly, async t => {
   const { root, env } = environment(t);
   // Official native installers: Codex in its default folder, Claude in ~/.local/bin. No npm shims.
   const codex = path.join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');

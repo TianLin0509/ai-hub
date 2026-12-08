@@ -4,7 +4,13 @@ const os = require('node:os');
 const { Worker } = require('node:worker_threads');
 const fs = require('node:fs');
 const {randomUUID,createHash} = require('node:crypto');
-const {planSharing,applySharing} = require('../scripts/share-agent-skills');
+const {planSharing,applySharing} = (() => {
+  try { return require('../scripts/share-agent-skills'); }
+  catch (err) {
+    if (process.resourcesPath) return require(path.join(process.resourcesPath, 'scripts', 'share-agent-skills'));
+    throw err;
+  }
+})();
 const {validateNote,saveNote}=require('./capability-notes');
 class CapabilityService {
   constructor({sessionManager, dataDir, homeDir = process.env.CLAUDE_HUB_HOME_DIR || os.homedir()}) {

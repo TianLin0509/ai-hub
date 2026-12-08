@@ -72,7 +72,7 @@ function codexHookTrustHash(eventLabel, matcher, handler) {
 }
 
 function hookArg(command) {
-  const match = /session-hub-hook(?:\.(?:py|ps1))?"?\s+([a-z-]+)\s*$/i.exec(String(command || ''));
+  const match = /session-hub-hook(?:\.(?:py|ps1|sh))?"?\s+([a-z-]+)\s*$/i.exec(String(command || ''));
   return match ? match[1] : null;
 }
 

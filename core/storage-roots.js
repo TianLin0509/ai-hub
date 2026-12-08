@@ -41,7 +41,13 @@ function dedupe(list) {
 function workspaceRoot({ env = process.env, fallback = null } = {}) {
   const override = clean(env && env.AI_HUB_WORKSPACE_ROOT);
   if (override) return path.resolve(override);
-  return fallback ? path.resolve(fallback) : null;
+  if (!fallback) return null;
+  // macOS：调用方的 'C:/Work' / 'D:/AIWork' 在这里是相对路径，会落到启动目录下；
+  // 换成主目录下的同名文件夹（~/Work / ~/AIWork）。
+  if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(String(fallback))) {
+    return path.join(os.homedir(), path.win32.basename(String(fallback)));
+  }
+  return path.resolve(fallback);
 }
 
 function legacyWorkspaceRoots({ env = process.env, current } = {}) {

@@ -8,7 +8,8 @@ const PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'htt
 const LOOPBACK = 'localhost,127.0.0.1';
 
 function applySystemProxyFallback({ env = process.env, configuredProxy = '', readSystemProxy, platform = process.platform } = {}) {
-  if (platform !== 'win32' || typeof readSystemProxy !== 'function') return '';
+  // Windows 读注册表、macOS 读 scutil --proxy；其余平台没有系统代理可沿用。
+  if (!['win32', 'darwin'].includes(platform) || typeof readSystemProxy !== 'function') return '';
   if (String(configuredProxy || '').trim()) return '';
   if (PROXY_KEYS.some(key => String(env[key] || '').trim())) return '';
   let value = '';

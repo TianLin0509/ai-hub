@@ -25,6 +25,11 @@ const accountIdentity = config => ({ oauthAccount: config.oauthAccount,
   ...Object.fromEntries(DEVICE_KEYS.map(key => [key, config[key] || undefined])) });
 const enabledValue = value => value !== undefined && value !== null && !['', '0', 'false', 'no'].includes(String(value).toLowerCase());
 
+// macOS：Claude Code 把订阅登录存在钥匙串里，账号目录没有 .credentials.json；热换号要把令牌投影成文件，
+// 等于把钥匙串里的令牌搬成明文（读取时还会弹钥匙串授权）。Mac 分支不启用自动换号运行目录，
+// 新建会话照常走 CLI 自己的钥匙串登录。
+function accountRuntimeSupported(platform = process.platform) { return platform === 'win32'; }
+
 function runtimeHome(root, sessionId) {
   if (!/^[a-zA-Z0-9_-]{1,100}$/.test(sessionId || '')) throw fail('CLAUDE_RUNTIME_ID', 'Claude 会话标识无效');
   return path.join(path.resolve(root), 'claude-account-runtimes', sessionId);
@@ -247,4 +252,4 @@ async function ensureRuntimeIdentity({ home, profile, lockTimeoutMs = 9000 }) {
 }
 
 module.exports = { MARKER, runtimeHome, prepareRuntime, applyRuntimeEnv, installAccount, mirrorAccess, validateSettings,
-  identityDrift, ensureRuntimeIdentity, ensureRuntimeIdentitySync };
+  identityDrift, ensureRuntimeIdentity, ensureRuntimeIdentitySync, accountRuntimeSupported };

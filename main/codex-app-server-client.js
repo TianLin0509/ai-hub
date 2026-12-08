@@ -22,8 +22,7 @@ function resolveNativeCommand(env = process.env) {
     return { command:process.execPath, args:[env.CLAUDE_HUB_CODEX_APP_SERVER_FIXTURE],
       env:{ ...env, ELECTRON_RUN_AS_NODE:'1' } };
   }
-  if (process.platform !== 'win32') return { command:'codex', args:[], env };
-  return require('./codex-windows-command').resolveWindowsCodex(env);
+  return require('./codex-windows-command').resolveCodexCommand(env);
 }
 function websocketVersionSupported(version) {
   const match=String(version).match(/\b(\d+)\.(\d+)\.(\d+)\b/);

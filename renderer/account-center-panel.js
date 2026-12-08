@@ -730,7 +730,9 @@ function createAccountCenterPanel({ document, ipcRenderer, escapeHtml: esc, conf
     if (page.hidden || view !== 'list' || e.isComposing || e.repeat) return;
     if (e.key === 'Escape' && !page.querySelector('dialog[open]')) { e.preventDefault(); const expanded = page.querySelector('details[open]'); if (expanded) expanded.open = false; else close(); return; }
     if (tab !== 'ai' || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || busy || e.target.closest('input,textarea,select,[contenteditable="true"]')) return;
-    const n = Number(e.key), card = state && companyCards(state)[n - 1];
+    // macOS 的 Option+数字会输入 ¡™£ 等符号，e.key 不再是 "1"；用物理键位 e.code 兜底。
+    const keyDigit = /^[1-9]$/.test(e.key) ? Number(e.key) : Number(String(e.code || '').replace(/^(?:Digit|Numpad)/, ''));
+    const n = Number.isFinite(keyDigit) ? keyDigit : 0, card = state && companyCards(state)[n - 1];
     if (card && n >= 1 && n <= 7) { e.preventDefault(); void action('open', { site: card.site }); }
   });
   document.addEventListener('hub-account-config-saved', () => { notice = '接入配置已保存。'; void refresh(); });

@@ -132,6 +132,13 @@ function killTree(child, spawn) {
   try { child.kill(); } catch {}
 }
 
+// macOS / POSIX：`codex` 是可执行文件名，用 platform-shell 在 PATH 与常见安装目录里找。
+// Windows 仍走 main/codex-windows-command 的 codex.exe / codex.cmd 定位，行为不变。
+function resolveCodexSideCommand(env) {
+  if (process.platform === 'win32') return require('../main/codex-windows-command').resolveWindowsCodex(env);
+  return { command: require('./platform-shell').findUnixCommand('codex', env) || 'codex', args: [], env };
+}
+
 function friendlyError(raw) {
   const text = String(raw || '');
   if (/usage limit|hit your usage/i.test(text)) return '当前 Codex 账号额度已用完，问一下没有发出；可切换账号后再问';
@@ -164,9 +171,7 @@ async function runFork({ session, q, homes, forkHome, baseEnv, spawn, now, timeo
   Object.assign(env, { CODEX_HOME: home, CODEX_SQLITE_HOME: sqliteHome, NO_COLOR: '1' });
   // 账号绑定了专属出口时，分叉必须走同一出口；检查失败就不发。
   if (applyNetwork) await applyNetwork(env, session, profiles);
-  const launch = (resolveCommand || (e => process.platform === 'win32'
-    ? require('../main/codex-windows-command').resolveWindowsCodex(e)
-    : { command: 'codex', args: [], env: e }))(env);
+  const launch = (resolveCommand || resolveCodexSideCommand)(env);
   const dir = fs.mkdtempSync(path.join(tmpRoot, 'hub-btw-codex-'));
   const outputFile = path.join(dir, 'answer.md');
   const mcpNames = configuredMcpNames([path.join(homes.home, 'config.toml'), ...(session.cwd ? [path.join(session.cwd, '.codex', 'config.toml')] : [])]);

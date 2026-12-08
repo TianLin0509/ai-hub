@@ -307,7 +307,7 @@ function innerCommands(tokens) {
     const i = tokens.findIndex(x => /^-(c|command)$/i.test(x));
     if (i >= 0) return [tokens.slice(i + 1).join(' ')];
   }
-  if (head === 'bash' || head === 'sh') {
+  if (head === 'bash' || head === 'sh' || head === 'zsh') {
     const i = tokens.findIndex(x => x === '-c' || x === '-lc');
     if (i >= 0) return [tokens.slice(i + 1).join(' ')];
   }
@@ -347,37 +347,57 @@ function allCommands(command, depth = 0, start = null, env = {}) {
 }
 
 // ---------- 路径 ----------
+const IS_WIN = process.platform === 'win32';
+function isWinPath(p) { return /^[a-zA-Z]:[\\/]/.test(p) || /^\\\\/.test(p); }
+function relParts(root, child) {
+  const r = norm(root), c = norm(child);
+  if (isWinPath(r) || r.includes('\\')) return path.win32.relative(r, c).split('\\');
+  return path.posix.relative(r, c).split('/');
+}
+function joinNorm(root, ...parts) {
+  const r = norm(root);
+  if (isWinPath(r) || r.includes('\\')) return norm(path.win32.join(r, ...parts));
+  return norm(path.posix.join(r, ...parts));
+}
 function norm(p) {
   if (!p) return '';
   let s = String(p).trim().replace(/^["']|["']$/g, '');
-  // Git Bash 写法 /c/Users/... → C:\Users\...
-  const m = /^\/([a-zA-Z])(\/|$)(.*)$/.exec(s);
-  if (m) s = m[1] + ':\\' + m[3];
-  s = s.replace(/\//g, '\\');
-  return path.win32.normalize(s).replace(/\\+$/, '').toLowerCase();
+  if (IS_WIN || isWinPath(s)) {
+    // Git Bash 写法 /c/Users/... → C:\Users\...
+    const m = /^\/([a-zA-Z])(\/|$)(.*)$/.exec(s);
+    if (m) s = m[1] + ':\\' + m[3];
+    s = s.replace(/\//g, '\\');
+    return path.win32.normalize(s).replace(/\\+$/, '').toLowerCase();
+  }
+  s = s.replace(/\\/g, '/');
+  const n = path.posix.normalize(s).replace(/\/+$/, '') || '/';
+  return process.platform === 'darwin' ? n.toLowerCase() : n;
 }
 function expandVars(p, env) {
   const home = env.USERPROFILE || env.HOME || '';
-  const temp = env.TEMP || env.TMP || '';
+  const temp = env.TEMP || env.TMP || env.TMPDIR || '';
   return String(p)
     .replace(/^~(?=[\\/]|$)/, home)
     .replace(/\$env:(USERPROFILE|HOME)\b/ig, home).replace(/\$(HOME|USERPROFILE)\b/g, home).replace(/%(USERPROFILE|HOME)%/ig, home)
-    .replace(/\$env:(TEMP|TMP)\b/ig, temp).replace(/\$(TEMP|TMP)\b/g, temp).replace(/%(TEMP|TMP)%/ig, temp);
+    .replace(/\$env:(TEMP|TMP|TMPDIR)\b/ig, temp).replace(/\$(TEMP|TMP|TMPDIR)\b/g, temp).replace(/%(TEMP|TMP)%/ig, temp);
 }
 function resolvePath(p, cwd, env = {}) {
   const raw = expandVars(String(p || '').replace(/^["']|["']$/g, ''), env);
   if (!raw) return null;
   if (/[$%`]/.test(raw)) return null; // 还剩变量：解析不了，放行
-  if (/^[a-zA-Z]:[\\/]/.test(raw) || /^\\\\/.test(raw)) return norm(raw);
-  if (/^\/[a-zA-Z](\/|$)/.test(raw)) return norm(raw);
-  if (/^\//.test(raw)) return null; // /tmp、/dev/null 之类 Git Bash 虚拟路径
+  if (isWinPath(raw)) return norm(raw);
+  if (IS_WIN && /^\/[a-zA-Z](\/|$)/.test(raw)) return norm(raw);
+  if (/^\//.test(raw)) return IS_WIN ? null : norm(raw); // Windows 下跳过 Git Bash 虚拟路径；POSIX 下正常解析
   if (!cwd) return null;
-  return norm(path.win32.join(String(cwd), raw));
+  return isWinPath(String(cwd)) || String(cwd).includes('\\')
+    ? norm(path.win32.join(String(cwd), raw))
+    : norm(path.posix.join(String(cwd), raw));
 }
 function within(child, root) {
   if (!child || !root) return false;
   const c = norm(child), r = norm(root);
-  return c === r || c.startsWith(r + '\\');
+  const sep = (isWinPath(r) || r.includes('\\')) ? '\\' : '/';
+  return c === r || c.startsWith(r === '/' ? '/' : r + sep);
 }
 // 词序列里的 shell 重定向（2026-11-30 W2：rm foo 2>&1 曾把「2>&1」当成待删文件）。
 // 纯操作符（>、>>、2>、<、<<、&> …）连同后面的目标一起跳过；连写形式（2>&1、>out.log、2>/dev/null、<<EOF）跳过自身；
@@ -612,19 +632,19 @@ async function allowedForDelete(resolved, ctx, glob = false) {
   const isFile = async p => { try { return typeof ctx.isFile === 'function' && !!(await ctx.isFile(p)); } catch { return false; } };
   for (const root of ctx.workRoots || []) {
     if (!within(resolved, root) || norm(resolved) === norm(root)) continue;
-    const parts = path.win32.relative(norm(root), resolved).split('\\');
+    const parts = relParts(root, resolved);
     // 项目子目录里的 __pycache__ 等缓存（目标本身是缓存目录，或在缓存目录里面）
     if (parts.length >= 2 && parts.slice(1).some(x => CACHE_DIRS.has(x))) return true;
     if (typeof ctx.dirBirth !== 'function' || !ctx.joinedAt) continue;
     const fresh = born => born != null && born >= ctx.joinedAt - FRESH_SLACK_MS;
     // 一级项目目录：不存在（没东西可删）或成员入队后新建的（自己的 worktree、产物目录）→ 放行；
-    const topBorn = await birth(norm(path.win32.join(root, parts[0])));
+    const topBorn = await birth(joinNorm(root, parts[0]));
     if ((topBorn == null && !glob) || fresh(topBorn)) return true;
     // 只往上找到第 2 层为止；那一层是成员入队后建的（负责人建好的项目里成员自己的 m3\srjobs）→ 放行。
     // 负责人早先建好的一级项目目录本身不在这里放行，防误删队友产物。
     // 只认新建的「目录」：单个文件不按自己的创建时间放行，看它所在的目录（共享项目根下队友后建的单文件不放）。
     for (let n = parts.length; n >= 2; n--) {
-      const p = norm(path.win32.join(root, ...parts.slice(0, n)));
+      const p = joinNorm(root, ...parts.slice(0, n));
       const born = await birth(p);
       if (born == null || await isFile(p)) continue;
       if (fresh(born)) return true;
@@ -639,7 +659,7 @@ function deleteScopeable(resolved, ctx) {
   if ([].concat(ctx.hubDataDir || [], ctx.hubProgramDir || []).some(d => within(resolved, d))) return false;
   for (const root of ctx.workRoots || []) {
     if (!within(resolved, root)) continue;
-    return path.win32.relative(norm(root), resolved).split('\\').filter(Boolean).length >= 2;
+    return relParts(root, resolved).filter(Boolean).length >= 2;
   }
   return (ctx.tempRoots || []).some(r => within(resolved, r) && norm(resolved) !== norm(r));
 }
@@ -650,7 +670,7 @@ function isProtectedData(resolved, ctx) {
   return [].concat(ctx.hubDataDir || []).some(dir => {
     const root = norm(dir);
     if (!root || !within(resolved, root) || resolved === root) return false;
-    const rel = path.win32.relative(root, resolved).split('\\');
+    const rel = relParts(root, resolved);
     if (rel.length === 1) return true; // 根目录下的文件：config.json、state、sqlite…
     return DATA_STATE_DIRS.includes(rel[0]);
   });
@@ -834,15 +854,17 @@ function memberDirsFromTask(taskText, memberId, workRoots = []) {
   const id = String(memberId || '');
   if (!/^m\d+$/i.test(id)) return [];
   const out = new Set();
-  const re = /[A-Za-z]:[\\/][^\s"'`<>|*?，。；：、）)】」]+|\/[a-zA-Z]\/[^\s"'`<>|*?，。；：、）)】」]+/g;
+  const re = IS_WIN
+    ? /[A-Za-z]:[\\/][^\s"'`<>|*?，。；：、）)】」]+|\/[a-zA-Z]\/[^\s"'`<>|*?，。；：、）)】」]+/g
+    : /[A-Za-z]:[\\/][^\s"'`<>|*?，。；：、）)】」]+|\/[A-Za-z0-9._-]+(?:\/[^\s"'`<>|*?，。；：、）)】」]+)+/g;
   const own = new RegExp('^' + id + '([-_.].*)?$', 'i');
   for (const raw of String(taskText || '').match(re) || []) {
     const p = norm(raw);
     for (const root of workRoots) {
       if (!within(p, root) || norm(p) === norm(root)) continue;
-      const parts = path.win32.relative(norm(root), p).split('\\');
+      const parts = relParts(root, p);
       const k = parts.findIndex((x, i) => i >= 1 && own.test(x));
-      if (k >= 1) out.add(norm(path.win32.join(root, ...parts.slice(0, k + 1))));
+      if (k >= 1) out.add(joinNorm(root, ...parts.slice(0, k + 1)));
     }
   }
   return [...out];

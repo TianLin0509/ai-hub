@@ -30,6 +30,7 @@ const localStamp = (date = new Date()) => { const p = n => String(n).padStart(2,
 const inside = (root, value) => { const rel = path.relative(root, value); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); };
 async function exists(file) { try { await fs.lstat(file); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } }
 async function windowsDesktopEntries() {
+  if (process.platform !== 'win32') throw new Error('桌面整理目前仅支持 Windows 桌面');
   const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $roots=@([Environment]::GetFolderPath('Desktop'),[Environment]::GetFolderPath('CommonDesktopDirectory') | Select-Object -Unique); $items=@($roots | ForEach-Object { $root=$_; Get-ChildItem -LiteralPath $root -Force | ForEach-Object { [pscustomobject]@{root=$root; name=$_.Name; hidden=[bool]($_.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)); link=[bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint)} } }); [pscustomobject]@{roots=$roots;items=$items} | ConvertTo-Json -Depth 4 -Compress`;
   const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
   return JSON.parse(stdout.trim() || '[]');

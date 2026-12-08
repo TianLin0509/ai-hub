@@ -4,6 +4,9 @@ const path = require('path');
 const { fileURLToPath } = require('url');
 
 const ABS_PATH_RE = /(?:[A-Za-z]:[\\/]|\\\\[^\\/:*?"<>|\r\n\s]+\\|~[\\/])(?:[^\\/:*?"<>|\r\n\s]+[\\/])*[^\\/:*?"<>|\r\n\s]+\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9])/g;
+// macOS / Linux 的 POSIX 绝对路径（/Users/me/a.md）。Windows 不启用，避免把
+// 网页根路径或命令参数当成文件；至少要求两级目录，并排除空白、引号、括号和中文标点。
+const POSIX_ABS_PATH_RE = /(?<![A-Za-z0-9._\-/])\/(?!\/)[^\s"'`<>|()[\]{},;:*?\r\n：，。！？；、）】》]+(?:\/[^\s"'`<>|()[\]{},;:*?\r\n：，。！？；、）】》]+)+(?:\/)?/g;
 // Codex 偶尔会把 Windows 路径写成 C:\\Users\\...、C:Users\...，或输出
 // 含空格的绝对路径。原 ABS_PATH_RE 对这些都会漏掉。这个补充表达式只负责
 // Windows drive 路径；匹配范围仍以“文件扩展名”收口，避免把整段普通句子吞掉。
@@ -127,7 +130,10 @@ function _repairLocalPathCandidate(raw) {
 function _isAbsLocalPath(filePath) {
   return /^[A-Za-z]:[\\/]/.test(filePath)
     || /^\\\\[^\\/:*?"<>|\r\n\s]+\\/.test(filePath)
-    || /^~[\\/]/.test(filePath);
+    || /^~[\\/]/.test(filePath)
+    // POSIX 绝对路径只在非 Windows 上算本地路径；"/" 开头在 Windows 上通常是
+    // 命令参数或网页根路径，不能当文件打开。
+    || (process.platform !== 'win32' && /^\/(?!\/)/.test(filePath));
 }
 
 // Network (UNC) paths are never stat'ed synchronously here: this module runs on
@@ -526,6 +532,21 @@ function _collectPathCandidatesNow(text, cwd = null, opts = {}) {
     _addCandidate(candidates, m.index, m.index + m[0].length - 1, _repairLocalPathCandidate(m[0]));
   }
 
+  // macOS / Linux：把 AI 输出里的 POSIX 绝对路径也变成可点路径。只收磁盘上确实
+  // 存在的文件（或允许目录时存在的目录），避免把命令参数 / 网页根路径误判成文件。
+  if (process.platform !== 'win32') {
+    POSIX_ABS_PATH_RE.lastIndex = 0;
+    while ((m = POSIX_ABS_PATH_RE.exec(text))) {
+      const raw = _cleanPathCandidate(m[0]);
+      if (!raw || raw.includes('://')) continue;
+      const openPath = _expandHomePath(raw);
+      const st = _statPathQuiet(openPath, opts);
+      if (!st) continue;
+      if (st.isDirectory() ? opts.includeDirectories === false : !PREVIEW_PATH_RE.test(openPath)) continue;
+      _addCandidate(candidates, m.index, m.index + m[0].length - 1, openPath);
+    }
+  }
+
   if (opts.includeDirectories !== false) {
     WINDOWS_PATH_TOKEN_RE.lastIndex = 0;
     while ((m = WINDOWS_PATH_TOKEN_RE.exec(text))) {
@@ -595,6 +616,7 @@ function _collectPathCandidatesNow(text, cwd = null, opts = {}) {
 
 module.exports = {
   ABS_PATH_RE,
+  POSIX_ABS_PATH_RE,
   WINDOWS_FILE_PATH_RE,
   WINDOWS_PATH_TOKEN_RE,
   REL_PATH_RE,

@@ -236,10 +236,12 @@ function _memberLabel(member) {
 // 旧写法 `C:\Users\you\artifacts\` 是 workspace 重构之前的遗留，结果是
 // 三家 AI 都老老实实把报告写回用户最想摆脱的 home 目录 —— 规则层没跟上目录层
 // 的重构，AI 就会照旧规则执行（2026-07-28）。
-function artifactsInstruction(workspace) {
+// macOS / Linux 用 /：反斜杠在那里是文件名的一部分，AI 会写出一个叫 `inbox\artifacts\x.html` 的文件。
+function artifactsInstruction(workspace, platform = process.platform) {
+  const sep = platform === 'win32' ? '\\' : '/';
   const dir = workspace && String(workspace).trim()
-    ? `${String(workspace).replace(/[\\/]+$/, '')}\\artifacts\\`
-    : '当前工作目录下的 artifacts\\';
+    ? `${String(workspace).replace(/[\\/]+$/, '')}${sep}artifacts${sep}`
+    : `当前工作目录下的 artifacts${sep}`;
   return `HTML 产物写入 ${dir}{msgId}-{name}.html，贴绝对路径并简述结果。`;
 }
 

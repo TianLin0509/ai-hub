@@ -16,6 +16,7 @@ function nodeOnPath(env = process.env) {
 const MANAGED_SCRIPT_FILES = [
   'session-hub-hook.py',
   'session-hub-hook.ps1',
+  'session-hub-hook.sh',
   'claude-hub-statusline.js',
   'deepseek_repl.py',
 ];
@@ -153,10 +154,11 @@ function ensureManagedSettings(claudeDir, { fsModule = fs, logger = console, eve
   const gateMatcher = typeof choiceGateMatcher === 'string' && /^[A-Za-z0-9_.:|-]{1,300}$/.test(choiceGateMatcher) ? choiceGateMatcher : null;
   if (gateMatcher) managed.push(['PreToolUse', hook('ask-gate'), gateMatcher, false, 20]);
   // 成员工具权限轻量版（main/team/member-guard.js，2026-11-23）：同步 PreToolUse，只匹配写类与命令类工具；
-  // 非组队成员 Hub 直接放行。只走 Python 版：PowerShell 版的 hook 脚本没有这条判定，登记了反而走错路径。
-  // 命令前的 shell 判断让非成员会话不起 Python（实测每次约 0.2 秒）；Claude 在 Git Bash 里跑 hook。
+  // 非组队成员 Hub 直接放行。python 与 sh 两个 runner 都有 member-guard 判定（见 scripts/session-hub-hook.py / .sh），
+  // PowerShell 版没有这条判定，登记了反而走错路径，故只放开 python 和 sh。
+  // 命令前的 shell 判断让非成员会话不起 hook（实测每次约 0.2 秒）；Claude 在 Git Bash / sh 里跑 hook。
   // 成员标记两条来源：新建时的环境变量，或 Hub 按名册维护的标记文件（运行中才入队的 hub 子会话、手动挂的成员也立即生效）。
-  if (runner.name === 'python') managed.push(['PreToolUse', memberGuardCommand(hook('member-guard')), MEMBER_GUARD_MATCHER, false, 20]);
+  if (runner.name === 'python' || runner.name === 'sh') managed.push(['PreToolUse', memberGuardCommand(hook('member-guard')), MEMBER_GUARD_MATCHER, false, 20]);
   // 清掉过时的 ask-gate（开关关掉、或提问工具名改了之后留下的）：只摘 Hub 自己的 ask-gate 条目，
   // 同一组里别人的条目原样保留，组空了才删组。
   if (Array.isArray(settings.hooks.PreToolUse)) {

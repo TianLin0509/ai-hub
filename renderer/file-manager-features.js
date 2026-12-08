@@ -300,10 +300,11 @@ function createFileManagerFeatures(o) {
       const answer = await dialog(name === 'rename' ? '重命名' : '新建文件夹', [{ key: 'name', label: '名称', value: name === 'rename' ? path.basename(paths[0]) : '' }]);
       if (!answer) return; extra = answer;
     } else if (name === 'copy' || name === 'move') {
-      const answer = await dialog(name === 'copy' ? '复制到' : '移动到', [{ key: 'destination', label: '目标目录（绝对路径）' }], '同名文件不覆盖。跨磁盘移动请使用复制到，再移至回收站。');
+      const answer = await dialog(name === 'copy' ? '复制到' : '移动到', [{ key: 'destination', label: '目标目录（绝对路径）' }], `同名文件不覆盖。跨磁盘移动请使用复制到，再移至${process.platform === 'darwin' ? '废纸篓' : '回收站'}。`);
       if (!answer) return; extra = answer;
     } else if (name === 'trash') {
-      if (!await dialog('移至回收站', [], paths.join('\n'), '移至回收站')) return;
+      const trashLabel = process.platform === 'darwin' ? '移至废纸篓' : '移至回收站';
+      if (!await dialog(trashLabel, [], paths.join('\n'), trashLabel)) return;
     }
     const r = await ipc.invoke('file-manager:operation', { ...p, action: name, ...extra });
     await refresh();
@@ -319,9 +320,13 @@ function createFileManagerFeatures(o) {
     };
     const group = label => menu.append(element('div', 'fm-menu-group', label));
     group(single ? path.basename(paths[0]) : `已选 ${paths.length} 项`);
-    add('preview', '在 Hub 中打开', single); add('external', '默认应用打开', single); add('reveal', '在资源管理器中定位', single);
+    add('preview', '在 Hub 中打开', single); add('external', '默认应用打开', single);
+    add('reveal', process.platform === 'darwin' ? '在访达中定位' : '在资源管理器中定位', single);
     group('复制');
-    add('copy-path', '复制绝对路径'); add('copy-relative', '复制相对路径'); add('copy-name', '复制文件名'); add('copy-files', '复制文件（可粘贴）');
+    add('copy-path', '复制绝对路径'); add('copy-relative', '复制相对路径'); add('copy-name', '复制文件名');
+    // 把文件对象写进系统剪贴板：Windows 用 PowerShell Set-Clipboard，macOS 用 osascript 的
+    // Finder 拷贝语义（main/ipc/file-manager-handlers.js）；别的平台没有实现，不显示。
+    if (process.platform === 'win32' || process.platform === 'darwin') add('copy-files', '复制文件（可粘贴）');
     if (single && entry?.type === 'file') add('copy-content', '复制文本内容');
     if (single && TYPE_GROUPS.image.test(paths[0])) add('copy-image', '复制图片');
     group('对话与交付');
@@ -329,7 +334,8 @@ function createFileManagerFeatures(o) {
     group('整理');
     add('favorite', '收藏 / 取消收藏'); add('rename', '重命名…', single);
     add('mkdir', '新建文件夹…', single && entry?.type === 'directory');
-    add('copy', '复制到…'); add('move', '移动到…'); add('properties', '属性 / 计算大小'); add('trash', '移至回收站…');
+    add('copy', '复制到…'); add('move', '移动到…'); add('properties', '属性 / 计算大小');
+    add('trash', process.platform === 'darwin' ? '移至废纸篓…' : '移至回收站…');
     d.body.append(menu); menu.style.left = `${Math.max(4, Math.min(x, w.innerWidth - menu.offsetWidth - 8))}px`;
     menu.style.top = `${Math.max(4, Math.min(y, w.innerHeight - menu.offsetHeight - 8))}px`;
     menu.querySelector('button:not(:disabled)')?.focus();

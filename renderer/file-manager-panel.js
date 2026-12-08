@@ -714,7 +714,7 @@ function createFileManagerPanel(options = {}) {
     let error = '';
     try { error = await ipcRenderer.invoke('open-path', state.root); }
     catch (caught) { error = String(caught && caught.message || caught); }
-    setStatus(error ? `打开失败：${error}` : '已在资源管理器中打开', error ? 'error' : 'success');
+    setStatus(error ? `打开失败：${error}` : (process.platform === 'darwin' ? '已在访达中打开' : '已在资源管理器中打开'), error ? 'error' : 'success');
   }
 
   async function copyRootPath() {

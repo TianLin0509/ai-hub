@@ -2,6 +2,7 @@
 // 已经是 undefined）。粘贴剪贴板文件要靠它拿绝对路径。
 try { require('../core/require-fast-path').installRequireFastPath(); } catch (error) { console.warn('[require-fast-path]', error && error.message); }
 const { ipcRenderer, clipboard, nativeImage, shell, webFrame, webUtils } = require('electron');
+const IS_DARWIN = process.platform === 'darwin';
 const accountRisk = require('./account-risk-state');
 accountRisk.subscribe(() => {
   for (const bar of document.querySelectorAll('.floating-input-bar')) {
@@ -1754,7 +1755,9 @@ function getOrCreateTerminal(sessionId) {
     ...resolveXtermOptions(document.documentElement.getAttribute('data-theme'), sessions.get(sessionId)?.kind),
     fontSize: currentTerminalFontSize,
     lineHeight: isNativeAgent(sessions.get(sessionId)) ? 1.16 : 1.04,
-    fontFamily: "'Cascadia Code', 'Consolas', 'Courier New', monospace",
+    fontFamily: IS_DARWIN
+      ? "'SF Mono', 'Menlo', 'Monaco', 'Courier New', monospace"
+      : "'Cascadia Code', 'Consolas', 'Courier New', monospace",
     fontWeight: isCodexKind(sessions.get(sessionId)?.kind) ? '500' : 'normal',
     cursorBlink: true,
     scrollback: 10000,
@@ -1926,9 +1929,15 @@ function getOrCreateTerminal(sessionId) {
       return true;
     }
     // Ctrl+C — copy if there's a selection, else interrupt the current turn.
+    // macOS 的 ⌘C 只在有选中时复制；没选中时什么都不做，不能像 Ctrl+C 那样中断
+    // 正在跑的会话。Ctrl+C 保留终端惯例（SIGINT / 停止）。
     if (!e.shiftKey && (e.key === 'c' || e.key === 'C')) {
       if (terminal.hasSelection()) {
         void clipboardController.copyText(terminal.getSelection(), { source: 'terminal' });
+        e.preventDefault();
+        return false;
+      }
+      if (IS_DARWIN && e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         return false;
       }
@@ -1982,8 +1991,13 @@ function getOrCreateTerminal(sessionId) {
     e.preventDefault();
     const files = Array.from(e.dataTransfer.files || []);
     if (files.length === 0) return;
-    const quoted = files.map(f => {
-      const p = f.path;
+    // Electron 32+ 已经没有 File.path，统一走 droppedFilePath（webUtils）。
+    const paths = files.map(droppedFilePath).filter(Boolean);
+    if (!paths.length) return;
+    // Windows 用双引号交给 cmd/PowerShell；macOS/Linux 用单引号，避免 $、空格、
+    // 反引号被 shell 展开。文件是 Finder / 资源管理器直接拖进来的绝对路径。
+    const quoted = paths.map(p => {
+      if (IS_DARWIN) return /^[\w@%+=:,./-]+$/.test(p) ? p : `'${p.replace(/'/g, `'\\''`)}'`;
       return /\s/.test(p) ? `"${p}"` : p;
     }).join(' ');
     terminal.paste(quoted);

@@ -61,7 +61,7 @@ async function prepareMemberWorktree({ cwd, memberId, leadSid, access, enabled, 
     for (const dep of DEP_LINKS) {
       const source = path.join(repo, dep), target = path.join(dir, dep);
       if (!fs.existsSync(source) || fs.existsSync(target)) continue;
-      fs.symlinkSync(source, target, 'junction');
+      fs.symlinkSync(source, target, process.platform === 'win32' ? 'junction' : 'dir');
       links.push(dep);
     }
     return { path: dir, branch, base, repo, links };
@@ -75,7 +75,7 @@ function kickoffLines(worktree) {
   if (worktree.error) return [`工作目录：Hub 没能替你建独立 worktree（${worktree.error}）。改代码前先按项目规则自己从主干建 worktree，不要在仓库主目录 ${worktree.repo} 直接改。`, ''];
   return [
     `工作目录：Hub 已替你建好独立 worktree ${worktree.path}（分支 ${worktree.branch}，基线 ${worktree.base}），你就在这里改和提交，不要再另建，也不要回仓库主目录 ${worktree.repo} 改文件。`,
-    ...(worktree.links.length ? [`- ${worktree.links.join('、')} 是指向主目录的目录链接（junction）：不要在这里安装、裁剪依赖，也不要递归删除它。`] : []),
+    ...(worktree.links.length ? [`- ${worktree.links.join('、')} 是指向主目录的目录链接（${process.platform === 'win32' ? 'junction' : '符号链接'}）：不要在这里安装、裁剪依赖，也不要递归删除它。`] : []),
     '',
   ];
 }

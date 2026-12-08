@@ -76,7 +76,7 @@ function createRootMenu(o) {
       const actions = menuSection(d, box, '操作');
       menuButton(d, actions, '新建文件夹…', run(() => o.newFolder()), { disabled: !root, data: { fmRootAction: 'mkdir' } });
       menuButton(d, actions, o.jobsOpen() ? '收起交付记录' : '交付记录', run(() => o.toggleJobs()), { data: { fmRootAction: 'jobs' } });
-      menuButton(d, actions, '在资源管理器中打开', run(() => o.openExternal()), { disabled: !root });
+      menuButton(d, actions, process.platform === 'darwin' ? '在访达中打开' : '在资源管理器中打开', run(() => o.openExternal()), { disabled: !root });
     },
   });
   anchor.addEventListener('click', () => { if (!anchor.disabled) popover.toggle(); });

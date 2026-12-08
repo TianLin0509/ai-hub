@@ -138,6 +138,13 @@ function resolveCodexAppServerCommand(opts = {}) {
       args: ['/d', '/c', codexCommand, 'app-server', '--listen', 'stdio://'],
     };
   }
+  if (!opts.codexCommand) {
+    // macOS：与会话共用同一套解析（npm 包装脚本 → 平台原生二进制）。
+    try {
+      const launch = require('../codex-windows-command').resolveCodexCommand(opts.env || process.env, { platform });
+      return { ...launch, args: [...launch.args, 'app-server', '--listen', 'stdio://'] };
+    } catch {}
+  }
   return {
     command: opts.codexCommand || 'codex',
     args: ['app-server', '--listen', 'stdio://'],

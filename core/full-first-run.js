@@ -4,12 +4,16 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const INSTALL_COMMAND = 'irm https://claude.ai/install.ps1 | iex';
+const INSTALL_COMMAND = process.platform === 'win32'
+  ? 'irm https://claude.ai/install.ps1 | iex'
+  : 'curl -fsSL https://claude.ai/install.sh | bash';
 const AUTH_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'];
 
 function userHome(env) { return env.CLAUDE_HUB_HOME_DIR || env.USERPROFILE || env.HOME || os.homedir(); }
 
 function claudeInstalled(env = process.env) {
+  // macOS / Linux：CLI 名是 `claude`（无扩展名），按 Unix 规则找（core/platform-shell.js）。
+  if (process.platform !== 'win32') return !!require('./platform-shell').findUnixCommand('claude', env);
   const key = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH';
   const dirs = String(env[key] || '').split(path.delimiter).filter(Boolean).map(d => d.replace(/^"|"$/g, ''));
   dirs.push(path.join(userHome(env), '.local', 'bin'));

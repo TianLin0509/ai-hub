@@ -33,7 +33,12 @@ const DEFAULT_IDENTITIES = [
   { id: 'main', label: '主', sites: ALL_SITES },
   { id: 'alt', label: '副', sites: ALL_SITES },
 ];
-const OFFSCREEN = { left: -32000, top: -32000, width: 1280, height: 900 };
+// macOS keeps at least ~40px of every window on screen (measured 2026-10-10: -32000,-32000
+// became a 40px strip down the left edge). The bottom-left corner leaves the smallest piece
+// visible, and the page there still renders at full speed.
+const OFFSCREEN = process.platform === 'darwin'
+  ? { left: -32000, top: 32000, width: 1280, height: 900 }
+  : { left: -32000, top: -32000, width: 1280, height: 900 };
 const ONSCREEN = { left: 60, top: 40, width: 1280, height: 860 };
 
 function defaultRoot(env = process.env) {
@@ -45,7 +50,13 @@ function defaultRoot(env = process.env) {
   return path.join(require('./data-dir').getHubDataDir(), 'hub-chrome');
 }
 function chromeExecutable(env = process.env) {
-  const candidates = [
+  const home = env.HOME || os.homedir();
+  const candidates = process.platform === 'darwin' ? [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    path.join(home, 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ] : [
     path.join(env.PROGRAMFILES || 'C:\\Program Files', 'Google/Chrome/Application/chrome.exe'),
     path.join(env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Google/Chrome/Application/chrome.exe'),
     path.join(env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
@@ -118,7 +129,9 @@ class HubChrome {
 
   // ---- offline: answer "is this identity logged in to that site" from disk alone ----
   cookieRows(identity) {
-    const db = path.join(this.root, identity.id, 'Network', 'Cookies');
+    // 平台不同，Cookie 数据库位置不同（core/chrome-profile-files.js）：Windows 在 <profile>/Network/Cookies，
+    // macOS / Linux 在 <profile>/Cookies。
+    const db = require('./chrome-profile-files').cookieDb(path.join(this.root, identity.id));
     if (!fs.existsSync(db)) return null;
     // Chrome may hold the file open; read a private copy so a running browser is never touched.
     const copy = path.join(os.tmpdir(), `hub-chrome-cookies-${process.pid}-${crypto.randomUUID()}.db`);
@@ -296,7 +309,7 @@ class HubChrome {
       // Measured on Windows Chrome: --window-position overrides --start-maximized,
       // for both the first launch and a new window in an already running browser.
       ...(visible ? ['--start-maximized']
-        : ['--window-position=-32000,-32000', '--window-size=1280,900']),
+        : [`--window-position=${OFFSCREEN.left},${OFFSCREEN.top}`, '--window-size=1280,900']),
       ...(newWindow ? ['--new-window'] : []), ...(urls && urls.length ? urls : [url || this.markerUrl(identityId)]),
     ];
   }
@@ -316,14 +329,9 @@ class HubChrome {
   // answers "is a Chrome on this profile" without scanning processes (a scan also fails
   // whenever any unrelated chrome.exe hides its command line). Whether that Chrome is ours in
   // debugging mode or an ordinary login window is told by the debugging endpoint.
+  // macOS / Linux 没有独占 lockfile：改用 SingletonLock 软链（core/chrome-profile-files.js）。
   profileHeld() {
-    // Chrome lets others read the file but not write it; only a write open reveals the hold.
-    try { fs.closeSync(fs.openSync(path.join(this.root, 'lockfile'), 'r+')); return false; }
-    catch (e) {
-      if (e.code === 'ENOENT') return false;
-      if (e.code === 'EBUSY' || e.code === 'EPERM' || e.code === 'EACCES') return true;
-      throw e;
-    }
+    return require('./chrome-profile-files').profileHeld(this.root);
   }
   async owners() {
     if (!this.profileHeld()) return [];

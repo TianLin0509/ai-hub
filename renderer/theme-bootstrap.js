@@ -13,6 +13,11 @@
 
 (function bootstrapTheme() {
   try {
+    // macOS：给 CSS 一个平台钩子（红绿灯留白、字体平滑等）。必须在首帧前打上，
+    // 否则窗口顶部会先闪一下没有留白的工具栏。Windows 不加类，保持原样。
+    if (typeof process !== 'undefined' && process.platform === 'darwin') {
+      document.documentElement.classList.add('platform-darwin');
+    }
     const {
       THEME_ATTRIBUTE,
       readInitialTheme,

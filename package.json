@@ -5,8 +5,10 @@
   "main": "main-bootstrap.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test tests/unit-community.test.js tests/unit-community-onboarding.test.js tests/unit-community-hooks.test.js",
+    "postinstall": "node scripts/fix-node-pty.js",
+    "test": "node --test tests/unit-community.test.js tests/unit-community-onboarding.test.js tests/unit-community-hooks.test.js tests/unit-macos.test.js tests/unit-macos-port.test.js",
     "dist": "electron-builder --win --publish never",
+    "dist:mac": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir zip --arm64 --publish never -c.electronDist=node_modules/electron/dist && bash scripts/build-mac-dmg.sh",
     "doctor": "node scripts/doctor.js",
     "audit": "node scripts/audit-public.js"
   },
@@ -39,7 +41,7 @@
   "build": {
     "npmRebuild": false,
     "appId": "com.ai-hub.community",
-    "productName": "AI Hub Community",
+    "productName": "AI Hub",
     "win": {
       "target": [
         "nsis",
@@ -57,6 +59,47 @@
       "artifactName": "AIHub-Setup-${version}.${ext}",
       "shortcutName": "AI Hub",
       "uninstallDisplayName": "AI Hub ${version}"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon.icns",
+      "category": "public.app-category.developer-tools",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "artifactName": "AIHub-${version}-mac-${arch}.${ext}",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "AI Hub 的语音输入需要使用麦克风。",
+        "LSMinimumSystemVersion": "12.0"
+      },
+      "electronLanguages": [
+        "zh_CN",
+        "en"
+      ],
+      "files": [
+        {
+          "from": "scripts",
+          "to": "scripts",
+          "filter": [
+            "**/*",
+            "!firewall-whitelist-electron.ps1",
+            "!install-release.ps1",
+            "!audit-public.js"
+          ]
+        }
+      ]
     },
     "files": [
       "main-bootstrap.js",
@@ -113,7 +156,11 @@
     "electronLanguages": [
       "zh-CN",
       "en-US"
-    ]
+    ],
+    "dmg": {
+      "artifactName": "AIHub-${version}-mac-${arch}.${ext}",
+      "title": "AI Hub ${version}"
+    }
   },
   "license": "MIT",
   "repository": {

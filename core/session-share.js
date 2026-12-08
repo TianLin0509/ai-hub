@@ -36,6 +36,15 @@ const QUOTED_PATH_RES = [
 ];
 // 盘符前不能紧跟字母数字、盘符后的 / 不能是 //：避免把 https:// 里的 s:/ 当成路径。
 const DRIVE_START_RE = /(?<![A-Za-z0-9])[A-Za-z]:(?:\\|\/(?!\/))/g;
+// macOS / POSIX：/Users/<名字>/…、/home/<名字>/… 是带用户名的本机路径，也要隐去。只认用户主目录开头，
+// 其余绝对路径（/tmp、/usr、/opt）不含用户名，照常保留；锚定 /Users|home 也天然避开 https:// 里的斜杠。
+const POSIX_HOME_QUOTED_RES = [
+  /"(\/(?:Users|home)\/[^"\r\n<>|*?:，。；：、]+)"/g,
+  /'(\/(?:Users|home)\/[^'\r\n<>|*?:，。；：、]+)'/g,
+  /`(\/(?:Users|home)\/[^`\r\n<>|*?:，。；：、]+)`/g,
+];
+const POSIX_HOME_START_RE = /(?<![A-Za-z0-9])\/(?:Users|home)\//g;
+const POSIX_HOME_TOKEN_STOP_RE = /[\s"'`<>|*?:，。；：、（）()「」【】\]\[,;]/;
 const PATH_HARD_STOP_RE = /[\r\n"'`<>|*?:，。；：、（）「」【】\]\[,;]/;
 const PATH_TOKEN_STOP_RE = /[\s"'`<>|*?:，。；：、（）()「」【】\]\[,;\\/]/;
 const PATH_EXT_RE = /\.(?:md|txt|json|jsonl|js|cjs|mjs|ts|tsx|jsx|py|html|htm|css|scss|log|csv|tsv|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|svg|zip|7z|tar|gz|exe|dll|cmd|bat|ps1|sh|yml|yaml|xml|ini|cfg|conf|toml|sql|db|sqlite|c|cc|cpp|h|hpp|java|go|rs|rb|php)$/i;
@@ -163,6 +172,40 @@ function redactWindowsPaths(text) {
   return last ? out + s.slice(last) : s;
 }
 
+// 路径正好停在用户主目录（/Users/<名字>、/home/<名字>）时，「只留最后一段」留下的是用户名，要整段隐去。
+function isPosixUserProfileRoot(rawPath) {
+  const parts = String(rawPath || '').replace(/\/+$/, '').split('/').filter(Boolean);
+  return parts.length === 2 && /^(?:users|home)$/i.test(parts[0]);
+}
+function formatRedactedPosixPath(rawPath) {
+  const trimmed = String(rawPath || '').replace(/\/+$/, '');
+  if (!trimmed || isPosixUserProfileRoot(rawPath)) return '〈本机路径〉';
+  const base = trimmed.split('/').filter(Boolean).pop() || '';
+  return base ? `…/${base}` : '〈本机路径〉';
+}
+function redactPosixPaths(text) {
+  let s = text;
+  for (const re of POSIX_HOME_QUOTED_RES) {
+    s = s.replace(re, (m, inner) => m[0] + formatRedactedPosixPath(inner) + m[m.length - 1]);
+  }
+  let out = '';
+  let last = 0;
+  POSIX_HOME_START_RE.lastIndex = 0;
+  let m;
+  while ((m = POSIX_HOME_START_RE.exec(s)) !== null) {
+    const start = m.index;
+    if (start < last) continue;
+    let end = start + 1;
+    while (end < s.length && !POSIX_HOME_TOKEN_STOP_RE.test(s[end])) end += 1;
+    while (end > start && s[end - 1] === '.' && (end - start === 1 || s[end - 2] !== '.')) end -= 1;
+    const raw = s.slice(start, end);
+    out += s.slice(last, start) + formatRedactedPosixPath(raw);
+    last = end;
+    POSIX_HOME_START_RE.lastIndex = end;
+  }
+  return last ? out + s.slice(last) : s;
+}
+
 const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 const IPV6_BRACKET_RE = /\[([0-9A-Fa-f:.]+(?:%[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)?)\]/g;
 const IPV6_CANDIDATE_RE = /(?<![A-Za-z0-9_])((?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?:%[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)?)(?![A-Za-z0-9_:])/g;
@@ -241,6 +284,7 @@ function redact(text) {
   let s = String(text || '');
   for (const re of SECRET_RES) s = s.replace(re, '〈已隐去〉');
   s = redactWindowsPaths(s);
+  s = redactPosixPaths(s);
   s = s.replace(EMAIL_RE, '〈邮箱〉');
   s = redactIpv6(s);
   s = redactIpv4(s);

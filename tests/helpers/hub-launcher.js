@@ -28,7 +28,10 @@ const { promisify } = require('util');
 const execFileAsync = promisify(execFileCallback);
 
 const HUB_ROOT = path.resolve(__dirname, '..', '..');
-const ELECTRON_EXE = path.join(HUB_ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
+// macOS 上 Electron 在 .app 包里；Windows 照旧用 electron.exe。
+const ELECTRON_EXE = process.platform === 'darwin'
+  ? path.join(HUB_ROOT, 'node_modules', 'electron', 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
+  : path.join(HUB_ROOT, 'node_modules', 'electron', 'dist', 'electron.exe');
 const PARENT_CONTROL_ENV_KEYS = new Set([
   'CLAUDECODE',
   'CLAUDE_HUB_PORT',
@@ -209,7 +212,17 @@ async function _verifyCdpPortOwner(port, expectedPid, execFile = execFileAsync) 
   const numericPid = Number(expectedPid);
   if (!Number.isInteger(numericPort) || numericPort <= 0
       || !Number.isInteger(numericPid) || numericPid <= 0) return false;
-  if (process.platform !== 'win32') return false;
+  if (process.platform !== 'win32') {
+    // macOS：lsof 列出正在监听该端口的 PID。
+    try {
+      const result = await execFile('/usr/sbin/lsof', ['-nP', `-iTCP:${numericPort}`, '-sTCP:LISTEN', '-t'], {
+        timeout: 3000, maxBuffer: 64 * 1024,
+      });
+      return String(result && result.stdout || '').split(/\s+/).map(Number).includes(numericPid);
+    } catch {
+      return false;
+    }
+  }
   // netstat is substantially faster and less prone to transient CIM provider
   // stalls than Get-NetTCPConnection on a machine with many short-lived E2E
   // Electron processes. Parse only LISTENING rows for this exact local port.

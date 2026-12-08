@@ -9,6 +9,8 @@ function run(command,args,env,timeout=15000){return new Promise((resolve,reject)
 function jsonResult(result){const lines=String(result.stdout).trim().split('\n');for(let i=lines.length-1;i>=0;i--){try{const v=JSON.parse(lines[i]);if(result.code||v.ok===false)throw Error('工具返回失败');return v;}catch(e){if(e.message==='工具返回失败')throw e;}}try{const v=JSON.parse(result.stdout);if(result.code||v.ok===false)throw Error('工具返回失败');return v;}catch{throw Error('未收到有效工具状态');}}
 function quotePS(s){return "'"+String(s).replace(/'/g,"''")+"'";}
 function openTerminal(command,args,env){
+ // macOS：在“终端”App 中打开同一条固定 argv 的官方登录命令（core/platform-shell.js）。
+ if(process.platform!=='win32')return require('./platform-shell').openInMacTerminal(command,args,env,{message:'完成登录后返回 AI Hub，状态会自动确认。'});
  // Fixed argv, quoted as PowerShell literals; no credential values in the command.
  const text='& '+[command,...args].map(quotePS).join(' ')+'; Write-Host "完成登录后返回 AI Hub，状态会自动确认。"';
  return new Promise((resolve,reject)=>{const p=spawn('powershell.exe',['-NoLogo','-NoProfile','-NoExit','-EncodedCommand',Buffer.from(text,'utf16le').toString('base64')],{env,windowsHide:false,detached:true,stdio:'ignore'});p.once('error',reject);p.once('spawn',()=>{p.unref();resolve({});});});
@@ -16,13 +18,14 @@ function openTerminal(command,args,env){
 // The official Claude installer puts claude.exe in ~/.local/bin; a Hub started before the
 // install may not have that folder on PATH yet. PATH wins when it already has claude.exe.
 function resolveClaudeExe(env){
+ if(process.platform!=='win32')return require('./platform-shell').findUnixCommand('claude',env)||'claude';
  const key=Object.keys(env).find(k=>k.toLowerCase()==='path')||'PATH';
  for(const dir of String(env[key]||'').split(path.delimiter).filter(Boolean)){const f=path.join(dir.replace(/^"|"$/g,''),'claude.exe');if(fs.existsSync(f))return f;}
  const local=path.join(env.USERPROFILE||os.homedir(),'.local','bin','claude.exe');
  return fs.existsSync(local)?local:'claude.exe';
 }
 function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,runImpl=run,terminal=openTerminal,browser=new AccountBrowser({dataDir,env}),getConfig=()=>require('./hub-config').getConfig(),onLoginComplete=()=>{}}={}){
- const isolated=!!env.CLAUDE_HUB_HOME_DIR;const py=path.join(env.LOCALAPPDATA||'','Programs/Python/Python312/python.exe');
+ const isolated=!!env.CLAUDE_HUB_HOME_DIR;const py=process.platform==='win32'?path.join(env.LOCALAPPDATA||'','Programs/Python/Python312/python.exe'):'';
  if(isolated && env.CLAUDE_HUB_ACCOUNT_FIXTURE){
   const fixture=env.CLAUDE_HUB_ACCOUNT_FIXTURE;
   const invoke=async(action,row={})=>jsonResult(await runImpl(process.execPath,[fixture,action,JSON.stringify({id:row.id,provider:row.provider,type:row.type})],{...env,ELECTRON_RUN_AS_NODE:'1'},5000));
@@ -36,7 +39,7 @@ function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,run
  }
  const codexLogin=new(require('./codex-browser-login').CodexBrowserLogin)({onComplete:onLoginComplete});
  const deviceLogin=new(require('./codex-device-login').CodexDeviceLogin)({onComplete:onLoginComplete});
- const python=fs.existsSync(py)?py:'python';
+ const python=py&&fs.existsSync(py)?py:(process.platform==='win32'?'python':'python3');
  const toolsRoot=path.join(homeDir,'plugins/chatgpt-web-images/scripts');
  const bridgeRoot=null;
  const cleanEnv={...env,PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8'};
@@ -178,14 +181,20 @@ function createAccountAdapters({dataDir,homeDir=os.homedir(),env=process.env,run
    const cmd=require('../main/codex-windows-command').resolveWindowsCodex(e);
    return terminal(cmd.command,[...cmd.args,'login','--device-auth'],cmd.env,row);}
   else if(row.provider==='claude'){command=resolveClaudeExe(e);args=claudeArgs(row,['auth','login']);}
-  else if(row.provider==='kimi'){command='kimi.exe';args=['login'];}
+  else if(row.provider==='kimi'){command=process.platform==='win32'?'kimi.exe':'kimi';args=['login'];}
   else if(row.provider==='gemini'){command=require('./antigravity-config').resolveCommand(e);args=[];require('./antigravity-model-catalog').resetModelCatalogCache();}
   else if(row.provider==='token-plan'){command='bl';args=['auth','login','--console'];}
   else if(row.provider==='feishu'){external();command=getConfig().notifications?.feishuCliPath||require('./completion-notifier').resolveDefaultFeishuCliPath(e);args=['auth','login'];}
   else throw Error('此连接没有登录入口');
   if(!path.isAbsolute(command)){
-   const found=await runImpl('where.exe',[command],e,5000);
-   if(found.code!==0)throw Error('未找到 '+command+'，请先安装官方 CLI');
+   if(process.platform==='win32'){
+    const found=await runImpl('where.exe',[command],e,5000);
+    if(found.code!==0)throw Error('未找到 '+command+'，请先安装官方 CLI');
+   }else{
+    const found=require('./platform-shell').findUnixCommand(command,e);
+    if(!found)throw Error('未找到 '+command+'，请先安装官方 CLI');
+    command=found;
+   }
   }
   if(row.provider==='gemini'){
    const id=row.profileId||'default';

@@ -33,6 +33,8 @@ function writeExternalState(root, service, result) {
   fs.writeFileSync(temp, JSON.stringify(data), 'utf8'); fs.renameSync(temp, file);
 }
 function githubCommand(env) {
+  // macOS / Linux：gh 可能装在 Homebrew 等目录，GUI 进程的 PATH 里没有；按 Unix 规则找，找不到回退 'gh'。
+  if (process.platform !== 'win32') return require('./platform-shell').findUnixCommand('gh', env) || 'gh';
   const installed = path.join(env.PROGRAMFILES || 'C:/Program Files', 'GitHub CLI', 'gh.exe');
   return fs.existsSync(installed) ? installed : 'gh';
 }

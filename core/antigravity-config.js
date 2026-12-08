@@ -149,7 +149,11 @@ function launchArgsFor(opts, env = process.env) {
   return launchArgs(settingsFile ? { ...opts, settingsFile } : opts);
 }
 function launchCommand(opts, env = process.env) {
-  return ' & ' + [resolveCommand(env), ...launchArgsFor(opts, env)].map(quote).join(' ') + '\r\n';
+  const words = [resolveCommand(env), ...launchArgsFor(opts, env)];
+  // 键入 PTY 的启动命令：Windows 是 PowerShell 调用运算符；macOS 的 agent 壳是 zsh（core/platform-shell.js），
+  // 那里 '\r' 就是一次 Enter，多出的 '\n' 会被 TUI 当成第二次回车。
+  if (process.platform !== 'win32') return ' ' + words.map(require('./platform-shell').quotePosixLiteral).join(' ') + '\r';
+  return ' & ' + words.map(quote).join(' ') + '\r\n';
 }
 function eventsFile(dataDir, id) {
   if (!/^[\w-]+$/.test(id)) throw new Error('Hub session ID 无效');

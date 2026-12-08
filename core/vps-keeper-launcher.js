@@ -18,6 +18,7 @@ function launch(file, args) {
   });
 }
 function edgePath() {
+  if (process.platform !== 'win32') throw Error('本机 VPS 管家只在 Windows 提供 Edge 管理窗口，macOS 请用账号中心的后备入口');
   const roots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
   const file = roots.map(root => path.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe')).find(p => fs.existsSync(p));
   if (!file) throw Error('没有找到 Microsoft Edge，请安装后重试');
@@ -25,8 +26,11 @@ function edgePath() {
 }
 function createKeeperLauncher({ keeper, start = async () => {
   if (!fs.existsSync(START_SCRIPT)) throw Error('管家启动文件不存在：' + START_SCRIPT);
+  if (process.platform !== 'win32') throw Error('本机 VPS 管家启动器只在 Windows 提供，macOS 请用账号中心的后备入口');
   await launch('wscript.exe', [START_SCRIPT]);
-}, open = url => launch(edgePath(), ['--app=' + url, '--window-size=1440,900']),
+}, open = process.platform === 'win32'
+  ? url => launch(edgePath(), ['--app=' + url, '--window-size=1440,900'])
+  : url => require('./platform-shell').openInMacDefaultBrowser(url),
   now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), timeoutMs = 15000 } = {}) {
   let starting = null;
   async function ensure(onProgress) {

@@ -1,6 +1,9 @@
 'use strict';
 const { ipcRenderer } = require('electron');
 const { randomUUID } = require('crypto');
+// Mac 笔记本没有右 Ctrl；右侧单键里右 Option 与快捷键冲突最少，作为按住说话键。
+const PTT_CODE = process.platform === 'darwin' ? 'AltRight' : 'ControlRight';
+const PTT_LABEL = process.platform === 'darwin' ? '右 ⌥' : '右 Ctrl';
 let activeRecording = null;
 
 function button(label, className = '') {
@@ -59,13 +62,13 @@ async function showSettings(target) {
   const habit = document.createElement('fieldset'); habit.className = 'voice-voiceprint voice-habits';
   const habitTitle = document.createElement('legend'); habitTitle.textContent = '使用习惯';
   const hint = document.createElement('p'); hint.className = 'voice-settings-note';
-  hint.textContent = '在 Hub 里按住右 Ctrl 说话，松开结束（单独按住约 0.3 秒才开始，组合键不受影响）。';
+  hint.textContent = `在 Hub 里按住${PTT_LABEL}说话，松开结束（单独按住约 0.3 秒才开始，组合键不受影响）。`;
   const check = (label) => { const wrap = document.createElement('label'); const box = document.createElement('input'); box.type = 'checkbox'; wrap.append(box, ' ' + label); habit.append(wrap); return box; };
   habit.append(habitTitle, hint);
   const voiceSend = check('说完最后单独说一句「发送」，自动发出（这两个字不会进消息）');
   const autoStopWrap = document.createElement('label'); autoStopWrap.textContent = '停顿后自动结束录音';
   const autoStop = document.createElement('select');
-  for (const [v, l] of [['0', '关闭（点停止或松开右 Ctrl 结束）'], ['1.5', '停顿 1.5 秒'], ['2', '停顿 2 秒'], ['3', '停顿 3 秒']]) { const o = document.createElement('option'); o.value = v; o.textContent = l; autoStop.append(o); }
+  for (const [v, l] of [['0', `关闭（点停止或松开${PTT_LABEL}结束）`], ['1.5', '停顿 1.5 秒'], ['2', '停顿 2 秒'], ['3', '停顿 3 秒']]) { const o = document.createElement('option'); o.value = v; o.textContent = l; autoStop.append(o); }
   autoStopWrap.append(autoStop); habit.append(autoStopWrap);
   const keepWarm = check('工作时段让本地模型常驻显卡（没有冷启动，期间一直占约 4.8GB 显存）');
   const timeRow = document.createElement('div'); timeRow.className = 'voice-habit-times';
@@ -417,14 +420,14 @@ function attachVoiceInput({ input, rail, getStatusHost, getTarget, isActive }) {
     if (Date.now() - pttAt < 700) void cancelRecording(); else void stop(recording); // 太短视为误按
   };
   const onKeyDown = event => {
-    if (event.code === 'ControlRight') {
+    if (event.code === PTT_CODE) {
       if (event.repeat || pttTimer || pttActive || !pttUsable() || (recording && !recording.ended)) return;
       pttTimer = setTimeout(() => { pttTimer = null; pttActive = true; pttAt = Date.now(); void start(); }, 300);
       return;
     }
-    if (pttTimer) { clearTimeout(pttTimer); pttTimer = null; } // 右 Ctrl 组合键：不开始录音
+    if (pttTimer) { clearTimeout(pttTimer); pttTimer = null; } // 按住说话键的组合键：不开始录音
   };
-  const onKeyUp = event => { if (event.code === 'ControlRight') pttRelease(); };
+  const onKeyUp = event => { if (event.code === PTT_CODE) pttRelease(); };
   document.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('keyup', onKeyUp, true);
   window.addEventListener('blur', pttRelease); // 切走窗口时收不到松键事件，按松开处理
