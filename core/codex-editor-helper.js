@@ -26,9 +26,14 @@ async function run(directory, target, env = process.env) {
       if (value === undefined) delete delegatedEnv[key]; else delegatedEnv[key] = value;
     }
     await new Promise((resolve, reject) => {
-      const child = spawn(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '"' + command + ' "%HUB_CODEX_EDITOR_TARGET%""'], {
-        env: delegatedEnv, stdio: 'inherit', windowsHide: true, windowsVerbatimArguments: true,
-      });
+      // Windows：cmd /d /s /c 展开 %HUB_CODEX_EDITOR_TARGET%；macOS/Linux：/bin/sh -c 展开 $HUB_CODEX_EDITOR_TARGET。
+      const child = process.platform === 'win32'
+        ? spawn(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', '"' + command + ' "%HUB_CODEX_EDITOR_TARGET%""'], {
+            env: delegatedEnv, stdio: 'inherit', windowsHide: true, windowsVerbatimArguments: true,
+          })
+        : spawn('/bin/sh', ['-c', command + ' "$HUB_CODEX_EDITOR_TARGET"'], {
+            env: delegatedEnv, stdio: 'inherit',
+          });
       child.once('error', reject);
       child.once('exit', code => code === 0 ? resolve() : reject(new Error('原编辑器退出码：' + code)));
     });

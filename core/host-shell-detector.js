@@ -80,9 +80,22 @@ function cleanTail(rawBuffer, chars) {
   return stripAnsi(raw).slice(-chars);
 }
 
-function detectHostShellTakeover(rawBuffer) {
+function detectHostShellTakeover(rawBuffer, { hostname } = {}) {
   if (!rawBuffer) return false;
-  return HOST_SHELL_PROMPT_RE.test(cleanTail(rawBuffer, 500));
+  const tail = cleanTail(rawBuffer, 500);
+  if (HOST_SHELL_PROMPT_RE.test(tail)) return true;
+  const zsh = zshDefaultPromptRe(hostname);
+  return !!(zsh && zsh.test(tail));
+}
+
+// macOS 的 agent 壳是 `zsh -f`（core/platform-shell.js），默认提示符 `%m%# ` = 主机名第一段 + `% `，
+// 例如主机名 192.168.1.111 → `192% `。上面的正则只认 PowerShell / bash / cmd；Codex 恢复失败退回 zsh 后，
+// 群聊会把正文键入 zsh（parse error）。只认本机主机名开头，避免把 TUI 里行首的 `45%` 当成提示符。
+// 提示符后允许同一行还有字符：CLI 退出前发出的终端查询，应答会被 zsh 当输入回显在提示符后面。
+function zshDefaultPromptRe(hostname = require('os').hostname()) {
+  const host = String(hostname || '').split('.')[0];
+  if (!host) return null;
+  return new RegExp(`(?:^|\\n)(?:% *)?${host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[%#] [^\\n]*$`);
 }
 
 // Codex 0.153 的 /new 在同一个 TUI 里结束当前线程时，先打印

@@ -3,6 +3,12 @@ const { spawn } = require('child_process');
 const network = require('./codex-exit-network');
 const { ENV_ID, VpsLoginEnv } = require('./vps-login-env');
 const DEVICE_URL = 'https://auth.openai.com/codex/device';
+// macOS / POSIX：`codex` 是可执行文件名，用 platform-shell 在 PATH 与常见安装目录里找；
+// Windows 仍走 main/codex-windows-command 的 codex.exe / codex.cmd 定位，行为不变。
+function resolveCodexLoginCommand(env) {
+  if (process.platform === 'win32') return require('../main/codex-windows-command').resolveWindowsCodex(env);
+  return { command: require('./platform-shell').findUnixCommand('codex', env) || 'codex', args: [], env };
+}
 function parseDeviceOutput(raw) {
   const text = raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
   const url = text.match(/https:\/\/[^\s<>"']+/)?.[0];
@@ -12,7 +18,7 @@ function parseDeviceOutput(raw) {
   return {verificationUrl:url,deviceCode:code};
 }
 class CodexDeviceLogin {
-  constructor({manager,keeper,spawnImpl=spawn,resolveCommand=require('../main/codex-windows-command').resolveWindowsCodex,
+  constructor({manager,keeper,spawnImpl=spawn,resolveCommand=resolveCodexLoginCommand,
     onComplete=()=>{}, timeoutMs=15*60000, readyTimeoutMs=45000, exists}={}) {
     Object.assign(this,{manager,keeper,spawnImpl,resolveCommand,onComplete,timeoutMs,readyTimeoutMs,exists});
     this.flights=new Map();

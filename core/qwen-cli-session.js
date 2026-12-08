@@ -22,8 +22,13 @@ class QwenCliSession extends EventEmitter {
     for(const file of [this.hookFile,this.inputFile,this.outputFile])fs.writeFileSync(file,'');
     const settingsPath=path.join(options.home,'.qwen/settings.json');
     const settings=JSON.parse(fs.readFileSync(settingsPath,'utf8'));
-    const hook={type:'command',shell:'powershell',timeout:10000,
-      command:'& "'+options.launch.command+'" "'+path.join(__dirname,'../scripts/provider-cli-hook.js')+'"'};
+    const hookScript=path.join(__dirname,'../scripts/provider-cli-hook.js');
+    // Windows 用 PowerShell 的调用运算符 `&` 启动 hook；macOS 上用 /bin/sh 直接运行
+    // `"<node>" "<hook脚本>"`（provider-cli-hook.js 只读 stdin、按环境变量落盘，无平台依赖）。
+    const hook=process.platform==='win32'
+      ? {type:'command',shell:'powershell',timeout:10000,command:'& "'+options.launch.command+'" "'+hookScript+'"'}
+      : {type:'command',shell:'/bin/sh',timeout:10000,
+        command:[options.launch.command,hookScript].map(require('./platform-shell').quotePosixLiteral).join(' ')};
     settings.hooks=Object.fromEntries(['SessionStart','UserPromptSubmit','Stop','StopFailure','PreToolUse','PostToolUse','PermissionRequest']
       .map(name=>[name,[{hooks:[hook]}]]));
     settings.general={...settings.general,enableAutoUpdate:false};

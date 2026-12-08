@@ -35,7 +35,7 @@ const CARD_PATH = /[A-Za-z]:(?:[\\/]{1,4}[^\\/\n"'`<>|*?:]+)*?[\\/]{1,4}[^\\/\n"
 const WRITE_TARGET = /"name"\s*:\s*\\{0,2}"(?:Write|Edit|MultiEdit)\\{0,2}"\s*,\s*\\{0,2}"input\\{0,2}"\s*:\s*\{\s*\\{0,2}"file_path\\{0,2}"\s*:\s*\\{0,2}"|\*\*\* (?:Add|Update) File:\s*|(?:Set-Content|Add-Content|Out-File)(?:\s+-(?:LiteralPath|Path|FilePath|Encoding\s+\S+|NoNewline|Force))*\s+['"\\]{0,3}|WriteAllText\(\s*['"\\]{0,3}|open\(\s*r?['"\\]{1,3}(?=[^'"]*['"\\]{1,3}\s*,\s*['"\\]{1,3}[wa])|Path\(\s*r?['"\\]{1,3}(?=[^)]*\)\.write_text)/g;
 const RELATIVE_CARD = /^[^\\/\n"'`<>|*?:]*(?:[\\/]{1,4}[^\\/\n"'`<>|*?:]+)*?(?:进展卡|状态卡)[^\\/\n"'`<>|*?:]*\.md/;
 
-function normalizePath(p) { return p.replace(/[\\/]{1,4}/g, '\\'); }
+function normalizePath(p) { return /^[A-Za-z]:/.test(p) ? p.replace(/[\\/]{1,4}/g, '\\') : path.normalize(p); }
 
 function addMatchedCardTarget(out, candidate, cwd) {
   const raw = String(candidate || '').trim();
@@ -121,7 +121,7 @@ function writtenCardPaths(text, cwd = '', { before = Infinity } = {}) {
     const abs = /^[A-Za-z]:/.test(rest) && new RegExp(CARD_PATH.source).exec(rest);
     if (abs && abs.index === 0) { out.add(normalizePath(abs[0])); continue; }
     const rel = cwd && !/^[A-Za-z]:/.test(rest) && RELATIVE_CARD.exec(rest);
-    if (rel) out.add(normalizePath(path.win32.resolve(cwd, normalizePath(rel[0]))));
+    if (rel) out.add(normalizePath(/^[A-Za-z]:/.test(cwd) ? path.win32.resolve(cwd, normalizePath(rel[0])) : path.resolve(cwd, rel[0])));
   }
   if (s.includes('write_file') || s.includes('edit_file')) {
     let offset = 0;

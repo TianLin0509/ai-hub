@@ -135,8 +135,11 @@ function _renderProjectLibrary() {
     return;
   }
   if (!_projectLibrary.length) {
+    // 打包态 docs 被平铺映射为 extraResources 的 guides/（无 docs/ 目录）。
+    const prepGuide = (typeof process !== 'undefined' && process.resourcesPath && /app\.asar([\\/]|$)/.test(__dirname))
+      ? 'guides/project-prep.md' : 'docs/project-prep.md';
     listEl.innerHTML = '<div class="mcm-project-library-empty">还没有整理过的项目。'
-      + '在项目目录开一个普通会话，说「用 project-prep skill 整理这个仓库」，完成后按 docs/project-prep.md 登记正式目录。</div>';
+      + '在项目目录开一个普通会话，说「用 project-prep skill 整理这个仓库」，完成后按 ' + prepGuide + ' 登记正式目录。</div>';
     return;
   }
   const currentKey = _meetingWorkspace && _meetingWorkspace.path ? _pathKey(_meetingWorkspace.path) : '';

@@ -19,3 +19,5 @@ electron-userdata/
 transcripts/
 __pycache__/
 *.pyc
+
+.mac-port/

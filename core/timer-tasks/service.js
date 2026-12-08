@@ -267,8 +267,12 @@ function defaultRunCommand(action, { timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
   return new Promise(resolve => {
     let out = '', done = false;
     if (action.cwd && !fs.existsSync(action.cwd)) return resolve({ ok: false, state: 'failed', note: `工作目录不存在：${action.cwd}` });
-    const child = spawn(action.command, { shell: true, windowsHide: true, cwd: action.cwd || undefined, env: process.env });
-    // shell:true 时 child 是 cmd.exe：超时要连子孙进程一起结束。
+    // macOS：定时任务命令走登录 shell /bin/zsh -lc（与终端一致，PATH/别名跟用户在终端里跑命令一致）；
+    // Windows 保持 shell:true（cmd.exe）。其余 POSIX 平台沿用 shell:true（/bin/sh -c）。
+    const child = process.platform === 'darwin'
+      ? spawn('/bin/zsh', ['-lc', action.command], { windowsHide: true, cwd: action.cwd || undefined, env: process.env })
+      : spawn(action.command, { shell: true, windowsHide: true, cwd: action.cwd || undefined, env: process.env });
+    // shell:true 时 child 是 cmd.exe；超时要连子孙进程一起结束。
     const killTree = () => { try { if (process.platform === 'win32' && child.pid) spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }); else child.kill(); } catch {} };
     const keep = b => { out = (out + b.toString('utf8')).slice(-4000); };
     child.stdout?.on('data', keep); child.stderr?.on('data', keep);

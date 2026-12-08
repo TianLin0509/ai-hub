@@ -126,9 +126,17 @@ function createHasher({ limit = 256 } = {}) {
 
 // 一个文件的结论：{ match } 或 { hint: 'downloading'|'foreign'|'corrupt'|'older' } 或 null（和本次更新无关）。
 // accept：[{ asset, kind }]，全部来自已验签清单；version：清单版本。
-async function classifyFile(file, st, { accept, version, hasher, explicit = false }) {
+async function classifyFile(file, st, { accept, version, hasher, explicit = false, platform = process.platform }) {
   const n = parseName(path.basename(file));
   if (n.temp) return { hint: 'downloading' };
+  // macOS（darwin）适配：更新清单只分发 Windows 安装包（.exe / .zip），绝不把 Windows 包当本机更新认下。
+  // 命中本产品前缀或 Windows 安装包扩展名时给「foreign」，由上层提示改用 DMG 或 scripts/sync-upstream-mac.py。
+  if (platform === 'darwin') {
+    const ours = accept.map(a => parseName(a.asset.file));
+    const looksLikeUpdate = (n.prefix && ours.some(o => o.prefix === n.prefix)) || /\.(exe|zip|msi)$/i.test(n.ext);
+    if (looksLikeUpdate) return { hint: 'foreign' };
+    return null;
+  }
   const sameSize = accept.filter(a => a.asset.bytes === st.size);
   if (sameSize.length) {
     const sha = await hasher(file, st);

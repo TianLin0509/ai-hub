@@ -307,7 +307,7 @@
     return `${a.label}${a.planMultiplier > 1 ? ' · ' + a.planMultiplier + 'X' : ''}　5h 剩 ${pct(a.spare5h)} · 7d 剩 ${pct(a.spare7d)} · ${a.activeSessions} 个活跃会话${a.flagged ? ' · ' + (typeof a.flagged === 'string' ? a.flagged.replace(/（.*$/, '') : '风控观察') : ''}${a.shared ? ' · ' + a.shared : ''}${a.plenty ? ' · 充足' : ''}`;
   }
 
-  const kindLabel = kind => ({ claude: 'Claude', codex: 'Codex', gemini: 'Antigravity', codeagent: 'CodeAgent', powershell: 'PowerShell' })[kind] || String(kind || '');
+  const kindLabel = kind => ({ claude: 'Claude', codex: 'Codex', gemini: 'Antigravity', codeagent: 'CodeAgent', powershell: process.platform === 'win32' ? 'PowerShell' : '终端' })[kind] || String(kind || '');
   // 摘要条：几位成员、实际用几个账号（「跟随默认」算一个），以及成员类型分布（公司版是模型分布）。
   function updatePlanSummary(opened, plan) {
     const accounts = new Set(), counts = new Map();

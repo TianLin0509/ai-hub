@@ -18,6 +18,7 @@ function defaultScopes({ dataDir, testRoot } = {}) {
     }
     return [{ root: path.resolve(testRoot), mode: 'tests', label: '隔离测试目录' }];
   }
+  if (process.platform !== 'win32') return [];
   const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
   const vibeTemp = path.join(process.env.SystemDrive || 'C:', 'AppData', 'Temp');
   return [

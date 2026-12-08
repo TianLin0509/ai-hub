@@ -30,6 +30,11 @@ const UNATTRIBUTED_MIN_AGE_MS = 30 * 60 * 1000;
 
 const HUB_EXE_NAME = 'aigroupchathub.exe';
 const HUB_SOURCE_HINT = 'claude-session-hub';
+// macOS：打包版可执行文件名就是 productName；源码版是 Electron.app 里的 Electron，
+// 命令行带着仓库目录（start.command 用绝对路径启动），目录名不一定叫 claude-session-hub。
+const path = require('path');
+const HUB_MAC_EXE_NAME = 'ai hub';
+const HUB_SOURCE_ROOT = path.resolve(__dirname, '..').toLowerCase();
 
 // 系统与外壳进程：只用于把它们排除出「大户」展示，不作为可操作对象。
 // 真正的安全靠白名单——不在白名单里的东西本来就没有任何按钮能碰。
@@ -42,6 +47,10 @@ const SYSTEM_PROCESS_NAMES = new Set([
   'startmenuexperiencehost.exe', 'shellexperiencehost.exe', 'textinputhost.exe',
   'applicationframehost.exe', 'lsaiso.exe', 'securityhealthservice.exe',
   'msmpeng.exe', 'nissrv.exe', 'wudfhost.exe', 'backgroundtaskhost.exe',
+  // macOS
+  'launchd', 'kernel_task', 'windowserver', 'loginwindow', 'logd', 'opendirectoryd',
+  'mds', 'mds_stores', 'mdworker', 'mdworker_shared', 'coreaudiod', 'distnoted',
+  'cfprefsd', 'trustd', 'syspolicyd', 'dock', 'finder', 'systemuiserver', 'controlcenter',
 ]);
 
 // ── 残留形态白名单 ──────────────────────────────────────────────
@@ -69,16 +78,18 @@ const LEFTOVER_PATTERNS = [
     id: 'agent-shell',
     label: 'Agent 会话外壳',
     whatYouLose: '如果它确实不属于任何在跑的会话，关掉没有影响；它只是一个空着的 PowerShell 壳子。',
-    // session-manager.js:1008 就是用 ['-NoProfile','-NoLogo'] 起的裸壳，
+    // session-manager.js 就是用 ['-NoProfile','-NoLogo'] 起的裸壳，
     // 后面再把 CLI 命令 write 进去，所以命令行永远是这个形状。
-    test: proc => proc.name.toLowerCase() === 'powershell.exe'
-      && /-NoProfile\s+-NoLogo\s*$/i.test(proc.cmd.trim()),
+    // macOS 对应 core/platform-shell.js resolvePtyShell 的 `/bin/zsh -f`。
+    test: proc => (proc.name.toLowerCase() === 'powershell.exe'
+      && /-NoProfile\s+-NoLogo\s*$/i.test(proc.cmd.trim()))
+      || (proc.name === 'zsh' && /^\/bin\/zsh\s+-f$/.test(proc.cmd.trim())),
   },
   {
     id: 'npx-mcp-server',
     label: 'npx 启动的 MCP 服务',
     whatYouLose: '不会失去任何东西。它是某次会话临时装起来的工具服务，那次会话已经结束了。',
-    test: proc => proc.name.toLowerCase() === 'node.exe'
+    test: proc => ['node.exe', 'node'].includes(proc.name.toLowerCase())
       && /[\\/]_npx[\\/]/i.test(proc.cmd)
       && !/playwright-core[\\/].*cliDaemon\.js/i.test(proc.cmd),
   },
@@ -87,10 +98,14 @@ const LEFTOVER_PATTERNS = [
 function isHubProcess(proc) {
   if (!proc) return false;
   const name = String(proc.name || '').toLowerCase();
-  if (name === HUB_EXE_NAME) return true;
+  if (name === HUB_EXE_NAME || name === HUB_MAC_EXE_NAME) return true;
   // 源码模式跑的是原装 electron.exe，得靠命令行里的仓库路径认出来，
   // 否则会把用户装的其他 Electron 应用一起算进 Hub。
   if (name === 'electron.exe') return String(proc.cmd || '').toLowerCase().includes(HUB_SOURCE_HINT);
+  if (name === 'electron') {
+    const cmd = String(proc.cmd || '').toLowerCase();
+    return cmd.includes(HUB_SOURCE_HINT) || cmd.includes(HUB_SOURCE_ROOT);
+  }
   return false;
 }
 

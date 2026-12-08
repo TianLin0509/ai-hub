@@ -222,7 +222,15 @@ function publicAuthInfo(profile) {
     authScope:digest(profile.id + '\0' + physical(profile.home) + '\0' + fingerprint + (profile.network?.proxy ? '\0' + profile.network.proxy : ''))};
 }
 function usageScope(config, id, env = process.env) { return publicAuthInfo(resolveProfile(config, id, env)).authScope; }
+// macOS：Antigravity CLI 的订阅登录在钥匙串里（service "gemini" / account "antigravity"），
+// 账号目录里没有独立 token 文件时靠它确认是否登录过；只查条目存在，不读密码。
+function macAntigravityKeychainHasCredentials(env = process.env, { platform = process.platform, run = require('child_process').spawnSync } = {}) {
+  if (platform !== 'darwin' || env.CLAUDE_HUB_HOME_DIR) return false;
+  const result = run('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'],
+    { stdio: 'ignore', timeout: 5000 });
+  return result.status === 0;
+}
 // Config keeps hidden rows (storedProfiles) so a removed built-in stays removed; lists use normalizeProfiles.
 const storedProfiles = allProfiles;
 module.exports = {exitFields, visibleSelection, normalizeProfiles, storedProfiles, resolveProfile, connectionId, applyProfileEnv, assertProfileEnv,
-  assertSubscriptionConfig, profileForSession, tokenFile, accountLabel, credentialIdentity, publicAuthInfo, usageScope, batch, SSH_FILE_MARKER};
+  assertSubscriptionConfig, profileForSession, tokenFile, accountLabel, credentialIdentity, publicAuthInfo, usageScope, batch, SSH_FILE_MARKER, macAntigravityKeychainHasCredentials};

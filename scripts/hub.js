@@ -11,7 +11,7 @@ const STRIKE_HELP = '';
 
 const JOBS_HELP = '';
 
-const HELP = `hub —— Hub 会话命令（任何 Hub 会话可用；PowerShell 里前面加 &）
+const HELP = `hub —— Hub 会话命令（任何 Hub 会话可用；PowerShell 里前面加 &，macOS/Linux 直接运行 hub）
 【多行消息】首选 --message-file / --task-file 文件。hub.cmd 是批处理，cmd 只读命令行第一行：
   直接把多行内容写进 --message "…" 时，Hub 会按原始命令行还原整条；还原不了就报错拦下、什么也不发，不会只送第一行。
   回执的 receivedChars（Hub 收到的字数）和 sentChars（你的原文字数）对不上时，回执带 charsWarning 并红字提示。
@@ -99,7 +99,7 @@ ${JOBS_HELP}  hub tree show [--id 根会话] [--json]
   - 关闭只开放给负责人关自己名下的成员（hub session close）；关别的会话、切换账号、改 Hub 设置——这些找用户。
 缺能力时：先看 hub help；确实没有，就向用户说明「Hub 缺 X 能力」，不要用后台命令行绕路起会话。
 多行任务或消息写成文件用 --task-file / --message-file（最稳）；
-  或改用同目录的 hub.sh（Git Bash）/ hub.ps1（PowerShell），它们原样传多行参数。
+  或改用同目录的 hub.sh（Git Bash，macOS/Linux 直接运行）/ hub.ps1（PowerShell），它们原样传多行参数。
 结果不明（超时）时用同一个 --key 重试，不会重复建会话或重复发消息。`;
 
 const readUtf8 = file => fs.readFileSync(file, 'utf8').replace(/^﻿/, '');

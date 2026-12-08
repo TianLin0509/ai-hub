@@ -241,11 +241,27 @@ function quotePowerShellLiteral(value) {
   return `'${String(value == null ? '' : value).replace(/'/g, "''")}'`;
 }
 
+// PTY 里键入命令时的字面量引用与回车。macOS 的 agent 壳是 zsh（core/platform-shell.js）：'\r' 就是一次 Enter；
+// 多出的 '\n' 会残留在输入缓冲里，被随后启动的 CLI TUI 当成第二次回车。
+const IS_WIN_PTY = process.platform === 'win32';
+const PTY_ENTER = IS_WIN_PTY ? '\r\n' : '\r';
+function quotePtyLiteral(value) {
+  return IS_WIN_PTY ? quotePowerShellLiteral(value) : require('./platform-shell').quotePosixLiteral(value);
+}
+// 键入 PTY 的一个参数：安全字符原样，其余按当前壳引用。zsh 里反斜杠是转义、行首 = 会被展开，都要引起来。
+function ptyWord(value) {
+  const text = String(value);
+  const plain = IS_WIN_PTY ? /^[A-Za-z0-9_.:=\/\\-]+$/ : /^[A-Za-z0-9_.:\/-][A-Za-z0-9_.:=\/-]*$/;
+  return plain.test(text) ? text : quotePtyLiteral(text);
+}
+
 function resolveKimiExecutable(env = process.env) {
   const configured = env.KIMI_CODE_BIN || env.KIMI_BIN;
   const candidates = [
     configured,
     process.platform === 'win32' ? path.join(os.homedir(), '.kimi-code', 'bin', 'kimi.exe') : null,
+    process.platform !== 'win32' ? path.join(os.homedir(), '.kimi-code', 'bin', 'kimi') : null,
+    process.platform !== 'win32' ? path.join(os.homedir(), '.local', 'bin', 'kimi') : null,
   ].filter(Boolean);
   for (const candidate of candidates) {
     try {
@@ -257,7 +273,8 @@ function resolveKimiExecutable(env = process.env) {
 
 function kimiCommandPrefix(env = process.env) {
   const executable = resolveKimiExecutable(env);
-  return executable === 'kimi' ? ' kimi' : ` & ${quotePowerShellLiteral(executable)}`;
+  if (executable === 'kimi') return ' kimi';
+  return IS_WIN_PTY ? ` & ${quotePowerShellLiteral(executable)}` : ` ${quotePtyLiteral(executable)}`;
 }
 
 function isKimiModelConfigured(modelAlias, env = process.env) {
@@ -271,7 +288,7 @@ function isKimiModelConfigured(modelAlias, env = process.env) {
 
 function kimiModelArg(modelAlias, env = process.env) {
   return isKimiModelConfigured(modelAlias, env)
-    ? ` --model ${quotePowerShellLiteral(modelAlias)}`
+    ? ` --model ${quotePtyLiteral(modelAlias)}`
     : '';
 }
 
@@ -503,9 +520,8 @@ function buildClaudePtyLaunch(id, kind, opts, cwd, env, cv) {
     sessionId = require('crypto').randomUUID();
     identity = ['--session-id', sessionId];
   }
-  const quote = value => /^[A-Za-z0-9_.:=\/\\-]+$/.test(String(value)) ? String(value) : quotePowerShellLiteral(value);
   const executable = require('./btw-test-launch').btwTestLaunch() || ' claude';
-  const cmd = executable + ' ' + [...identity, ...args].map(quote).join(' ') + '\r\n';
+  const cmd = executable + ' ' + [...identity, ...args].map(ptyWord).join(' ') + PTY_ENTER;
   return { cmd, sessionId, fast };
 }
 
@@ -669,7 +685,6 @@ function buildCodeAgentPtyLaunch(id, kind, opts, cwd, env, config, auth = null, 
     identity = ['--resume'];
   }
   // 其余情况（含「有 id 但没有落盘记录」）都是全新会话：不能用 --continue，它会接上这个目录里最近的别人的对话。
-  const quote = value => /^[A-Za-z0-9_.:=\/\\-]+$/.test(String(value)) ? String(value) : quotePowerShellLiteral(value);
   // 老版本 CodeAgent（如 1.2605）不认的启动参数不传；读不到 --help 时原样（core/codeagent-capabilities.js）。
   let launchArgs = [...identity, ...args];
   let droppedFlags = [];
@@ -678,7 +693,7 @@ function buildCodeAgentPtyLaunch(id, kind, opts, cwd, env, config, auth = null, 
     ({ args: launchArgs, dropped: droppedFlags } = caps.filterArgs(launchArgs, caps.readHelp(config.command)));
     if (droppedFlags.length) console.warn(`[codeagent] ${String(id || '').slice(0, 8)} 本机 CodeAgent 不认这些参数，已不传：${droppedFlags.join(' ')}`);
   } catch (error) { console.warn('[codeagent] 参数兼容检查出错，原样启动：' + error.message); launchArgs = [...identity, ...args]; droppedFlags = []; }
-  const cmd = ' ' + commandHead(config.command) + ' ' + launchArgs.map(quote).join(' ') + '\r\n';
+  const cmd = ' ' + commandHead(config.command) + ' ' + launchArgs.map(ptyWord).join(' ') + PTY_ENTER;
   // 账号代称（个人 / 号N）：默认模型看护按启动记录找「改写前后启动了哪些会话」（core/codeagent-default-model-guard.js）。
   let account = '个人';
   try {
@@ -1285,7 +1300,10 @@ function buildCodexEphemeralMcpArgs(entries) {
     // Codex is launched through PowerShell's npm shim. Outer double quotes +
     // TOML literal strings survive both parsing layers; JSON-style arrays do
     // not and are silently interpreted as a scalar string.
+    // macOS zsh: backticks would be command substitution there; quote the whole
+    // expression as one POSIX literal instead (TOML single quotes inside survive).
     const add = (expression) => {
+      if (!IS_WIN_PTY) { out.push(` -c ${quotePtyLiteral(expression)}`); return; }
       const escaped = String(expression).replace(/`/g, '``').replace(/\$/g, '`$').replace(/"/g, '`"');
       out.push(` -c "${escaped}"`);
     };
@@ -2168,7 +2186,11 @@ class SessionManager extends EventEmitter {
       // 这台电脑还没有任何 Claude 账号登录过、用的是默认账号：按普通 Claude 启动，让 CLI 自己走登录流程（自动换号此时无号可换）
       // （2026-10-28：新装用户的第一个会话在准备独立运行目录时就报「Claude 登录或配置文件无法读取」，建不出来）。专用账号、自动换号照旧。
       const defaultNeverLoggedIn = profileTools.firstLoginExempt(opts, getConfig());
-      const managedAccount = !defaultNeverLoggedIn && (opts.claudeAutoSwitch === true || opts.claudeAccountSwitchable === true || !!opts.claudeRuntimeHome);
+      // macOS 不建换号运行目录（accountRuntimeSupported）：已有运行目录（opts.claudeRuntimeHome）仍按原路径打开。
+      const managedAccount = !defaultNeverLoggedIn
+        && ((require('./claude-account-runtime').accountRuntimeSupported()
+          && (opts.claudeAutoSwitch === true || opts.claudeAccountSwitchable === true))
+          || !!opts.claudeRuntimeHome);
       // 拦截只留给旧的全局原生模式（runtime.agent=native）。
       const legacyNativeMode = !channelPlan.primary && require('./agent-runtime-mode').agentRuntimeMode() !== 'pty';
       if (managedAccount && legacyNativeMode) {
@@ -2267,6 +2289,10 @@ class SessionManager extends EventEmitter {
     // 真实使用中不给 PowerShell 注入：用户在里面手动开的 Claude 会被钩子算到这个终端头上。
     if (kind === 'powershell' && !accountLogin && process.env.CLAUDE_HUB_E2E === '1') this._applyHubSessionEnv(sessionEnv, id);
     const shellArgs = accountLogin ? accountLogin.args : isAgent ? AGENT_SHELL_ARGS : [];
+    // macOS：agent 壳是 `zsh -f`（对应 -NoProfile -NoLogo，不读 rc），终端会话用用户的登录 shell。
+    const ptyShell = process.platform === 'win32'
+      ? { file: windowsPowerShellPath(), args: shellArgs }
+      : require('./platform-shell').resolvePtyShell({ agent: isAgent, env: sessionEnv });
     if (accountLogin) {
       // Replace, not merge: a subscription login must never inherit another account or API key.
       for (const key of Object.keys(sessionEnv)) delete sessionEnv[key];
@@ -2522,7 +2548,8 @@ class SessionManager extends EventEmitter {
       if (claudePtyLaunch.sessionId && !opts.forkCCSessionId) opts = { ...opts, resumeCCSessionId: claudePtyLaunch.sessionId };
     }
     // A'：只对 Claude 订阅会话（CodeAgent、DeepSeek-Claude、Antigravity 不变）；runtime.claudePtyLaunch=paste 回到粘贴式。
-    const claudeInlineArgs = isClaude && claudePtyLaunch && shellArgs === AGENT_SHELL_ARGS
+    // A'（PowerShell -EncodedCommand）只在 Windows 生效：macOS 的 agent 壳是 zsh，不认 -EncodedCommand。
+    const claudeInlineArgs = process.platform === 'win32' && isClaude && claudePtyLaunch && shellArgs === AGENT_SHELL_ARGS
       && getConfigValues().claudePtyLaunch !== 'paste' ? claudeInlineShellArgs(claudePtyLaunch.cmd) : null;
     let codeagentLaunch = null;
     if (isCodeAgent) {
@@ -2650,10 +2677,10 @@ class SessionManager extends EventEmitter {
         lazyStart:opts.lazyStart === true, resumeId:opts.useResume ? opts.codexSid : null, forkId:opts.codexForkSid})
       : isNativeClaude ? createNativeClaudeDriver(id, kind, opts, spawnCwd, sessionEnv, isDeepSeekLegacy)
       : antigravityDirect ? this._spawnAgyDirect(id, antigravityDirect, { cwd: spawnCwd, env: sessionEnv, network: agyExitNetwork })
-      : checkedAgyShell ? this._spawnAgyDirect(id, { file: 'powershell.exe', args: shellArgs, via: 'powershell' }, {
+      : checkedAgyShell ? this._spawnAgyDirect(id, { file: ptyShell.file, args: ptyShell.args, via: process.platform === 'win32' ? 'powershell' : 'shell' }, {
         cwd: spawnCwd, env: sessionEnv, network: agyExitNetwork, onShellSpawn: scheduleAgyShell,
       })
-      : require('./pty-host').spawnPty(pty, windowsPowerShellPath(), claudeInlineArgs || shellArgs, {
+      : require('./pty-host').spawnPty(pty, ptyShell.file, claudeInlineArgs || ptyShell.args, {
       name: 'xterm-256color',
       cols: 120,
       rows: 30,
@@ -3198,8 +3225,8 @@ class SessionManager extends EventEmitter {
       return this._toPublic(info);
     }
 
-    if (kind === 'powershell' && !accountLogin) {
-      ptyProcess.write('Set-PSReadLineOption -PredictionViewStyle ListView 2>$null; clear\r\n');
+    if (kind === 'powershell' && IS_WIN_PTY && !accountLogin) {
+      ptyProcess.write('Set-PSReadLineOption -PredictionViewStyle ListView 2>$null; clear' + PTY_ENTER);
     }
 
     if (isNativeClaude) require('./claude-native-binding').bindClaudeNativeSession(this, id, ptyProcess);
@@ -3375,7 +3402,7 @@ class SessionManager extends EventEmitter {
           cmd += ` -c tui.theme=${cliTheme}`;
         } catch (error) { console.warn('[CLI theme] Codex:', error.message); }
       }
-      cmd += '\r\n';
+      cmd += PTY_ENTER;
       // m10 #1810 / 负责人 #1611：原来「任意输出后 200 ms」就写启动命令——第一块输出是 ConPTY 的 ESC[c 查询，
       // PowerShell 还没出提示符，命令被吞或打乱握手（Codex 冷接 30 s 卡在等待就绪）。改走与 Claude / agy 同一套
       // 认提示符再写、无回显清行重写一次、8 s 兜底的启动调度；写入仍经 _writeManagedCodexLaunch 记启动审计。
@@ -3402,13 +3429,13 @@ class SessionManager extends EventEmitter {
       // 未配置时先启动原生登录 TUI；OAuth 完成后官方刷新会写入该 alias，后续启动再显式锁 K3。
       let cmd = `${kimiCommandPrefix(sessionEnv)} --yolo${kimiModelArg(model, sessionEnv)}`;
       if (opts.useResume && opts.kimiSid) {
-        cmd += ` --session ${quotePowerShellLiteral(opts.kimiSid)}`;
+        cmd += ` --session ${quotePtyLiteral(opts.kimiSid)}`;
       } else if (kind === 'kimi-resume' || opts.kimiResumePicker) {
         cmd += ' --session';
       } else if (opts.useContinue) {
         cmd += ' --continue';
       }
-      cmd += '\r\n';
+      cmd += PTY_ENTER;
       let sent = false;
       let debounceTimer = null;
       const watcher = ptyProcess.onData(() => {
@@ -3748,6 +3775,18 @@ class SessionManager extends EventEmitter {
   }
 
   async _readPtyProcessBirth(pid) {
+    if (process.platform !== 'win32') {
+      // POSIX：ps 的 lstart 给出启动时刻（秒精度），转成 epoch 毫秒；LC_ALL=C 保证日期可解析。
+      return new Promise((resolve, reject) => {
+        require('child_process').execFile('/bin/ps', ['-o', 'lstart=', '-p', String(pid)],
+          { env: { ...process.env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 5000 },
+          (error, stdout) => {
+            if (error) return reject(error);
+            const started = Date.parse(String(stdout).trim());
+            resolve(Number.isFinite(started) ? started : 0);
+          });
+      });
+    }
     const script = `$ErrorActionPreference='Stop'; $p=Get-Process -Id ${pid}; try { [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() } finally { $p.Dispose() }`;
     return new Promise((resolve, reject) => {
       require('child_process').execFile('powershell.exe',
@@ -3783,6 +3822,16 @@ class SessionManager extends EventEmitter {
     }
     // Recheck the exact generation inside the terminating process, holding an
     // OS handle throughout taskkill so Windows cannot recycle the PID in between.
+    if (process.platform !== 'win32') {
+      // POSIX：node-pty 把 shell 放在独立进程组（pgid == pid），SIGKILL 进程组即整棵会话树；
+      // 进程组已不存在时退回直接 SIGKILL 该 PID。
+      try { process.kill(-pid, 'SIGKILL'); }
+      catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+        try { process.kill(pid, 'SIGKILL'); } catch (error2) { if (error2.code !== 'ESRCH') throw error2; }
+      }
+      return pid;
+    }
     const script = String.raw`$ErrorActionPreference='Stop'
 $p=Get-Process -Id ${pid}
 try {
@@ -5058,7 +5107,7 @@ try {
           ? []
           : [...CODEX_MANAGED_MCP_NAMES, ...(relaunchMcpEntries || []).map((entry) => entry && entry.name)],
       });
-      cmd += '\r\n';
+      cmd += PTY_ENTER;
     } else if (kind === 'gemini' || kind === 'gemini-resume') {
       // 直接起的 agy 没有 PowerShell 宿主：往里写启动命令会被当成一条消息发给 agy。改由「重连」整体重开。
       if (s.pty?.hubAgyDirect) {
@@ -5150,7 +5199,7 @@ try {
       if (s.info) s.info.hubRulesSystem = SessionManager.hubRulesRecord(relaunchRules);
       const rulesFlag = relaunchRules ? ` --append-system-prompt-file "${relaunchRules.file}"` : '';
       const addDirFlag = claudeNativeAddDirs([]).map(dir => ` --add-dir "${dir}"`).join('');
-      cmd = ` claude --model ${modelId || DEFAULT_MODEL_BY_KIND.claude}${effortFlag}${relaunchPermissionFlag}${fastFlag}${mcpFlag}${addDirFlag}${rulesFlag}${this._sceneRelaunchFlags(s, 'claude')}\r\n`;
+      cmd = ` claude --model ${modelId || DEFAULT_MODEL_BY_KIND.claude}${effortFlag}${relaunchPermissionFlag}${fastFlag}${mcpFlag}${addDirFlag}${rulesFlag}${this._sceneRelaunchFlags(s, 'claude')}${PTY_ENTER}`;
     } else if (deepseekClaude.isDeepSeekClaudeKind(kind)) {
       // PTY 的环境变量（接入端点、Key、模型名、配置目录）在会话创建时已经写好，原地重拉只需同一套参数。
       const route = s.info && (s.info.deepseekActiveRoute || s.info.deepseekRoute);
@@ -5176,7 +5225,7 @@ try {
       const addDirFlag = claudeNativeAddDirs([]).map(dir => ` --add-dir "${dir}"`).join('');
       // 群聊隔离与终端钩子叠成一份 --settings；钩子脚本在会话自己的配置目录（~/.claude-deepseek）。
       const settingsFlag = claudeRelaunchSettingsFlag(sessionId, s.pty.options?.env, [isolation ? ensureGroupChatSettings(getHubDataDir()) : null]);
-      cmd = ` claude --model ${wire}${effortFlag}${claudePermissionModeArg({ permissionMode: 'bypassPermissions' })}${mcpFlag}${addDirFlag}${rulesFlag}${this._sceneRelaunchFlags(s, 'claude')}${settingsFlag}\r\n`;
+      cmd = ` claude --model ${wire}${effortFlag}${claudePermissionModeArg({ permissionMode: 'bypassPermissions' })}${mcpFlag}${addDirFlag}${rulesFlag}${this._sceneRelaunchFlags(s, 'claude')}${settingsFlag}${PTY_ENTER}`;
     } else if (kind === 'deepseek' || kind === 'deepseek-resume') {
       const mcpPlan = meetingId ? buildClaudeMeetingMcpArgs({
         mcpConfigFile: s.claudeMcpConfigFile,
@@ -5185,9 +5234,9 @@ try {
         hubDataDir: getHubDataDir(),
       }) : null;
       const mcpFlag = mcpPlan && mcpPlan.args ? mcpPlan.args : '';
-      cmd = ` claude --model ${normalizeLegacyDeepSeekClaudeModel(modelId)} --permission-mode bypassPermissions${mcpFlag}${isolation}\r\n`;
+      cmd = ` claude --model ${normalizeLegacyDeepSeekClaudeModel(modelId)} --permission-mode bypassPermissions${mcpFlag}${isolation}${PTY_ENTER}`;
     } else if (isKimiCliKind(kind)) {
-      cmd = `${kimiCommandPrefix(process.env)} --yolo${kimiModelArg(modelId || DEFAULT_MODEL_BY_KIND.kimi, process.env)}\r\n`;
+      cmd = `${kimiCommandPrefix(process.env)} --yolo${kimiModelArg(modelId || DEFAULT_MODEL_BY_KIND.kimi, process.env)}${PTY_ENTER}`;
     } else {
       return false;
     }

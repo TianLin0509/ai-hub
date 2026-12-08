@@ -15,9 +15,12 @@ class HubBrowserSetup {
   run(choices) {
     const args = this.args();
     if (choices) args.push('--choices', JSON.stringify(choices));
-    const python = path.join(os.homedir(), 'AppData/Local/Programs/Python/Python312/python.exe');
+    // Windows 优先用固定版本的 Python；macOS 上没有 `python`（要另装 Xcode 命令行工具），改用系统 python3。
+    const python = process.platform === 'win32'
+      ? path.join(os.homedir(), 'AppData/Local/Programs/Python/Python312/python.exe')
+      : '';
     return new Promise((resolve, reject) => {
-      const child = spawn(fs.existsSync(python) ? python : 'python', args, { env: { ...this.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(fs.existsSync(python) ? python : (process.platform === 'win32' ? 'python' : 'python3'), args, { env: { ...this.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       let buffer = '', result, timedOut = false;
       const timer = setTimeout(() => { timedOut = true; if (this.progress) this.progress.stage = '接入仍在进行，请保留窗口等待安全收尾'; }, 90000);
       child.stdout.setEncoding('utf8');

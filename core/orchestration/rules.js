@@ -19,7 +19,11 @@ function rulesFor(dataDir, meeting, memberId) {
   const tools = lead ? ['orch_status', 'orch_propose_plan', 'orch_send_message', 'orch_allow_peer', 'orch_decide_peer', 'orch_start_workflow', 'orch_control_workflow', 'orch_restart_member', 'orch_report']
     : ['orch_status', 'orch_send_message', 'orch_request_peer'];
   const preload = `工具需要先加载（ToolSearch）时，一次加载全部：select:${tools.map(t => 'mcp__hub_orchestrator__' + t).join(',')}。`;
-  const communication = command ? `\n## 群内通信入口\n${preload}直接调用 orch_*；PowerShell 兜底（参数存 UTF-8 JSON）：\n& '${command.replace(/'/g, "''")}' --tool orch_status --args-file '<参数文件路径>'\norch_status 用 {} 查真实成员编号；同一入口用 --list 列工具。\n${usage}Hub 绑定身份，只指定收件人。\n` : '';
+  // macOS 的连接程序是 sh 脚本、终端是 zsh：PowerShell 的 `& '…'` 在那里是语法错误。
+  const shell = process.platform === 'win32'
+    ? { label: 'PowerShell', run: `& '${String(command).replace(/'/g, "''")}'` }
+    : { label: '终端（zsh）', run: `'${String(command).replace(/'/g, "'\\''")}'` };
+  const communication = command ? `\n## 群内通信入口\n${preload}直接调用 orch_*；本机终端兜底（参数存 UTF-8 JSON）：\n${shell.label}：${shell.run} --tool orch_status --args-file '<参数文件路径>'\norch_status 用 {} 查真实成员编号；同一入口用 --list 列工具。\n${usage}Hub 绑定身份，只指定收件人。\n` : '';
   const briefFile = Brief.ensureBrief(dataDir, meeting);
   if (lead) {
     let ledgerFile = '';

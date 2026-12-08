@@ -11,8 +11,13 @@
 // COMSPEC 执行 hook，带引号的绝对路径开头在不同 shell 里解析不一致。
 // CLAUDE_HUB_HOOK_RUNNER 只用于测试两条路径，不影响发行版判定。
 
+// macOS：两个发行版都用 /bin/sh 执行 session-hub-hook.sh（sh + curl 原样转发，
+// 与 .ps1 同一协议）。Mac 默认没有 `python`，python3 也要先装 Xcode 命令行工具；
+// sh 与 curl 每台 Mac 都有。
+
 const RUNNERS = Object.freeze({
-  python: { script: 'session-hub-hook.py', prefix: 'python' },
+  python: { script: 'session-hub-hook.py', prefix: process.platform === 'win32' ? 'python' : 'python3' },
+  sh: { script: 'session-hub-hook.sh', prefix: 'sh' },
   powershell: {
     script: 'session-hub-hook.ps1',
     prefix: 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File',
@@ -22,6 +27,7 @@ const RUNNERS = Object.freeze({
 function hookRunnerName(env = process.env) {
   const requested = String(env.CLAUDE_HUB_HOOK_RUNNER || '').trim().toLowerCase();
   if (RUNNERS[requested]) return requested;
+  if (process.platform !== 'win32') return 'sh';
   return require('./distribution').community ? 'powershell' : 'python';
 }
 

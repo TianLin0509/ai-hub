@@ -404,7 +404,7 @@ async function runFeishuCliCommand(commandArgs, payload = {}, options = {}) {
   const nodeCommand = String(
     options.nodePath
     || process.env.HUB_NOTIFY_FEISHU_NODE_PATH
-    || (process.versions && process.versions.electron ? 'node.exe' : process.execPath),
+    || (process.versions && process.versions.electron ? (process.platform === 'win32' ? 'node.exe' : 'node') : process.execPath),
   ).trim();
   const command = isNodeScript ? nodeCommand : cliPath;
   const args = isNodeScript

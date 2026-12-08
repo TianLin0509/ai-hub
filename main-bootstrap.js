@@ -9,6 +9,10 @@ try { require('./core/require-fast-path').installRequireFastPath(); } catch (err
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
 
+// macOS：从 Finder / Dock 启动时只有 launchd 的极简 PATH，必须在任何 CLI 探测前
+// 并入登录 shell 的 PATH，否则 claude / codex / gemini 全部显示「未安装」。
+if (process.platform !== 'win32') require('./core/platform-shell').applyGuiShellPath();
+
 const configuredDataDir = String(process.env.CLAUDE_HUB_DATA_DIR || '').trim();
 if (configuredDataDir) {
   app.setPath('userData', path.join(configuredDataDir, 'electron-userdata'));

@@ -4,6 +4,8 @@
 
 这是 AI Hub 的公开发行版，当前 **v1.3.2**，同步自上游 **1.6.1202**（具体提交见 `community-edition.json`）。它不附带任何人的账号、聊天记录、私人模块或私人服务。MIT 开源；AI 服务的账号、订阅和用量由你自己提供。
 
+> 🍎 **macOS 用户**：本仓库提供 Apple Silicon（arm64）的 macOS 移植，源码路线 `./install.sh`（装依赖并生成 `AI Hub.app`）＋ `./start.command`（启动），打包用 `npm run dist:mac`（DMG/ZIP）。CLI 用 `scripts/install-provider.sh` 补装。详见 [docs/MACOS.md](docs/MACOS.md)。
+
 ## 最省事：让你的 AI 编码助手代装
 
 把下面这段话原样发给你正在用的 Agent（Claude Code、Codex、Cursor 等都可以），它会读完本仓库的说明后替你装好、配好、验收：

@@ -23,7 +23,9 @@ class AccountBrowser {
  profileOwners(provider){return require('./account-browser-processes').profileOwners(this.profile(provider));}
  openProbe(provider,url,options){return require('./web-roundtable/cdp').open(provider,url,options);}
  profile(provider){if(!SITES[provider])throw Error('不支持的网页登录');return path.join(this.root,provider);}
- executable(){const candidates=[path.join(this.env.PROGRAMFILES||'C:\\Program Files','Google/Chrome/Application/chrome.exe'),path.join(this.env['PROGRAMFILES(X86)']||'C:\\Program Files (x86)','Microsoft/Edge/Application/msedge.exe'),path.join(this.env.LOCALAPPDATA||'','Google/Chrome/Application/chrome.exe')];const found=candidates.find(p=>fs.existsSync(p));if(!found)throw Error('未找到 Chrome 或 Edge 浏览器');return found;}
+ executable(){const home=this.env.HOME||require('os').homedir();const candidates=process.platform==='darwin'?[
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',path.join(home,'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge','/Applications/Chromium.app/Contents/MacOS/Chromium']:[path.join(this.env.PROGRAMFILES||'C:\\Program Files','Google/Chrome/Application/chrome.exe'),path.join(this.env['PROGRAMFILES(X86)']||'C:\\Program Files (x86)','Microsoft/Edge/Application/msedge.exe'),path.join(this.env.LOCALAPPDATA||'','Google/Chrome/Application/chrome.exe')];const found=candidates.find(p=>fs.existsSync(p));if(!found)throw Error('未找到 Chrome 或 Edge 浏览器');return found;}
  async command(provider,expression,{activate=false}={}){
   const port=Number(fs.readFileSync(path.join(this.profile(provider),'DevToolsActivePort'),'utf8').split('\n')[0]);
   if(!Number.isInteger(port)||port<1024||port>65535)throw Error('浏览器地址无效');

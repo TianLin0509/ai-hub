@@ -26,7 +26,7 @@ function providerLabel(session) {
   if (kind === 'claude') return 'Claude';
   if (kind === 'kimi') return 'Kimi';
   if (kind === 'gemini') return 'Antigravity';
-  if (kind === 'powershell') return 'PowerShell';
+  if (kind === 'powershell') return process.platform === 'win32' ? 'PowerShell' : '终端';
   if (kind === 'codeagent') return 'CodeAgent';
   return 'AI';
 }

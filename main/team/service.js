@@ -1064,7 +1064,9 @@ function createTeamService(deps) {
       `- 消息写结论和证据路径；超过约 ${NOTICE_LIMIT} 字自动保存完整正文，通知提供原文路径。用 read --id <消息编号> 可取原文。`,
       '- 要和其他成员直接交流，先向负责人说明原因，由负责人开放。',
       `- 看全队：\`"${cmd}" status\`。`,
-      '- 在 PowerShell 里运行时，命令前加 `&`（例：`& "…hub-team.cmd" status`）。',
+      process.platform === 'win32'
+        ? '- 在 PowerShell 里运行时，命令前加 `&`（例：`& "…hub-team.cmd" status`）。'
+        : '- 在 macOS shell 直接运行带引号的命令路径；路径与消息里的引号请正确转义，长消息优先 --message-file。',
       `- ${delegationGuidance(company ? 'codeagent' : kind, recruitScope(member), TeamTree.MAX_LEVELS)}`,
       '- 普通告知无需回执；任务、合同变更、阻塞解除确认一次即可。同一提交已审过时引用原结论。',
       '- 收到、开工确认、纯进度、登记名额或磁盘这类事务消息不发。负责人问你的问题，回复第一句先正面回答（是/否/数字），再给依据。',
@@ -1619,7 +1621,8 @@ function createTeamService(deps) {
   const refOf = ref;
   // 尾注里命令路径只写一次（回放：一条全文尾注里路径出现 3 次，占团队注入 9%）。
   // hub-team 只是简称不是别名：调用时换成完整路径（PowerShell 前加 &）；短号在命令里只写数字，# 在 shell 里是注释符（Codex 复审 + 自查）。
-  const cmdLine = (cmd, parts) => `下文 hub-team 指 \`"${cmd}"\`（调用写完整路径，PowerShell 前加 &）：${parts.join('；')}。`;
+  const shellHint = process.platform === 'win32' ? '调用写完整路径，PowerShell 前加 &' : '在 macOS shell 直接运行带引号的完整路径';
+  const cmdLine = (cmd, parts) => `下文 hub-team 指 \`"${cmd}"\`（${shellHint}）：${parts.join('；')}。`;
   // 可直接复制的交卷命令（白等消除 D2/D6）：多行结果用文件，避免 cmd 截断。
   const deliverCmd = () => `"${commandPath()}" send --to lead --deliver --message-file <文件>`;
   const srcRef = m =>(m.sourceSeq ? `#${m.sourceSeq}` : m.sourceId);

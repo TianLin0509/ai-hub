@@ -163,12 +163,12 @@ function fallbackBlock(state, ctx) {
 
 const baseName = p => String(p || '').split(/[\\/]/).pop();
 
-function versionsRow(state) {
+function versionsRow(state, { showPlan = true } = {}) {
   const latest = state.latest, plan = state.plan;
   return `<div class="au-versions"><div class="au-ver"><small>当前版本</small><b>v${esc(state.current)}</b></div>`
     + (latest && plan && plan.kind !== 'none' ? `<span class="au-arrow">→</span><div class="au-ver"><small>新版本</small><b>v${esc(latest.version)}</b></div>`
-      // 免安装版换运行库：原因在下面的黄条里说，这里不重复。
-      + `<div class="au-plan"><b>${plan.kind === 'incremental' ? '程序更新（不含运行库）' : plan.portable ? '免安装包' : '完整安装包'} · ${mb(plan.bytes)}</b>${plan.portable ? '' : esc(plan.reason)}</div>` : '')
+      // 免安装版换运行库：原因在下面的黄条里说，这里不重复。macOS 不展示 Windows 更新包信息（showPlan=false）。
+      + (showPlan ? `<div class="au-plan"><b>${plan.kind === 'incremental' ? '程序更新（不含运行库）' : plan.portable ? '免安装包' : '完整安装包'} · ${mb(plan.bytes)}</b>${plan.portable ? '' : esc(plan.reason)}</div>` : '') : '')
     + '</div>';
 }
 
@@ -199,9 +199,48 @@ function applyOnQuitRow(state) {
     + `<span class="au-switch" aria-hidden="true"></span><span class="au-quit-text"><b>退出 Hub 时自动更新</b><small>${esc(note)}</small></span></label>`;
 }
 
+// macOS（2026-12-08）：上游发布的是 Windows 安装包（.zip/.exe），应用内下载、替换都只在
+// Windows 实现（core/app-update/apply.js 明确拒绝非 win32）。这里只报版本，不给下载/安装按钮，
+// 并写清 macOS 的更新方式：DMG 安装包，或 sync-upstream-mac.py 同步上游后重新打包。
+// Windows 的完整流程不受影响（renderMacMain 只在 darwin 调用）。
+const IS_MAC = typeof process !== 'undefined' && process.platform === 'darwin';
+
+function macUpdateHint() {
+  return '<div class="au-msg info" data-au-macos>macOS 版不使用应用内更新：上游发布的是 Windows 安装包（.zip / .exe），装不上也不能替换当前 App。'
+    + '请用 DMG 安装包更新（仓库里用 <code>bash scripts/build-mac-dmg.sh</code> 构建），或运行 <code>python3 scripts/sync-upstream-mac.py</code> 同步上游后重新打包。'
+    + '</div>';
+}
+
+function renderMacMain(s, ctx = {}) {
+  const latest = s.latest;
+  let body = versionsRow(s, { showPlan: false }), foot = '<button class="au-btn primary" data-au="close">知道了</button>';
+  if (s.phase === 'checking') {
+    body += '<div class="au-msg info">正在查询最新版本…</div>';
+    foot = '<button class="au-btn" data-au="close">关闭</button>';
+  } else if (s.phase === 'none') {
+    body += `<div class="au-msg ok">已是最新版本 v${esc(s.current)}。</div>` + macUpdateHint();
+  } else if (s.phase === 'available') {
+    if (s.error) body += `<div class="au-msg bad" data-au-error>${esc(plainReason(s.error, '没查到最新版本，可以再试一次'))}</div>`;
+    body += notesList(latest) + macUpdateHint();
+  } else if (s.phase === 'error') {
+    body += `<div class="au-msg bad" data-au-error>${esc(plainReason(s.error, '更新失败'))}</div>` + macUpdateHint();
+    foot = '<button class="au-btn" data-au="close">关闭</button><button class="au-btn primary" data-au="retry">重新检查</button>';
+  } else if (['downloading', 'ready', 'applying'].includes(s.phase)) {
+    // downloading / ready / applying：Windows 更新流程的中间态，macOS 不会走到；万一读到旧状态也说明白。
+    body += `<div class="au-msg warn" data-au-macos>${esc('这个状态属于 Windows 的更新流程，macOS 不会下载或替换程序。')}</div>` + macUpdateHint();
+    if (latest && latest.version) body += notesList(latest);
+  } else {
+    // idle / 未检查：说明 macOS 的更新方式，不给下载按钮。
+    body += '<div class="au-msg info">点「检查更新」可以看到上游最新版本号；macOS 的更新不走应用内下载。</div>' + macUpdateHint();
+    foot = '<button class="au-btn" data-au="close">关闭</button><button class="au-btn primary" data-au="retry">检查更新</button>';
+  }
+  return { body, foot };
+}
+
 // 主弹窗（不含「等问题答完再重启」那两种确认，它们在 app-update.js 里）。返回 { body, foot }。
 function renderMain(state, ctx = {}) {
   const s = state || {}, plan = s.plan, latest = s.latest;
+  if (IS_MAC) return renderMacMain(s, ctx);
   const productName = ctx.productName || 'AI Hub';
   let body = versionsRow(s), foot = '';
   const fb = fallbackActive(s);

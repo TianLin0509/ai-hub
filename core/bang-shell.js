@@ -85,8 +85,10 @@ function killTree(child) {
 function runShell({ command, cwd, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawnImpl = spawn, platform = process.platform } = {}) {
   return new Promise(resolve => {
     const started = Date.now();
-    const bash = platform === 'win32' ? findGitBash(env) : '/bin/bash';
-    const [file, args, shell] = bash ? [bash, ['-c', command], 'bash']
+    const isWin = platform === 'win32';
+    // macOS：`!` 命令走登录 shell /bin/zsh -lc（与终端一致），不用 cmd.exe / powershell。
+    const bash = isWin ? findGitBash(env) : '/bin/zsh';
+    const [file, args, shell] = bash ? [bash, isWin ? ['-c', command] : ['-lc', command], isWin ? 'bash' : 'zsh']
       // 没有 Git Bash 时退到 PowerShell：先把输出编码切成 UTF-8，和下面的解码一致。
       : ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' + command], 'powershell'];
     const out = collector(), err = collector();

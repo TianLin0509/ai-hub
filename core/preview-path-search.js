@@ -177,6 +177,7 @@ async function buildWorkspaceIndex(root, options = {}) {
         break;
       }
       if (child.isSymbolicLink && child.isSymbolicLink()) continue;
+      if (child.name === '.DS_Store') continue; // macOS Finder 元数据，不是项目文件
       const absolutePath = path.join(directory, child.name);
       if (child.isDirectory && child.isDirectory()) {
         if (isIgnoredDirectory(child.name, ignored)) continue;

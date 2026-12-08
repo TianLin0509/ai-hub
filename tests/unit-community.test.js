@@ -21,7 +21,7 @@ test('edition marker enables the community edition and records the upstream vers
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.name, 'ai-hub-community');
   assert.equal(pkg.version, marker.version);
-  assert.equal(pkg.build.productName, 'AI Hub Community');
+  assert.equal(pkg.build.productName, 'AI Hub');
   assert.ok(pkg.build.files.includes('community-edition.json'));
   // Run without -Version, the published installer must install this release.
   const installer = read('scripts/install-release.ps1');
@@ -45,15 +45,20 @@ test('private module entry points are absent from the page and the tree', () => 
   assert.match(main, /ipcMain\.handle\('community:setup'/);
 });
 
-test('hooks run through Windows PowerShell, not Python or Node', () => {
+// Windows runs the relay through PowerShell; macOS through /bin/sh + curl. Neither needs Python or Node.
+const SYSTEM_RUNNER = process.platform === 'win32'
+  ? { name: 'powershell', script: 'session-hub-hook.ps1', claude: /^powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ".*session-hub-hook\.ps1" stop$/, codex: /^powershell .*session-hub-hook\.ps1" stop$/ }
+  : { name: 'sh', script: 'session-hub-hook.sh', claude: /^sh ".*session-hub-hook\.sh" stop$/, codex: /^sh ".*session-hub-hook\.sh" stop$/ };
+
+test('hooks run through the system shell (Windows PowerShell / macOS sh), not Python or Node', () => {
   const { hookRunner } = require('../core/hook-runner');
   const runner = hookRunner({});
-  assert.equal(runner.name, 'powershell');
-  assert.equal(runner.script, 'session-hub-hook.ps1');
+  assert.equal(runner.name, SYSTEM_RUNNER.name);
+  assert.equal(runner.script, SYSTEM_RUNNER.script);
   assert.ok(fs.existsSync(path.join(root, 'scripts', runner.script)));
 });
 
-test('Claude hook deployment writes PowerShell hooks and leaves global permissions and status line alone', () => {
+test('Claude hook deployment writes system-shell hooks and leaves global permissions and status line alone', () => {
   const { ensureClaudeHookIntegration } = require('../core/claude-hook-integration');
   const claudeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'community-claude-'));
   fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'my-status' } }));
@@ -61,11 +66,11 @@ test('Claude hook deployment writes PowerShell hooks and leaves global permissio
   assert.deepEqual(result.errors, []);
   const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
   const stop = settings.hooks.Stop[0].hooks[0].command;
-  assert.match(stop, /^powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ".*session-hub-hook\.ps1" stop$/);
+  assert.match(stop, SYSTEM_RUNNER.claude);
   assert.doesNotMatch(JSON.stringify(settings.hooks), /python /);
   assert.equal(settings.permissionMode, undefined, 'global permission mode is not changed');
   assert.equal(settings.statusLine.command, 'my-status', 'an existing status line is kept');
-  assert.ok(fs.existsSync(path.join(claudeDir, 'scripts', 'session-hub-hook.ps1')));
+  assert.ok(fs.existsSync(path.join(claudeDir, 'scripts', SYSTEM_RUNNER.script)));
 });
 
 test('Codex hook trust is written without Python', () => {
@@ -76,7 +81,7 @@ test('Codex hook trust is written without Python', () => {
   assert.deepEqual(result.errors, []);
   assert.ok(result.trusted.length >= 6);
   const hooks = JSON.parse(fs.readFileSync(path.join(codexHome, 'hooks.json'), 'utf8'));
-  assert.match(hooks.hooks.Stop[0].hooks[0].command, /^powershell .*session-hub-hook\.ps1" stop$/);
+  assert.match(hooks.hooks.Stop[0].hooks[0].command, SYSTEM_RUNNER.codex);
   const config = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
   assert.match(config, /^model = "gpt-5"$/m, 'existing settings are preserved');
   assert.match(config, /trusted_hash = "sha256:[0-9a-f]{64}"/);
@@ -88,15 +93,17 @@ test('data directory and product naming are separate from any private installati
   delete process.env.CLAUDE_HUB_DATA_DIR;
   try { assert.equal(path.basename(dataDir.getHubDataDir()), '.ai-hub-community'); }
   finally { if (saved !== undefined) process.env.CLAUDE_HUB_DATA_DIR = saved; }
-  // 快捷方式和窗口标题用发行版的产品显示名（社区版 AI Hub Community，公司版另有名字）。
+  // 快捷方式和窗口标题用发行版的产品显示名（社区版 AI Hub，公司版另有名字）。
   assert.match(read('core/windows-shell-integration.js'), /require\('\.\/distribution'\)\.productName\}\.lnk/);
-  assert.match(read('main.js'), /\$\{_productName\}.* v\$\{_pkgVersion\}/);
-  assert.equal(require('../core/distribution').productName, require('../community-edition.json').productName || 'AI Hub Community');
+  assert.match(read('main.js'), /productName: _productName/);
+  assert.match(read('main.js'), /v\$\{_pkgVersion\}/);
+  assert.equal(require('../core/distribution').productName, require('../community-edition.json').productName || 'AI Hub');
 });
 
 test('API defaults point to official endpoints', () => {
   const config = read('core/hub-config.js');
   assert.match(config, /claude_api_base_url: 'https:\/\/api\.anthropic\.com'/);
   assert.match(config, /codex_api_base_url: 'https:\/\/api\.openai\.com\/v1'/);
-  assert.match(config, /proxy: ''/);
+  // 社区版默认不得指向作者的私人代理；macOS 走系统代理探测，其余留空。
+  assert.doesNotMatch(config, /127\.0\.0\.1:7890/);
 });

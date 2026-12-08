@@ -20,7 +20,9 @@ const SKIP = new Set(['Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache', 'D
   'ShaderCache', 'CacheStorage', 'blob_storage', 'Sessions', 'Crashpad', 'optimization_guide_hint_cache_store',
   'optimization_guide_model_metadata_store', 'Download Service', 'BudgetDatabase', 'LOCK', 'lockfile']);
 // What carries a login, for refreshing the AI browser from the person's one later.
-const LOGIN_PARTS = [['Network', 'Cookies'], ['Network', 'Cookies-journal'], ['Local Storage'], ['IndexedDB'], ['Session Storage']];
+// Cookies 在 Windows 位于 Network/ 下、在 macOS 位于 profile 根目录（core/chrome-profile-files.js）。
+const LOGIN_PARTS = [['Network', 'Cookies'], ['Network', 'Cookies-journal'], ['Cookies'], ['Cookies-journal'], ['Local Storage'], ['IndexedDB'], ['Session Storage']];
+const { cookieDb, profileHeld } = require('./chrome-profile-files');
 
 function personalRoot(env = process.env) {
   if (env.HUB_PERSONAL_CHROME_ROOT) return path.resolve(env.HUB_PERSONAL_CHROME_ROOT);
@@ -51,7 +53,7 @@ function copyTree(from, to) {
 }
 // Challenge state only; login cookies stay. Names are stored in clear even when values are not.
 function scrubChallengeCookies(profileDir) {
-  const db = path.join(profileDir, 'Network', 'Cookies');
+  const db = cookieDb(profileDir);
   if (!fs.existsSync(db)) return 0;
   const { DatabaseSync } = require('node:sqlite');
   const conn = new DatabaseSync(db);
@@ -59,10 +61,8 @@ function scrubChallengeCookies(profileDir) {
     return Number(conn.prepare("DELETE FROM cookies WHERE name IN ('cf_clearance','__cf_bm') OR name LIKE 'cf\\_chl\\_%' ESCAPE '\\'").run().changes || 0);
   } finally { conn.close(); }
 }
-function held(root) {
-  try { fs.closeSync(fs.openSync(path.join(root, 'lockfile'), 'r+')); return false; }
-  catch (e) { if (e.code === 'ENOENT') return false; if (['EBUSY', 'EPERM', 'EACCES'].includes(e.code)) return true; throw e; }
-}
+// 这个 profile 上开着 Chrome（Windows 看 lockfile、macOS 看 SingletonLock）：此时复制会读到写了一半的数据库。
+const held = root => profileHeld(root);
 
 class PersonalChrome {
   constructor({ root, env = process.env, spawnImpl = spawn, executable, proxy, identities = ['main', 'alt'] } = {}) {

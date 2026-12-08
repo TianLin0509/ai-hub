@@ -105,12 +105,16 @@ function namespaceFingerprint({ home, cwd, env, program }) {
   return crypto.createHash('sha256').update(parts.join('\n')).digest('hex');
 }
 function codexProgram(env) {
-  if (process.platform !== 'win32') return null;
   try {
-    const found = require('./codex-windows-command').locateWindowsCodex(env);
-    if (!found) return null;
-    // An npm upgrade rewrites the package, not necessarily the shim.
-    return found.command || path.join(path.dirname(found.shim), 'node_modules', '@openai', 'codex', 'package.json');
+    if (process.platform === 'win32') {
+      const found = require('./codex-windows-command').locateWindowsCodex(env);
+      if (!found) return null;
+      // An npm upgrade rewrites the package, not necessarily the shim.
+      return found.command || path.join(path.dirname(found.shim), 'node_modules', '@openai', 'codex', 'package.json');
+    }
+    // macOS/Linux：与 App Server 共用同一套解析，取二进制路径参与账号命名空间指纹。
+    const launch = require('./codex-windows-command').resolveCodexCommand(env);
+    return launch.command || null;
   } catch { return null; }
 }
 const passCache = new Map();

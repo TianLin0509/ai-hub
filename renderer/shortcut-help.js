@@ -29,9 +29,20 @@ const GROUPS = [
   ] },
 ];
 
+// Mac 上 Ctrl+Tab 仍是 ⌃Tab（切换浏览器标签页那种），不能和 ⌘Tab（系统切 App）混；
+// 其余 Ctrl 组合统一改成 ⌘，并把 Shift / Alt 按 macOS 顺序写成 ⇧ / ⌥。
+function displayKeys(keys) {
+  if (typeof process === 'undefined' || process.platform !== 'darwin') return keys;
+  if (/^Ctrl \+ Tab$/.test(keys)) return '⌃ + Tab';
+  return keys
+    .replace('Ctrl + Shift', '⇧⌘')
+    .replace('Ctrl + Alt', '⌥⌘')
+    .replace('Ctrl', '⌘');
+}
+
 function renderHtml(escapeHtml) {
   return GROUPS.map(group => `<section class="sh-group"><h3>${escapeHtml(group.title)}</h3><dl>`
-    + group.items.map(([keys, what]) => `<div><dt>${keys.split(/\s*\+\s*/).map(k => `<kbd>${escapeHtml(k)}</kbd>`).join('<i>+</i>')}</dt><dd>${escapeHtml(what)}</dd></div>`).join('')
+    + group.items.map(([keys, what]) => `<div><dt>${displayKeys(keys).split(/\s*\+\s*/).map(k => `<kbd>${escapeHtml(k)}</kbd>`).join('<i>+</i>')}</dt><dd>${escapeHtml(what)}</dd></div>`).join('')
     + '</dl></section>').join('');
 }
 

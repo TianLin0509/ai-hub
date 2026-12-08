@@ -11,6 +11,14 @@ const ORDER = ['文件夹', '文档', '表格', '演示', 'PDF', '图片', '音�
 function attachDesktopOrganizerPanel({ document: doc, invoke, escapeHtml: esc, storage = globalThis.localStorage }) {
   const trigger = doc.getElementById('btn-desktop-organizer');
   if (!trigger) return;
+  // 「整理电脑桌面」依赖 Windows 的桌面图标层（COM）与资源管理器；macOS 还没实现，
+  // 与其让用户点开报错，不如隐藏入口。Windows 行为不变。
+  if (typeof process !== 'undefined' && process.platform !== 'win32') {
+    // .btn-shell-nav 自带 display:inline-flex，会压过 [hidden] 的 UA 样式，必须内联关掉。
+    trigger.hidden = true;
+    trigger.style.display = 'none';
+    return;
+  }
   const panel = doc.createElement('section');
   panel.id = 'desktop-organizer-panel'; panel.className = 'desktop-organizer-panel'; panel.hidden = true;
   panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', '整理电脑桌面');

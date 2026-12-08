@@ -58,7 +58,7 @@
 
 /* The two approved themes share control geometry; other palettes keep their
    existing shell. New dialogs and previews inherit every theme's tokens. */
-:root:is([data-theme='dark'],[data-theme='codex']) { --font-sans:'Segoe UI Variable','Segoe UI','Microsoft YaHei UI',sans-serif; }
+:root:is([data-theme='dark'],[data-theme='codex']) { --font-sans:-apple-system,BlinkMacSystemFont,'Segoe UI Variable','Segoe UI','Microsoft YaHei UI','PingFang SC',sans-serif; }
 :root:is([data-theme='dark'],[data-theme='codex']) .app-toolbar { background:var(--surface-canvas); gap:8px; }
 :root:is([data-theme='dark'],[data-theme='codex']) .terminal-header-actions button,
 :root:is([data-theme='dark'],[data-theme='codex']) .app-toolbar .backstage-toggle {

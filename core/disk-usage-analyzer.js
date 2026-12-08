@@ -8,6 +8,7 @@ const { allocatedSizes } = require('./disk-release-windows');
 
 function usageScopes({ testRoot } = {}) {
   if (testRoot) return [{ root: testRoot, label: '隔离测试占用', note: '仅查看占用，文件保留。' }];
+  if (process.platform !== 'win32') return [];
   const home = os.homedir(); const drive = process.env.SystemDrive || 'C:';
   return [
     { root: path.join(home, 'Desktop'), label: '桌面和交付产物', note: '照片和文档请先备份；旧视频、重复导出文件可按需整理。' },

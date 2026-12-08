@@ -520,6 +520,14 @@ function createConfigModalController({
     const modal = document.getElementById('config-modal');
     if (!modal || modal.dataset.configBound) return;
     modal.dataset.configBound='true';
+    // 路径示例跟着平台走：Mac 上没有盘符，写成 ~/... 才不会让人以为要手打 C:\。
+    if (process.platform === 'darwin') {
+      const restoreRoot = document.getElementById('cfg-operations-restore-root');
+      if (restoreRoot) restoreRoot.placeholder = '~/Workspace/Worktrees';
+      // index.html 里的示例是 Windows 的 %USERPROFILE%\...；macOS 上换成 ~ 开头的等价路径。
+      const secondHome = document.getElementById('cfg-codex-profile-second-home');
+      if (secondHome) secondHome.placeholder = '~/.codex-profiles/second';
+    }
     configEl('account-config-save')?.addEventListener('click',saveAccountConfig);
     configEl('btn-config-accounts')?.addEventListener('click', closeConfigModal);
     document.getElementById('config-close').addEventListener('click', closeConfigModal);

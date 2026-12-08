@@ -189,9 +189,18 @@ function canWriteDir(dir) {
   try { fs.writeFileSync(probe, 'x'); fs.rmSync(probe, { force: true }); return true; } catch (_) { return false; }
 }
 
+// macOS（darwin）适配：应用内更新通道只分发 Windows NSIS 安装包（.exe）与 zip 增量，
+// 绝不在 darwin 上把 Windows .zip/.exe 当更新应用去暂存/替换。macOS 请用 DMG 安装包或
+// scripts/sync-upstream-mac.py 同步。三处入口（增量、安装包、启动替换脚本）都先拦住。
+const DARWIN_UPDATE_ERROR = '应用内更新目前仅支持 Windows：macOS 请下载 DMG 安装包手动更新，或运行 scripts/sync-upstream-mac.py 同步最新版。';
+function assertWindowsUpdate() {
+  if (process.platform !== 'win32') throw new Error(DARWIN_UPDATE_ERROR);
+}
+
 // elevateMode 只给测试用：'plain' 不弹授权框、按普通权限跑管理员那一份；'cancel' 模拟用户在授权框点了「否」。
 function stageIncremental({ dataDir, payloadFile, resourcesDir, version, from, exe, args = [], pid = process.pid, simulateFailure = null, relaunch = true,
   elevateMode = null, leftoverWaitSeconds = 30 }) {
+  assertWindowsUpdate();
   const p = stagingPaths(dataDir);
   fs.rmSync(p.newDir, { recursive: true, force: true });
   fs.mkdirSync(p.newDir, { recursive: true });
@@ -206,6 +215,7 @@ function stageIncremental({ dataDir, payloadFile, resourcesDir, version, from, e
 
 // 写完整安装包的等待计划与脚本；返回给 launchHelper 用的路径（helper/plan 指向等待脚本）。asset 是已验签清单里的 { bytes, sha256 }。
 function stageInstaller({ dataDir, installer, asset, version, from, args = [], pid = process.pid, waitSeconds = 180 }) {
+  assertWindowsUpdate();
   const p = stagingPaths(dataDir);
   fs.mkdirSync(p.root, { recursive: true });
   const plan = { version, from, pid, installer, bytes: asset.bytes, sha256: asset.sha256, args, waitSeconds,
@@ -225,6 +235,7 @@ function stageInstaller({ dataDir, installer, asset, version, from, args = [], p
 // 全程不出现窗口；实测 Electron 退出后脚本照常跑完（直接 spawn powershell 则会随 Electron 一起退出）。
 // onError（v1.1.2 返工）：cmd.exe 被策略拒绝等异步启动失败（spawn EACCES）同步绑定监听交给调用方，不能变成未捕获异常把 Hub 带崩。
 function launchHelper(paths, { env = process.env, spawnImpl = spawn, onError = null } = {}) {
+  assertWindowsUpdate();
   const line = `/d /s /c "start "" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "${paths.helper}" -Plan "${paths.plan}""`;
   const child = spawnImpl(process.env.ComSpec || 'cmd.exe', [line], { stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, env });
   if (child && typeof child.on === 'function') child.on('error', error => { try { if (onError) onError(error); } catch (_) {} });

@@ -92,7 +92,8 @@ function heatHtml(heat, cls = '') {
 const legend = '<span class="pf-legend">少<i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i>多</span>';
 function avatarHtml(vm, cls = '') {
   // 有桌宠就用桌宠形象当头像，图盖在名字上面；图加载不了时露出名字。
-  return `<span class="pf-avatar ${cls}">${esc(vm.initials)}${vm.petRole ? `<img src="assets/hub-pet/thumbs/${esc(vm.petRole)}.webp" alt="" draggable="false">` : ''}</span>`;
+  // 不用内联 onerror（会被 CSP 拦），改为 data-pf-hide-error 标记 + 文档级捕获监听。
+  return `<span class="pf-avatar ${cls}">${esc(vm.initials)}${vm.petRole ? `<img src="assets/hub-pet/thumbs/${esc(vm.petRole)}.webp" alt="" draggable="false" data-pf-hide-error>` : ''}</span>`;
 }
 // 形象图取不到时去掉它、露出名字。不用内联 onerror：页面 CSP 不许内联事件，原来的写法从没生效（2026-12-07 发行版缺图时露出坏图标）。
 function dropBrokenImages(root) {
@@ -101,6 +102,11 @@ function dropBrokenImages(root) {
     img.addEventListener('error', () => img.remove(), { once: true });
   }
 }
+// 桌宠头像素材缺失时移除该 img（图片 error 事件不冒泡，用捕获阶段在 document 上统一处理）。
+document.addEventListener('error', e => {
+  const el = e.target;
+  if (el && el.tagName === 'IMG' && el.dataset && el.dataset.pfHideError !== undefined) el.remove();
+}, true);
 function levelHtml(vm) {
   return `<div class="pf-level">
       <img class="pf-rank" src="assets/profile/rank-${vm.rank.n}.webp" alt="${esc(vm.rank.metal)}段位" draggable="false">

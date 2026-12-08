@@ -23,11 +23,15 @@ function loginIdentity(row, chrome) {
 }
 
 class CodexBrowserLogin {
-  constructor({createClient, chrome, onComplete = () => {}} = {}) {
+  constructor({createClient, chrome, onComplete = () => {}, openUrl} = {}) {
     this.createClient = createClient || (options => new (require('../main/codex-app-server-client').CodexAppServerClient)(options));
     this.chrome = chrome || new (require('./hub-chrome').HubChrome)({proxy:()=>require('./hub-config').getConfig().proxy});
     this.onComplete = onComplete;
     this.flights = new Map();
+    // macOS：用户自己的默认浏览器里已经登着 ChatGPT；Hub Chrome 是一个独立、空的配置目录，
+    // 在那里会再要一次登录。只替换 Hub 自己新建的 Chrome：调用方显式传入的浏览器照用。
+    this.openUrl = openUrl !== undefined ? openUrl
+      : !chrome && process.platform === 'darwin' ? url => require('./platform-shell').openInMacDefaultBrowser(url) : null;
   }
   async login(row, env) {
     if (this.flights.has(row.home)) return {pending:true, message:'该 Codex 账号的官方授权页已打开'};
@@ -65,6 +69,10 @@ class CodexBrowserLogin {
       const result = await client.request('account/login/start', {type:'chatgpt'});
       const url = new URL(result.authUrl);
       if (url.protocol !== 'https:' || url.hostname !== 'auth.openai.com') throw Error('官方授权地址无效');
+      if (this.openUrl) {
+        await this.openUrl(result.authUrl);
+        return {pending:true, message:'已在默认浏览器打开 Codex 官方授权页；完成后自动确认'};
+      }
       await this.chrome.lifecycle(() => this.chrome._openOrdinary(binding.identity, result.authUrl));
       return {pending:true, message:'已在对应浏览器账号打开 Codex 官方授权页；完成后自动确认'};
     } catch (error) { await finish(false); throw error; }

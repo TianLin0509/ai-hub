@@ -128,7 +128,7 @@
       <summary><span class="pi-gname">CLAUDE.md 链</span>
         <span class="pi-gmeta">${entries.length} 份 · ${fmtBytes(total)}</span></summary>
       <div class="pi-gbody">
-        <div class="pi-why">从 cwd 一路向上收集到盘符根，<b>不受 git 边界限制</b>；顺序从外到内，越靠内越晚出现、实际优先级越高。<b>点任意一行看磁盘原文。</b></div>
+        <div class="pi-why">从 cwd 一路向上收集到${process.platform === 'win32' ? '盘符根' : '根目录'}，<b>不受 git 边界限制</b>；顺序从外到内，越靠内越晚出现、实际优先级越高。<b>点任意一行看磁盘原文。</b></div>
         ${rows}
         ${orphans ? `<div class="pi-why">下面这些 AGENTS.md 就在路径上，但 Claude 从不自动读。想让它生效，在同目录放一个 CLAUDE.md 写一行 <code>@AGENTS.md</code>。</div>${orphans}` : ''}
       </div>

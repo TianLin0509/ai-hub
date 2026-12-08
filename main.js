@@ -1656,6 +1656,48 @@ function reassertHubWindowIcon() {
   return true;
 }
 
+let _macDockIconApplied = false;
+function applyMacDockIcon() {
+  if (process.platform !== 'darwin' || _macDockIconApplied || !app.dock || HUB_IS_PACKAGED) return;
+  const image = nativeImage.createFromPath(path.join(__dirname, 'build', 'icon.png'));
+  if (image.isEmpty()) return;
+  try { app.dock.setIcon(image); _macDockIconApplied = true; } catch (error) {
+    console.warn('[icon] dock icon failed:', error && error.message);
+  }
+}
+
+// macOS 必须有应用菜单，否则输入框里的 ⌘C / ⌘V / ⌘Z 全部失效。
+// 刻意不绑定 ⌘W / ⌘N / ⌘R：它们是 Hub 自己的「关闭会话 / 新建会话」快捷键，
+// 被菜单抢走会直接关窗或刷新页面丢状态。
+// 打包时 electron-builder 会删掉 package.json 的 build 字段；打包版的名字来自 Info.plist。
+function macAppName() {
+  return require('./package.json').build?.productName || app.getName();
+}
+
+function installMacApplicationMenu() {
+  if (process.platform !== 'darwin') return;
+  app.setName(macAppName());
+  const template = [
+    { role: 'appMenu' },
+    { label: '编辑', submenu: [
+      { role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' },
+      { role: 'cut', label: '剪切' }, { role: 'copy', label: '拷贝' }, { role: 'paste', label: '粘贴' },
+      { role: 'pasteAndMatchStyle', label: '粘贴并匹配样式' }, { role: 'delete', label: '删除' },
+      { role: 'selectAll', label: '全选' },
+    ] },
+    { label: '显示', submenu: [
+      { role: 'resetZoom', label: '实际大小' }, { role: 'zoomIn', label: '放大' }, { role: 'zoomOut', label: '缩小' },
+      { type: 'separator' }, { role: 'togglefullscreen', label: '切换全屏' },
+      { type: 'separator' }, { role: 'toggleDevTools', label: '开发者工具' },
+    ] },
+    { label: '窗口', submenu: [
+      { role: 'minimize', label: '最小化' }, { role: 'zoom', label: '缩放' },
+      { type: 'separator' }, { role: 'front', label: '前置全部窗口' },
+    ] },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function keepIsolatedE2EWindowHidden() {
   return HIDDEN_E2E_WINDOW_REQUESTED && HIDDEN_E2E_DATA_DIR_SAFE;
 }
@@ -1666,6 +1708,8 @@ function focusPrimaryWindow() {
   // but must never flash a Hub look-alike onto the user's production desktop.
   // Requiring both flags keeps normal and production launches unchanged.
   if (keepIsolatedE2EWindowHidden()) return true;
+  // macOS：Hub 在后台时 win.focus() 不会把 App 切到前台；此函数只由用户点击提醒触发。
+  if (process.platform === 'darwin') { try { app.focus({ steal: true }); } catch {} }
   if (mainWindow.isMinimized()) mainWindow.restore();
   if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.focus();
@@ -1701,6 +1745,9 @@ function applyHubTitleBarOverlay(colors = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return null;
   // 原生标题栏模式下没有 overlay 可改，调了会抛。
   if (mainWindow._hubNativeTitleBar) return null;
+  // 标题栏 overlay 只有 Windows 有；macOS / Linux 或没有该 API 的窗口直接跳过，
+  // 避免每次换肤都进 setTitleBarOverlay 抛错并刷 warning。
+  if (process.platform !== 'win32' || typeof mainWindow.setTitleBarOverlay !== 'function') return null;
   const next = {
     color: normalizeOverlayColor(colors.color, HUB_TITLE_BAR_OVERLAY_DEFAULT.color),
     symbolColor: normalizeOverlayColor(colors.symbolColor, HUB_TITLE_BAR_OVERLAY_DEFAULT.symbolColor),
@@ -1808,7 +1855,7 @@ function createWindow() {
   // 社区版标题同时写出社区版本与所基于的上游版本，用户报问题时一眼可见。
   // 产品名和版本标注随发行目标（公司版的名字与标注见 target.json）。
   const { upstreamVersion: _upstreamVersion, productName: _productName, editionBadge: _editionBadge } = require('./core/distribution');
-  const _hubTitle = `${_productName}${_editionBadge ? ' ' + _editionBadge : ''} v${_pkgVersion}${_upstreamVersion ? `（上游 ${_upstreamVersion}）` : ''}：PID ${process.pid}`;
+  const _hubTitle = `${process.platform === 'darwin' ? macAppName() : _productName}${_editionBadge ? ' ' + _editionBadge : ''} v${_pkgVersion}${_upstreamVersion ? `（上游 ${_upstreamVersion}）` : ''}：PID ${process.pid}`;
   // T6 冷杉 v2：隐藏原生标题栏，让渲染层那条 44px 工具栏直接顶到窗口顶边。
   // 三个系统窗口按钮仍由 Windows 自己画（titleBarOverlay），所以最大化 / 还原 /
   // 关闭的行为、Snap Layouts、右键系统菜单全部保持原生，不需要 Hub 自己复刻一套。
@@ -1992,7 +2039,10 @@ function createWindow() {
   // BrowserWindow.title — preventDefault 阻止覆盖，保留带 PID 的标题
   mainWindow.on('page-title-updated', (e) => { e.preventDefault(); });
 
-  if (!winIcon.isEmpty()) {
+  if (process.platform === 'darwin') {
+    // mac 的窗口没有独立图标；源码模式下给 Dock 换上 Hub 图标（打包版由 .icns 提供）。
+    applyMacDockIcon();
+  } else if (!winIcon.isEmpty()) {
     mainWindow.setIcon(winIcon);
     // Windows can drop the source-mode HICON after the taskbar identity is
     // rebuilt (shortcut repair, Explorer refresh, multi-window regrouping).
@@ -4912,7 +4962,19 @@ ipcMain.handle('account-profile-usage', () => accountProfileUsage.list());
 ipcMain.handle('full:claude-needs-sign-in', () => require('./core/full-first-run').claudeNeedsSignIn(getHubConfig()));
 ipcMain.handle('full:install-claude', () => {
   const firstRun = require('./core/full-first-run');
-  return require('./core/account-adapters').openTerminal('powershell.exe', ['-NoProfile', '-Command', firstRun.INSTALL_COMMAND], process.env);
+  if (process.platform === 'win32') {
+    return require('./core/account-adapters').openTerminal('powershell.exe', ['-NoProfile', '-Command', firstRun.INSTALL_COMMAND], process.env);
+  }
+  // macOS/Linux：不硬编码 powershell.exe；改跑随包的官方 CLI 安装脚本（联网）。
+  // openTerminal 在非 Windows 会走 core/platform-shell.openInMacTerminal，用「终端」App 执行。
+  // 打包态脚本在 extraResources（Resources/scripts），不在 app.asar 内——bash 读不到 asar 内文件，
+  // 必须优先用 process.resourcesPath 下的副本；源码运行时回退仓库 scripts/。
+  let installScript = path.join(__dirname, 'scripts', 'install-provider.sh');
+  if (HUB_IS_PACKAGED && process.resourcesPath) {
+    const bundled = path.join(process.resourcesPath, 'scripts', 'install-provider.sh');
+    if (fs.existsSync(bundled)) installScript = bundled;
+  }
+  return require('./core/account-adapters').openTerminal('/bin/bash', [installScript, 'claude'], process.env);
 });
 ipcMain.handle('claude:launch-ranking', () => require('./core/claude-launch-recommend').rankClaudeAccounts({
   accounts: accountProfileUsage.list().claude, sessions: sessionManager.getAllSessions(),
@@ -5552,6 +5614,8 @@ app.whenReady().then(async () => {
     }
     catch (error) { console.warn('[codeagent-config] 判定继承的配置目录失败（按忽略处理）：' + error.message); return null; }
   })();
+  // macOS 应用菜单（含 ⌘C/⌘V/⌘Z/全选/撤销）必须在 ready 后立即装上。
+  installMacApplicationMenu();
   // Source-mode Electron has no installed exe identity of its own. Keep a
   // branded Start Menu shortcut + Jump List relaunch task bound to the Hub
   // AUMID, or Windows can cache a bare electron.exe relaunch command. Isolated
