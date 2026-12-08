@@ -627,17 +627,22 @@ function createTeamService(deps) {
       return { role, task, kind, account, cwd, title: String(raw?.title || role).trim().slice(0, 40), ...(company ? {model} : named), ...(raw?.fresh === true ? { fresh: true } : {}), ...(raw?.userNamed === true && account ? { userNamed: true } : {}), ...(leadAccount ? { leadAccount } : {}), ...(access === 'read' ? { access } : {}), ...(raw?.worktree === false ? { worktree: false } : {}) };
     }) };
   }
+  // 招人前的身份与层数关（propose 与开工说明共用，2026-12-08 审查 c3 #5）：只读、不落盘、不扣名额，不通过就抛出与 propose 相同的报错。
+  function recruitGate(callerSid) {
+    const membership=teamOfMember(callerSid);
+    const frontGrant=!company&&deps.taskGroups?.authorityFor(callerSid);
+    const parent=membership&&frontGrant?membership:null;
+    const midRecruit=membership&&!parent?membership:null;
+    const leadSid=parent?parent.team.leadSid:callerSid;
+    lineageGuard?.checkDepth(leadSid); // hub 护栏：层数按树（含 config hubCli.maxDepth 调小）
+    depthGuard(leadSid, '招人'); // 不论有没有接 hub 护栏，都按树复核一次
+    return { frontGrant, parent, midRecruit, leadSid };
+  }
   // internal 只给 Hub 内部调用（replace）用，计划 JSON 里写什么都进不来（复审 P2：_avoidAccounts 可被伪造）。
   async function propose(callerSid, args, internal = {}) {
     if(company&&!/^codeagent(?:-resume)?$/.test(sessionManager.getSession(callerSid)?.kind || ''))throw Error('公司组队请从 CodeAgent 会话提交计划');
-    const membership=teamOfMember(callerSid);
-    const frontGrant=!company&&deps.taskGroups?.authorityFor(callerSid);
-    let parent=membership&&frontGrant?membership:null;
-    // 层数按树实时算：它在第 3 级（最底层）就不能再招，第一个 await 之前就拒绝，不建计划。
-    const midRecruit=membership&&!parent?membership:null;
-    const leadSid=parent?parent.team.leadSid:callerSid;
-    lineageGuard?.checkDepth(leadSid);
-    depthGuard(leadSid, '招人'); // 不论有没有接 hub 护栏，都按树复核一次
+    // 层数按树实时算：已在最底层就不能再招，第一个 await 之前就拒绝，不建计划。
+    const { frontGrant, parent, midRecruit, leadSid } = recruitGate(callerSid);
     let team = parent?.team || teamOfLead(callerSid);
     const plan = normalizePlan(args, team);
     // 去重先于叫回，按成员逐个判（Codex 复审 11-23）：同一提交人 10 分钟内交过内容完全相同的成员，
@@ -1041,10 +1046,16 @@ function createTeamService(deps) {
       ...MemberWorktree.kickoffLines(member.worktree),
       ...(plan.race ? TeamRace.kickoffLines({ worktreeReady: !!member.worktree?.path }) : []),
       ...guardGuidance(company ? 'codeagent' : spec.kind, spec.access, { company }),
-      ...teamRules(spec.kind),
+      ...teamRules(spec.kind, member),
     ].join('\n');
   }
-  function teamRules(kind) {
+  // 成员要更多人手时能不能自己招（v3 三三制）：开工时用 propose 同一道关试一次（2026-12-08 审查 c3 #5），
+  // 层数配置（hubCli.maxDepth）、前台代批链按原负责人查，都与真正招人时一致。过得了：代批链是 lead，其余是 self；过不了是 none。
+  function recruitScope(member) {
+    if (!member?.sid) return 'none';
+    try { return recruitGate(member.sid).parent ? 'lead' : 'self'; } catch { return 'none'; }
+  }
+  function teamRules(kind, member) {
     const cmd = commandPath();
     return [
       '通信规矩：',
@@ -1054,7 +1065,7 @@ function createTeamService(deps) {
       '- 要和其他成员直接交流，先向负责人说明原因，由负责人开放。',
       `- 看全队：\`"${cmd}" status\`。`,
       '- 在 PowerShell 里运行时，命令前加 `&`（例：`& "…hub-team.cmd" status`）。',
-      `- ${delegationGuidance(company ? 'codeagent' : kind)}你不能再招 Hub 成员。`,
+      `- ${delegationGuidance(company ? 'codeagent' : kind, recruitScope(member), TeamTree.MAX_LEVELS)}`,
       '- 普通告知无需回执；任务、合同变更、阻塞解除确认一次即可。同一提交已审过时引用原结论。',
       '- 收到、开工确认、纯进度、登记名额或磁盘这类事务消息不发。负责人问你的问题，回复第一句先正面回答（是/否/数字），再给依据。',
       '',
@@ -1093,7 +1104,7 @@ function createTeamService(deps) {
       `【组队说明 · 来自 Hub】${approver}把你手动加入了负责人「${leadTitle}」的团队，你是成员 ${member.memberId}。`,
       task ? `你的任务：${task}` : `${approver}会在本会话里直接给你布置任务；在那之前只回复一句「已入队，等待任务」，不做别的。`,
       '',
-      ...teamRules(member.kind),
+      ...teamRules(member.kind, member),
     ].join('\n');
   }
   // 负责人按 11-22 规则用 `hub session new` 开会话，原先只记谱系、不进团队，侧栏就把它们摊在顶层。

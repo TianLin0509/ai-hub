@@ -13,6 +13,9 @@ const PLAIN_INTENT_COPY = require('../core/distribution').featureEnabled('launch
   group: '选择成员、模型与工作目录',
   resume: '接着聊以前的 CodeAgent 会话',
 });
+// 高级群聊关着（公开版、成员版，2026-12-08）：建群页没有模板，「AI 群聊」的副标题只说实际有的成员、模型与工作目录。
+// 公司版用上面的说法；满血版开关开着，用 INTENT_COPY 原文。
+const BASIC_GROUP_COPY = require('../core/distribution').featureEnabled('advancedGroupChat') ? null : '直接配置成员、模型与工作目录';
 
 function normalizeLaunchIntent(value) {
   return LAUNCH_INTENTS.includes(value) ? value : 'session';
@@ -88,7 +91,8 @@ function createLaunchCenterController({
     for (const panel of panels) {
       panel.hidden = panel.dataset.launchPanel !== activeIntent;
     }
-    if (subtitleEl) subtitleEl.textContent = (PLAIN_INTENT_COPY && PLAIN_INTENT_COPY[activeIntent]) || INTENT_COPY[activeIntent];
+    if (subtitleEl) subtitleEl.textContent = (PLAIN_INTENT_COPY && PLAIN_INTENT_COPY[activeIntent])
+      || (activeIntent === 'group' && BASIC_GROUP_COPY) || INTENT_COPY[activeIntent];
     if (activeIntent === 'group' && !groupPrepared && typeof prepareGroupPanel === 'function') {
       try {
         prepareGroupPanel();

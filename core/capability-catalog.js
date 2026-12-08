@@ -7,6 +7,8 @@ const { isMainThread, parentPort, workerData } = require('node:worker_threads');
 const { ALL_AI_KINDS, getKindLabel } = require('./ai-kinds');
 const {presentation}=require('./capability-presentation');
 const {notePath}=require('./capability-notes');
+const {isPristineManaged}=require('./team-guide');
+const isPristineTeamSkill=()=>false;
 
 // A deliberately narrow TOML projection: table names and enabled only. No secrets,
 // commands or environment values cross the inventory IPC boundary.
@@ -67,7 +69,10 @@ function collectCapabilities({ homeDir, dataDir, projects = [], codeagentConfigD
         return (/^[>|][+-]?$/.test(m[1]) ? m[2] || '' : m[1]).trim().replace(/^(['"])([\s\S]*)\1$/, '$2').replace(/\s+/g, ' ');
       };
       const name = field('name') || entry.name;
+      // Hub 自己装进来、装上后没改过的：启动时随包装的（.hub-managed 标记，见 core/team-guide.js）和保存邀请码后装的团队 skill。来源标「随 Hub 附带」。
+      const hubManaged = isPristineManaged(dir) || isPristineTeamSkill(dir);
       for (const agent of agents) add('skill', name, field('description'), {agent,scope,path:file,realPath:real(file), enabled:true,...extra,
+        ...(hubManaged ? { hubManaged: true } : {}),
         declaredOrigin:['self','external'].includes(field('origin'))?field('origin'):undefined,
         hash:createHash('sha256').update(s.replace(/\r\n/g,'\n')).digest('hex')});
     }

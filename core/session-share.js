@@ -80,9 +80,15 @@ function isValidSpacedDirSegment(seg) {
   return true;
 }
 
+// 路径正好停在用户主目录（X:\Users\<名字>，也包括标题被截断在这里）时，「只留最后一段」留下的就是用户名，要整段隐去。
+function isUserProfileRoot(rawPath) {
+  const parts = String(rawPath || '').replace(/^[A-Za-z]:[\\/]+/, '').split(/[\\/]+/).filter(Boolean);
+  return parts.length === 2 && /^(?:users|documents and settings)$/i.test(parts[0]);
+}
+
 function formatRedactedPath(rawPath) {
   const trimmed = String(rawPath || '').replace(/^[A-Za-z]:[\\/]+/, '');
-  if (!trimmed || /[\\/]$/.test(trimmed)) return '〈本机路径〉';
+  if (!trimmed || /[\\/]$/.test(trimmed) || isUserProfileRoot(rawPath)) return '〈本机路径〉';
   const parts = trimmed.split(/[\\/]+/).filter(Boolean);
   const base = parts[parts.length - 1] || '';
   return base ? `…\\${base}` : '〈本机路径〉';
@@ -150,7 +156,7 @@ function redactWindowsPaths(text) {
     const start = m.index;
     if (start < last) continue;
     const { end, base } = scanUnquotedWindowsPath(s, start);
-    out += s.slice(last, start) + (base ? `…\\${base}` : '〈本机路径〉');
+    out += s.slice(last, start) + (base && !isUserProfileRoot(s.slice(start, end)) ? `…\\${base}` : '〈本机路径〉');
     last = end;
     DRIVE_START_RE.lastIndex = end;
   }

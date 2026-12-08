@@ -4512,14 +4512,7 @@ const hookServer = http.createServer((req, res) => {
           linesRemoved: parsed.linesRemoved,
         });
         if (filtered.anyAccepted) cacheAccountUsage({ usage5h: filtered.usage5h, usage7d: filtered.usage7d }, statusScope);
-        if (filtered.anyAccepted && managedStatus) {
-          try {
-            const tools = require('./core/claude-subscription-profiles');
-            const profile = tools.resolveProfile(getHubConfig(), statusSession.claudeProfile || 'default');
-            const snapshot = profile && claudeAccountBroker.cached(profile);
-            if (snapshot) claudeQuotaPrecompact?.onUsage(profile, snapshot);
-          } catch (error) { console.warn('[quota-precompact] passive usage failed:', error.message); }
-        }
+        if (filtered.anyAccepted && managedStatus) notifyClaudeQuotaPrecompact(statusSession.claudeProfile || 'default');
       }
     }
     res.writeHead(200); res.end('{}');
@@ -4614,6 +4607,15 @@ function loadStatuslineCache() {
   try { return JSON.parse(fs.readFileSync(STATUSLINE_CACHE_FILE, 'utf8')); } catch { return {}; }
 }
 
+function notifyClaudeQuotaPrecompact(profileId) {
+  try {
+    const tools = require('./core/claude-subscription-profiles');
+    const profile = tools.resolveProfile(getHubConfig(), profileId || 'default');
+    const snapshot = profile && claudeAccountBroker.cached(profile);
+    if (snapshot) claudeQuotaPrecompact?.onUsage(profile, snapshot);
+  } catch (error) { console.warn('[quota-precompact] passive usage failed:', error.message); }
+}
+
 // Native Claude sessions answer the account quota over their own control; the
 // status line that used to feed this never runs in that transport. Any live
 // connection can answer, so take the first one and fall back to the cache when
@@ -4631,6 +4633,7 @@ async function refreshClaudeAccountUsageLive(scope = currentClaudeScope()) {
     const filtered = claudeFilter(scope).filter(snapshot.usage5h, snapshot.usage7d);
     if (filtered.anyAccepted) {
       cacheAccountUsage({ usage5h: filtered.usage5h, usage7d: filtered.usage7d, ts: snapshot.observedAt }, scope);
+      notifyClaudeQuotaPrecompact(session.claudeProfile || String(scope || '').split(':')[0] || 'default');
     }
     const data = claudeCache(scope);
     return { data, changed: didClaudeSnapshotAdvance(before, { ...data, observedAt: snapshot.observedAt }),
@@ -4685,6 +4688,8 @@ const claudeNativeUsageLive = require('./main/usage/claude-native-usage-live').c
     accountProfileUsage.observed('claude', scope);
     sendToRenderer('status-event', { sessionId, claudeScope: scope, usage5h: filtered.usage5h,
       usage7d: filtered.usage7d, observedAt: snapshot.observedAt });
+    const liveSession = sessionId ? sessionManager.getSession(sessionId) : null;
+    notifyClaudeQuotaPrecompact(liveSession?.claudeProfile || String(scope || '').split(':')[0] || 'default');
     return filtered;
   },
 });

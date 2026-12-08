@@ -1,8 +1,11 @@
 'use strict';
 const {summaryFor}=require('./capability-descriptions');
-const ORIGINS={self:'自建',external:'外部导入',unknown:'来源待确认',mixed:'来源有差异'};
+const ORIGINS={self:'自建',external:'外部导入',bundled:'随 Hub 附带',unknown:'来源待确认',mixed:'来源有差异'};
 function sourceOrigin(row,source){
   if(['self','external'].includes(source.declaredOrigin))return {kind:source.declaredOrigin,evidence:'技能元数据显式声明'};
+  // 2026-12-08：Hub 装进技能目录、装好后没改过的（catalog 按两种安装标记核过整个目录）。随包 hub-driver 是启动时装、团队 skill 是保存邀请码后装，
+  // 说法对两种都成立，不写安装时机和位置（审查 c3 #6 #8）。手放的、改过的走下面原来的判断。
+  if(source.hubManaged)return {kind:'bundled',evidence:'由 Hub 安装，内容与 Hub 随包版本一致、装后未改'};
   if(source.scope==='system')return {kind:'external',evidence:'客户端内置技能'};
   const plugin=source.plugin||(row.type==='plugin'?row.name:'');
   const market=plugin.includes('@')?plugin.slice(plugin.lastIndexOf('@')+1):'';

@@ -283,11 +283,17 @@ function _resetMembers() {
   input.placeholder = '例如：帮我拆解这个问题，给出可执行方案';
 }
 
+// 成员下拉里能选的 AI：发行版允许清单过滤后的群聊成员，去掉只留给历史恢复的。
+// 「需要第三视角时再添加 DeepSeek」按同一份清单判断（2026-12-08）：公开版、成员版的允许清单里没有群聊用的 deepseek-acp，
+// 下拉里选不到 DeepSeek，这句就不显示。
+function _pickableKinds(isGroup) {
+  return (isGroup ? GROUP_MEMBER_KINDS : Array.from(MODEL_KINDS)).filter(k => !HIDDEN_CREATE_KINDS.has(k));
+}
+
 function _slotHtml(i, spec, isGroup) {
   const def = _normalizeSlotSpec(spec || DEFAULT_SLOTS[i] || DEFAULT_SLOTS[0]);
   const tuning = window.WorkspaceController.resolveSessionTuning(def.kind, def.model, def);
-  const providerKinds = isGroup ? GROUP_MEMBER_KINDS : Array.from(MODEL_KINDS);
-  const aiOptions = providerKinds.filter(k => !HIDDEN_CREATE_KINDS.has(k)).map(k =>
+  const aiOptions = _pickableKinds(isGroup).map(k =>
     `<option value="${_escapeHtml(k)}"${k === def.kind ? ' selected' : ''}>${_escapeHtml(KIND_LABELS[k] || k)}</option>`
   ).join('');
   const avatarSrc = _aiLogo(def.kind);
@@ -481,7 +487,7 @@ function _ensureModal() {
         </div>
         <div class="mcm-member-caption">
           <strong>成员配置</strong>
-          <span>${require('../core/distribution').kindAllowed('deepseek') ? '需要第三视角时再添加 DeepSeek。' : ''}可继续加人，同一种 AI 也能多开。${PLAIN_COPY ? '每位成员可以选不同的模型。' : '每位成员可独立选择模型、思考强度、速度与 MCP。'}</span>
+          <span>${_pickableKinds(true).some(k => k.startsWith('deepseek')) ? '需要第三视角时再添加 DeepSeek。' : ''}可继续加人，同一种 AI 也能多开。${PLAIN_COPY ? '每位成员可以选不同的模型。' : '每位成员可独立选择模型、思考强度、速度与 MCP。'}</span>
         </div>
         <div class="mcm-slots"></div>
         <button type="button" class="mcm-add-member" id="mcm-add-member">+ 添加成员</button>

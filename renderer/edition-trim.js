@@ -44,10 +44,16 @@
       strong.after(badge);
     }
   }
+  const setText = (selector, text) => { const el = document.querySelector(selector); if (el) el.textContent = text; };
+  // 高级群聊关着（公开版、成员版，2026-12-08）：建群页没有模板和协作模式，入口与建群页标题只说实际有的成员、模型和工作目录。
+  // 公司版接着由下面 launchEffort 那段换成它自己的说法；满血版开关开着，保持原文。
+  if (!featureEnabled('advancedGroupChat')) {
+    setText('#launch-intent-group small', '成员、模型与工作目录');
+    setText('#launch-center-group-panel .launch-center-panel-head span', '成员、模型与工作目录在本页一次完成');
+  }
   const hide = [];
   if (!featureEnabled('launchEffort')) {
     // 副标题和文案同一开关：公司版不讲「提供方」「工作根」。
-    const setText = (selector, text) => { const el = document.querySelector(selector); if (el) el.textContent = text; };
     setText('#launch-intent-group small', '多个 AI 一起讨论、分工');
     setText('#launch-intent-resume small', '接着聊以前的会话');
     setText('#launch-center-group-panel .launch-center-panel-head span', '选好成员和工作目录，就能开始');

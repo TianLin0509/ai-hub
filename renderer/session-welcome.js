@@ -1,6 +1,14 @@
 'use strict';
 const path = require('path');
 
+// 前台问候的称呼（2026-12-08）：发行版导出时本人称呼会被换成中性的「用户」，不能当名字叫。
+// 没有真实称呼（是中性默认值「用户」，或发行版关了个人称呼 personalNames）时去掉称呼，只问「想先聊聊哪件事？」；有真实称呼的照旧。
+const OWNER_NAME = '用户';
+function assistantGreeting(name = OWNER_NAME, personalNames = require('../core/distribution').featureEnabled('personalNames')) {
+  const called = String(name || '').trim();
+  return personalNames && called && called !== '用户' ? `${called}，想先聊聊哪件事？` : '想先聊聊哪件事？';
+}
+
 function renderSessionWelcome(session, escapeHtml) {
   const kind = String(session?.kind || 'claude').replace(/-resume$/, '');
   const provider = kind==='deepseek-acp' ? 'deepseek' : ['claude', 'codex', 'gemini', 'kimi', 'deepseek','qwen','glm','codeagent'].includes(kind) ? kind : 'claude';
@@ -21,11 +29,11 @@ function renderSessionWelcome(session, escapeHtml) {
   return `<section class="msg-overlay-placeholder session-welcome" aria-label="新会话欢迎页">
     <div class="session-welcome-mark">${mark}</div>
     <span class="session-welcome-eyebrow">${assistant ? '你的 AI Hub 工作伙伴' : `和 ${label} 一起开始`}</span>
-    <h2>${assistant ? '用户，想先聊聊哪件事？' : '今天，想完成什么？'}</h2>
+    <h2>${assistant ? escapeHtml(assistantGreeting()) : '今天，想完成什么？'}</h2>
     <p class="session-welcome-intro">描述你的目标，或从下面选一个起点。</p>
     <div class="session-welcome-project" title="${escapeHtml(cwd)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h7l2 2h9v12H3Z"/></svg><span>${escapeHtml(project)}</span></div>
     <div class="session-welcome-actions">${actions.map(([title, detail, prompt, icon]) => `<button type="button" data-welcome-prompt="${escapeHtml(prompt)}" title="填入输入框，确认后再发送；已有草稿会保留"><svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg><strong>${title}</strong><small>${detail}</small></button>`).join('')}</div>
     <p class="session-welcome-hint">消息、文件或一个还没成形的想法，都可以从这里开始。</p>
   </section>`;
 }
-module.exports = { renderSessionWelcome };
+module.exports = { renderSessionWelcome, assistantGreeting };

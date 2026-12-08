@@ -4,15 +4,15 @@
 // 60 万上下文的这一轮约等于平时 20 轮。先在旧账号上压缩（读的是现成缓存），新账号只写摘要。
 //
 // 流程：
-//   1. 账号用量一到（每回合状态栏带回的读数，或用户手动查询），看该账号上的 Claude 会话：
-//      最紧窗口剩余 < 10%，且这个窗口不会在 30 分钟内重置 → 进入判定。
+//   1. 账号用量一到（每回合状态栏带回的读数、结构化流式 rate_limit_event / 回合末 get_usage，或用户手动查询），看该账号上的 Claude 会话：
+//      最紧窗口剩余 < 15%，且这个窗口不会在 30 分钟内重置 → 进入判定。
 //   2. 开了「额度耗尽自动换号」的会话：看其他账号的最近读数（2026-10-29 起不限出口，换号前实测目标出口；包括没有会话在用的；账号只在 Hub 里用，
 //      读数过了重置时间按已重置算，从没读过的账号视为未知，不联网查询），
-//      挑 5 小时剩余 > 50% 且所有 7 天窗口剩余 > 20% 的，选最宽裕的。
+//      挑 5 小时剩余 > 40% 且所有 7 天窗口剩余 > 20% 的，选最宽裕的。
 //      挑到 → 计划「压缩后换号」；确认挑不到（或没开自动换号）→ 只提醒一次更新进展卡，不压缩、不换号；
 //      有账号没查到（限流等）→ 5 分钟后重判。
-//   3. 计划写进信号文件，用户目录的软压缩提醒钩子读到后，在上下文超过窗口 30% 时提醒 AI
-//      更新进展卡并在断点留压缩标记；软压缩控制器按这里给的门槛压缩。
+//   3. 计划写进信号文件，用户目录的软压缩提醒钩子读到后，在上下文超过窗口 50% 时提醒 AI
+//      更新进展卡并在断点留压缩标记；软压缩控制器按这里给的门槛压缩（日常软压缩仍维持 60%）。
 //   4. 压缩完成 → 计划仍有效、源账号仍低、目标仍达标 → 走手动换号同一条路（requestAccount）→ 控制器再发「继续」。
 //   兜底：AI 没留标记就撞了额度墙，原有的撞墙换号照常工作。
 //   每次异步等待后都核对会话身份（原生会话、账号、登录代次）和自动换号开关，对不上就作废（交叉审查 2026-10-26）。
@@ -59,7 +59,7 @@ function qualifies(windows, { min5h, min7d }) {
 function createClaudeQuotaPrecompact({
   sessionManager, broker, profiles, sameRoute, requestAccount, notify = () => {}, isRiskFlagged = () => false, sharedRank = () => 0,
   stateDir = STATE_DIR, now = Date.now, logger = console,
-  triggerRemaining = 10, contextShare = 0.3, min5h = 50, min7d = 20, resetGraceMs = 30 * 60 * 1000,
+  triggerRemaining = 15, contextShare = 0.5, min5h = 40, min7d = 20, resetGraceMs = 30 * 60 * 1000,
   retries = 5, retryMs = 2000, transientRetryMs = 5 * 60 * 1000, skipWindowMs = 2 * 3600 * 1000,
 } = {}) {
   if (!sessionManager || !broker) throw new Error('claude-quota-precompact 缺少 sessionManager 或 broker');
@@ -70,7 +70,9 @@ function createClaudeQuotaPrecompact({
   const orphaned = new Map();   // 原生会话 id → { at, used }
   const short = id => String(id).slice(0, 8);
   const say = (id, message, level = 'info') => { try { notify(id, message, level); } catch {} };
-  const managed = s => s && /^claude(?:-resume)?$/.test(String(s.kind || '')) && (s.agentRuntime === 'pty' || s.runtimeBackend === 'claude-stream-json') && s.claudeRuntimeHome;
+  const managed = s => s && /^claude(?:-resume)?$/.test(String(s.kind || ''))
+    && (s.agentRuntime === 'pty' || s.runtimeBackend === 'claude-stream-json' || ['structured', 'pty'].includes(s.channelPrimary))
+    && s.claudeRuntimeHome;
   const signalFile = nativeId => path.join(stateDir, `quota-${nativeId}.json`);
   const account = id => (profiles() || []).find(p => p.id === id);
   const identity = s => ({ nativeId: s.ccSessionId, profile: s.claudeProfile, generation: s.claudeAuthGeneration || 0 });

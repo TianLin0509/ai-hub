@@ -247,9 +247,13 @@ function registerMeetingCreateIpc(ipcMain, deps) {
   ipcMain.handle('create-meeting', async (_e, opts) => {
     const safe = { ...(opts || {}) };
     safe.groupChat = true;
-    if(!require('../../core/distribution').featureEnabled('advancedGroupChat')
+    const distribution = require('../../core/distribution');
+    if(!distribution.featureEnabled('advancedGroupChat')
         && (safe.mode==='dev' || safe.scene==='dev' || safe.orchestration?.enabled || safe.serialWorkflow?.enabled)) {
-      throw Error('公司版只提供普通群聊；需要负责人分工时，请在 CodeAgent 会话中使用组队。');
+      // 公开版、成员版也会走到这里（2026-12-08）：不点名版本；公司版照旧指向 CodeAgent 会话里的组队。
+      throw Error(distribution.target === 'company'
+        ? '公司版只提供普通群聊；需要负责人分工时，请在 CodeAgent 会话中使用组队。'
+        : '这个版本只提供普通群聊；需要负责人分工时，请在会话里用组队。');
     }
     const devSlots = Array.isArray(safe.slots) ? safe.slots : safe.slotSpecs;
     if (ensureLaunchAuth) {

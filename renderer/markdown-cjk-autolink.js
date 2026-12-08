@@ -5,7 +5,7 @@
 // 真实语料（200 份 Antigravity 会话、4815 个链接）里有 39 个吞进中文标点、6 个吞进 ` 或 **。
 // 这里只在自动链接上收窄边界，显式的 [文字](网址) 与 <网址> 不动：
 //   1. 遇到中文 / 全角标点、` " \ 或 ** 就断开（这些几乎不会是网址本身的一部分；\ 多见于模型把 \n 转义写进正文）；
-//   2. 域名后面直接跟汉字（example.com查看）断开；路径里的汉字保留（/wiki/台州话、/核对-gemini.html）。
+//   2. 域名后面直接跟汉字（example.com查看）断开；路径里的汉字保留（/wiki/示例、/核对-gemini.html）。
 // 断开后再按 marked 原有规则去掉末尾的 . , : 等标点。
 
 const installed = new WeakSet();
@@ -23,7 +23,7 @@ function cutIndex(url) {
     if (!CJK.test(url[i]) || !/[A-Za-z0-9.)]/.test(url[i - 1] || '')) continue;
     // 域名里出现汉字（example.com查看）：断开。
     if (pathStart < 0 || i < pathStart) { end = i; break; }
-    // 路径段里：只有段内已带扩展名（report.html然后）才断；/wiki/Foo台州 这类保持原样。
+    // 路径段里：只有段内已带扩展名（report.html然后）才断；/wiki/Foo示例 这类保持原样。
     const segment = url.slice(url.lastIndexOf('/', i - 1) + 1, i);
     if (!CJK.test(segment) && /\.[A-Za-z0-9]{1,8}$/.test(segment)) { end = i; break; }
   }

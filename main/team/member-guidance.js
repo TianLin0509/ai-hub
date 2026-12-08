@@ -1,10 +1,21 @@
 'use strict';
 
 // 开工消息只给当前宿主可用的入口；具体派活权限以该宿主的 skill 为准。
-function delegationGuidance(kind) {
-  if (kind === 'codeagent') return '本团队只使用 CodeAgent；需要额外人手向负责人说明。';
-  if (kind === 'codex') return 'Codex 成员使用宿主已授权的原生子 Agent；不用后台命令行另起 Agent 派活。需要别的模型或独立成员向负责人说明。';
-  return '短作业先读当前宿主实际可见的派活 skill，按其能力与授权选择通道；需要独立成员向负责人说明。';
+// recruit：要更多人手时能不能自己招（负责人树 v3 三三制：2026-12-07 起成员也能招人）。service.js 开工时用 propose 同一道关
+// （recruitGate：层数护栏含 config hubCli.maxDepth 调小、前台代批链按原负责人查）试一次得出：
+//   'self' 能招，招到的人挂在它名下、它成为中层，上级收到抄送；
+//   'lead' 前台代批链上的成员，补的人归原负责人；
+//   'none' 过不了这道关（已在这台 Hub 允许的最底层），不能再招 Hub 成员。
+function delegationGuidance(kind, recruit = 'none', maxLevels = 3) {
+  const more = recruit === 'self'
+    ? `可以自己招人：用 propose 提交招人计划，招到的人挂在你名下、你成为中层，上级会收到抄送；负责人树最多 ${maxLevels} 级，你招的成员不能再往下招。`
+    : recruit === 'lead' ? '可以用 propose 补人，补来的人归你的负责人管。' : '';
+  const bottom = '你已在负责人树允许的最底层，不能再招 Hub 成员。';
+  if (kind === 'codeagent') return more ? `本团队只使用 CodeAgent；需要额外人手时${more}` : `本团队只使用 CodeAgent；需要额外人手向负责人说明。${bottom}`;
+  if (kind === 'codex') return 'Codex 成员使用宿主已授权的原生子 Agent；不用后台命令行另起 Agent 派活。'
+    + (more ? `需要别的模型或独立成员时${more}` : `需要别的模型或独立成员向负责人说明。${bottom}`);
+  return '短作业先读当前宿主实际可见的派活 skill，按其能力与授权选择通道；'
+    + (more ? `需要独立成员时${more}` : `需要独立成员向负责人说明。${bottom}`);
 }
 
 // 交付/汇报回执格式（skill v2.2.0 定的「成员短回执」，开工就交给每位成员，不靠负责人转述）。
@@ -15,8 +26,10 @@ const RECEIPT_FORMAT = [
   '3. 证据位置（命令与输出摘要、文件:行号、截图路径）；',
   '4. 未完成项与风险。',
   '尽量控制在 300 字内，原始材料留在磁盘、消息里只给路径。',
-  // 2026-11-29：负责人验收后用 hub session close 收尾，成员没有关闭权。
-  '交卷、负责人验收后，负责人会关闭你的会话回收资源（历史保留，返工时叫回原会话）；你不能关闭任何会话。',
+  // 2026-11-29：负责人验收后用 hub session close 收尾。2026-12-08（审查 c3 #4）：成员不能关自己、上级或别队的会话；
+  // 招了人成为中层后能关自己名下的成员（core/hub-cli/close.js 按「是不是这个负责人名下的非负责人成员」判断），
+  // 而中层本身是负责人，hub session close 不让它的上级关，收尾由上级让它离队或交用户在侧栏关。
+  '交卷、负责人验收后，负责人会关闭你的会话回收资源（历史保留，返工时叫回原会话）。你不能关自己、上级或别队的会话；招了人成为中层后，可以关自己名下的成员，你自己的会话这时由上级或用户收尾。',
 ];
 
 // Claude 系（含 CodeAgent）由 Hub 的同步 hook 硬拦（main/team/member-guard.js）；其余后端暂时只靠这段约定。

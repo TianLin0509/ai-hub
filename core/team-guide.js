@@ -52,6 +52,22 @@ function copyDir(from, to) {
 function readMark(dir) {
   try { return JSON.parse(fs.readFileSync(path.join(dir, MARK), 'utf8')); } catch { return null; }
 }
+// 目录本身或里面任何一处是目录链接 / 符号链接（Windows 的目录联接也算）：hashDir 不跟链接，链接进来的内容核不到，一律算动过。
+function hasLinks(dir) {
+  if (fs.lstatSync(dir).isSymbolicLink()) return true;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) return true;
+    if (entry.isDirectory() && hasLinks(path.join(dir, entry.name))) return true;
+  }
+  return false;
+}
+// 这份 skill 目录是 Hub 装的、装上后没被改过：带标记、整个目录（含 references 等全部文件）与装入时的哈希一致、目录里没有链接。
+// 资源页据此标「随 Hub 附带」（2026-12-08；审查 c3 #8 收紧：链接一律算改过）。没有标记的（用户手放）和改过的都不算。
+function isPristineManaged(dir) {
+  const mark = readMark(dir);
+  if (!mark || typeof mark.sha !== 'string') return false;
+  try { return !hasLinks(dir) && hashDir(dir) === mark.sha; } catch { return false; }
+}
 
 // 启动时把随包的 hub-driver 装进各 skill 目录。规矩同公司版的内置 skill：
 // 目标不存在才装，带 .hub-managed 标记；之后只更新带标记且没被改过的那份。
@@ -101,4 +117,4 @@ function guideText({ dataDir, home, source } = {}) {
     + '不要改用后台命令行另起 Agent。Hub 没有所需能力时，直接告诉用户缺什么。';
 }
 
-module.exports = { SKILL, MARK, hubCliPath, bundledSkillDir, skillRoots, installBundled, skillFile, guideText, hashDir };
+module.exports = { SKILL, MARK, hubCliPath, bundledSkillDir, skillRoots, installBundled, skillFile, guideText, hashDir, isPristineManaged };
